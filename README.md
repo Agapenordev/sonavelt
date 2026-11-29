@@ -11,7 +11,7 @@ Free, no account, no ads. For Linux and Windows.
 [**Download**](https://github.com/Agapenordev/sonavelt/releases/latest) ·
 [Install](#install) ·
 [Roadmap](ROADMAP.md) ·
-[Code signing policy](CODE_SIGNING.md)
+[Privacy](PRIVACY.md)
 
 [![CI](https://github.com/Agapenordev/sonavelt/actions/workflows/ci.yml/badge.svg)](https://github.com/Agapenordev/sonavelt/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f8ead6)](LICENSE)
@@ -74,7 +74,7 @@ download `sonavelt-…-x86_64-windows.zip`, unzip it into a folder you own (for 
 code-signed: on *Windows protected your PC*, choose **More info**, then **Run anyway**.
 
 *Smart App Control*, found on some new Windows 11 PCs, blocks unsigned apps however they're
-installed, until it's turned off. See the [code signing policy](CODE_SIGNING.md).
+installed, until it's turned off.
 
 ### Linux
 

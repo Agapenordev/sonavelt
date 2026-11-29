@@ -1,27 +1,4 @@
-# Code signing policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-The Windows program (`sonavelt.exe`) is signed so Windows can tell it comes from this project and
-hasn't been changed. Only programs built from this repository's source code are signed: the
-[Release workflow](.github/workflows/release.yml) builds them on GitHub's own runners, and every
-signing request is approved by hand before it is signed. Third-party programs that Sonavelt uses,
-such as ffmpeg and yt-dlp, are not part of the download and are not signed by this project.
-
-## Team
-
-| Role | Who |
-|---|---|
-| Committers and reviewers | [Agapenordev](https://github.com/Agapenordev) |
-| Approvers | [Agapenordev](https://github.com/Agapenordev) |
-
-- **Committers** may change the source code without further review.
-- **Reviewers** review every change from anyone else (pull requests) before it is merged.
-- **Approvers** approve each signing request.
-
-Everyone on the team uses two-factor authentication on GitHub and SignPath.
-
-## Privacy
+# Privacy
 
 Sonavelt has no accounts, no telemetry and no server of its own. Your library, playlists, history
 and settings stay in a file on your computer. To do its job it connects to these services:

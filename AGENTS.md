@@ -130,10 +130,6 @@ tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros t
 - a pull request to winget with the new version (the `winget` job, once the package is in
   winget-pkgs and the `WINGET_TOKEN` secret is set; it skips itself otherwise)
 
-Once SignPath is set up (see [CODE_SIGNING.md](CODE_SIGNING.md)), the Windows job waits for the
-signing request to be approved on SignPath before it packages the signed `.exe`; without the
-`SIGNPATH_*` repository settings it ships unsigned.
-
 Installed copies offer the update on their next launch. A push that doesn't change the version
 does nothing. To check a build without publishing, run the workflow by hand from the Actions tab
 with *dry run* on; the packaged files come back as a downloadable artifact.
