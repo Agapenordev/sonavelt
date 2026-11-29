@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonavelt: one music player for YouTube, radio and your files</title>
+<meta name="description" content="A free, fast music player for Linux and Windows. YouTube, internet radio and your own files in one place, with synced lyrics. No account, no ads.">
+<meta property="og:title" content="Sonavelt">
+<meta property="og:description" content="One music player for YouTube, internet radio and your own files. Free, no account, no ads.">
+<meta property="og:image" content="img/home.webp">
+<link rel="icon" href="img/logo.png">
+<style>
+@font-face { font-family: "Instrument Serif"; src: url(fonts/InstrumentSerif.ttf); font-display: swap; }
+@font-face { font-family: "Bricolage"; src: url(fonts/Bricolage-Regular.ttf); font-display: swap; }
+@font-face { font-family: "Bricolage"; src: url(fonts/Bricolage-SemiBold.ttf); font-weight: 600; font-display: swap; }
+@font-face { font-family: "DM Mono"; src: url(fonts/DMMono.ttf); font-display: swap; }
+
+:root {
+  --ink: #09090b;
+  --panel: #141418;
+  --line: rgba(255, 255, 255, 0.09);
+  --text: rgba(255, 255, 255, 0.95);
+  --text2: rgba(255, 255, 255, 0.65);
+  --muted: rgba(255, 255, 255, 0.44);
+  --velvet: #b0264a;
+  --velvet-dark: #5c0f2a;
+  --cream: #f8ead6;
+  --serif: "Instrument Serif", Georgia, serif;
+  --sans: "Bricolage", system-ui, sans-serif;
+  --mono: "DM Mono", ui-monospace, monospace;
+  --wide: 1120px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--ink); color: var(--text); font: 17px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+img { display: block; max-width: 100%; height: auto; }
+a { color: inherit; }
+.wrap { width: min(var(--wide), 100% - 32px); margin: 0 auto; }
+.mono { font-family: var(--mono); font-size: 13px; letter-spacing: 0.02em; color: var(--muted); }
+
+/* nav */
+nav { position: sticky; top: 0; z-index: 10; background: rgba(9, 9, 11, 0.82); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+nav .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 28px/1 var(--serif); }
+.brand img { width: 28px; height: 28px; }
+nav .links { margin-left: auto; display: flex; gap: 24px; font-size: 15px; }
+nav .links a { text-decoration: none; color: var(--text2); }
+nav .links a:hover { color: var(--text); }
+
+/* hero */
+.hero { position: relative; overflow: hidden; padding: 96px 0 0; }
+/* the logo, blurred: the app's "blurred cover" background, in Sonavelt's own colors */
+.hero::before { content: ""; position: absolute; inset: -160px -10% auto; height: 900px; background: url(img/logo.png) 70% 30% / 900px no-repeat; filter: blur(120px); opacity: 0.55; z-index: -2; }
+.hero::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, rgba(9, 9, 11, 0.2), var(--ink) 92%); z-index: -1; }
+.hero h1 { font: 400 clamp(48px, 8vw, 96px)/1 var(--serif); margin: 0 0 20px; max-width: 12ch; letter-spacing: -0.01em; }
+.hero p.lead { font-size: clamp(18px, 2.2vw, 22px); color: var(--text2); max-width: 36ch; margin: 0 0 32px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.btn { display: inline-flex; align-items: center; gap: 10px; height: 48px; padding: 0 20px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 16px; transition: background 0.15s, transform 0.15s; }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: var(--cream); color: var(--ink); }
+.btn.primary:hover { background: #fff6ea; }
+.btn.secondary { background: rgba(255, 255, 255, 0.08); color: var(--text); border: 1px solid var(--line); }
+.btn.secondary:hover { background: rgba(255, 255, 255, 0.13); }
+.btn svg { width: 18px; height: 18px; }
+.hero .note { margin-top: 16px; }
+.shot { margin-top: 64px; border-radius: 14px; border: 1px solid var(--line); overflow: hidden; background: var(--panel); }
+
+/* sections */
+section { padding: 112px 0 0; }
+h2 { font: 400 clamp(36px, 5vw, 56px)/1.05 var(--serif); margin: 0 0 16px; }
+.intro { color: var(--text2); max-width: 52ch; margin: 0 0 48px; font-size: 19px; }
+
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
+.grid div { padding: 28px 28px 32px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.grid h3 { margin: 12px 0 8px; font-size: 18px; font-weight: 600; }
+.grid p { margin: 0; color: var(--text2); font-size: 16px; }
+
+.feature { display: grid; grid-template-columns: 1fr 1.5fr; gap: 56px; align-items: center; margin-bottom: 96px; }
+.feature.flip { grid-template-columns: 1.5fr 1fr; }
+.feature.flip .copy { order: 2; }
+.feature h3 { font: 400 clamp(30px, 3.6vw, 40px)/1.1 var(--serif); margin: 8px 0 14px; }
+.feature p { color: var(--text2); margin: 0 0 12px; }
+.feature ul { margin: 16px 0 0; padding: 0; list-style: none; color: var(--text2); }
+.feature li { padding: 10px 0; border-top: 1px solid var(--line); }
+.feature li b { color: var(--text); font-weight: 600; }
+.feature img { border-radius: 12px; border: 1px solid var(--line); }
+
+/* install */
+.install { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; min-width: 0; }
+.card h3 { margin: 0 0 4px; font: 400 32px/1.1 var(--serif); }
+.card ol { margin: 20px 0 0; padding-left: 20px; color: var(--text2); }
+.card li { margin-bottom: 14px; }
+.card li b { color: var(--text); font-weight: 600; }
+pre { position: relative; margin: 10px 0 0; background: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 12px 64px 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 var(--mono); color: var(--cream); }
+pre[data-nocopy] { padding-right: 14px; }
+.copy-btn { position: absolute; top: 8px; right: 8px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text2); font: 12px var(--mono); cursor: pointer; }
+.copy-btn:hover { color: var(--text); }
+.callout { margin-top: 20px; padding: 16px 18px; border-radius: 10px; background: rgba(176, 38, 74, 0.14); border: 1px solid rgba(176, 38, 74, 0.4); color: var(--text2); font-size: 15px; }
+.callout b { color: var(--text); }
+
+/* faq */
+details { border-top: 1px solid var(--line); padding: 20px 0; }
+details:last-of-type { border-bottom: 1px solid var(--line); }
+summary { cursor: pointer; font-size: 19px; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 16px; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; font: 400 24px/1 var(--mono); color: var(--muted); transition: transform 0.15s; }
+details[open] summary::after { transform: rotate(45deg); }
+details p { color: var(--text2); margin: 12px 0 0; max-width: 64ch; }
+
+footer { margin-top: 128px; border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--muted); font-size: 15px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center; }
+footer .links { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-left: auto; }
+footer a { text-decoration: none; color: var(--text2); }
+footer a:hover { color: var(--text); }
+
+@media (max-width: 860px) {
+  .grid { grid-template-columns: 1fr 1fr; }
+  .feature, .feature.flip { grid-template-columns: 1fr; gap: 24px; margin-bottom: 72px; }
+  .feature.flip .copy { order: 0; }
+  .install { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  body { font-size: 16px; }
+  nav .links a.hide-sm { display: none; }
+  .hero { padding-top: 64px; }
+  .grid { grid-template-columns: 1fr; }
+  .btn { width: 100%; justify-content: center; }
+  section { padding-top: 80px; }
+  footer .links { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/logo.png" alt="">Sonavelt</a>
+    <div class="links">
+      <a class="hide-sm" href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/Agapenordev/sonavelt">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <h1>All your music in one player</h1>
+    <p class="lead">YouTube, internet radio and your own files, with lyrics that scroll along. Free, no account, no ads.</p>
+    <div class="actions" id="downloads">
+      <a class="btn primary" data-os="windows" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10 4.5v7H3zM11 4.4 21 3v8.5H11zM3 12.5h7v7l-7-1zM11 12.5h10V21l-10-1.4z"/></svg>
+        Download for Windows
+      </a>
+      <a class="btn secondary" data-os="linux" href="#install">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+        Get it for Linux
+      </a>
+    </div>
+    <p class="note mono">Open source, MIT license · <a href="https://github.com/Agapenordev/sonavelt/releases/latest">All downloads and release notes</a></p>
+    <div class="shot"><img src="img/home.webp" width="1600" height="856" alt="Sonavelt's Home page: quick tiles for favorites and playlists, then shelves of picks with album art"></div>
+  </div>
+</header>
+
+<main>
+  <section id="features">
+    <div class="wrap">
+      <h2>What it does</h2>
+      <p class="intro">Sonavelt is a music player for your desktop. It plays from three places, keeps what you love, and learns what you like from what you actually listen to.</p>
+      <div class="grid">
+        <div><span class="mono">01</span><h3>Play anything</h3><p>Search YouTube, tune into thousands of radio stations, or open a folder of your own music.</p></div>
+        <div><span class="mono">02</span><h3>Picks for you</h3><p>A home page that learns from real listening. A song you skip after a few seconds teaches nothing.</p></div>
+        <div><span class="mono">03</span><h3>Synced lyrics</h3><p>Lyrics light up line by line with the song. Click a line to jump there.</p></div>
+        <div><span class="mono">04</span><h3>Looks like the music</h3><p>The whole app takes its colors from the cover of the song that's playing.</p></div>
+        <div><span class="mono">05</span><h3>Light and quick</h3><p>About 130 MB of memory. Songs you're likely to play start in about half a second.</p></div>
+        <div><span class="mono">06</span><h3>Stays yours</h3><p>Favorites, playlists and history live in one file on your computer. No account, no tracking.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <div class="feature">
+        <div class="copy">
+          <span class="mono">Lyrics</span>
+          <h3>Sing along, in time</h3>
+          <p>Time-synced lyrics from LRCLIB scroll with the song and highlight the line you're on. If they run a little early or late, nudge them, and Sonavelt remembers it for that song.</p>
+        </div>
+        <img src="img/lyrics.webp" width="1600" height="856" loading="lazy" alt="Now playing with lyrics next to the cover, the current line highlighted">
+      </div>
+
+      <div class="feature flip">
+        <div class="copy">
+          <span class="mono">Radio</span>
+          <h3>Thousands of stations, the dead ones left out</h3>
+          <p>Hand-picked stations, the most loved worldwide, 14 genres and search, from radio-browser.info. Streams that stopped working are hidden, and stations show their real logos.</p>
+        </div>
+        <img src="img/radio.webp" width="1600" height="856" loading="lazy" alt="Radio page with a grid of station logos and genre filters">
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <span class="mono">Heard on radio</span>
+          <h3>Never lose that song again</h3>
+          <p>Every song your stations played while you listened is kept in one list. Play it from YouTube or heart it in one click.</p>
+        </div>
+        <img src="img/heard.webp" width="1600" height="856" loading="lazy" alt="Heard on radio: a list of songs with the station each played on">
+      </div>
+
+      <div class="feature flip">
+        <div class="copy">
+          <span class="mono">Recommendations</span>
+          <h3>Picks that respect you</h3>
+          <ul>
+            <li><b>Real listening only.</b> A play counts after 30 seconds.</li>
+            <li><b>Block whole genres</b> you never want to hear.</li>
+            <li><b>Why this pick?</b> Hover any pick to see what it came from.</li>
+            <li><b>Private session</b> for listening without anything being remembered.</li>
+          </ul>
+        </div>
+        <img src="img/now-playing.webp" width="1600" height="856" loading="lazy" alt="A radio station playing, with the song on air in large letters">
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install</h2>
+      <p class="intro">Sonavelt plays music through two free tools, ffmpeg and yt-dlp. Install them once, then download Sonavelt. It updates itself after that.</p>
+      <div class="install">
+        <div class="card">
+          <h3>Windows</h3>
+          <span class="mono">Windows 10 and 11</span>
+          <ol>
+            <li><b>Install the tools</b> in a terminal:
+              <pre><code>winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno</code></pre></li>
+            <li><b><a href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe">Download sonavelt.exe</a></b>, put it in a folder you own, like Documents\Sonavelt, and run it.</li>
+          </ol>
+          <div class="callout"><b>Windows may warn you the first time</b> because the app isn't code-signed yet. On <i>Windows protected your PC</i>, choose More info, then Run anyway. Smart App Control blocks unsigned apps until it's turned off.</div>
+        </div>
+        <div class="card">
+          <h3>Linux</h3>
+          <span class="mono">Any x86_64 distro with glibc 2.35 or newer</span>
+          <ol>
+            <li><b>Install the tools</b> with your package manager:
+              <pre data-nocopy><code>sudo pacman -S ffmpeg yt-dlp deno   # Arch
+sudo dnf install ffmpeg yt-dlp      # Fedora
+sudo zypper install ffmpeg yt-dlp   # openSUSE</code></pre></li>
+            <li><b>Download and run</b> Sonavelt:
+              <pre><code>curl -LO https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux
+chmod +x sonavelt-x86_64-linux
+./sonavelt-x86_64-linux</code></pre></li>
+          </ol>
+          <p class="mono">It adds itself to your app launcher on first launch.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>Questions</h2>
+      <details><summary>Is it free?</summary><p>Yes. Sonavelt is open source under the MIT license, with no ads, no paid tier and no account.</p></details>
+      <details><summary>What does it send over the internet?</summary><p>Only what it needs: your searches to YouTube and radio-browser.info, song names to LRCLIB for lyrics, and a check for new versions on GitHub. There is no telemetry and no Sonavelt server. The <a href="https://github.com/Agapenordev/sonavelt/blob/main/CODE_SIGNING.md#privacy">privacy section</a> lists every service.</p></details>
+      <details><summary>Does it download music?</summary><p>YouTube songs are kept in a cache on your computer so they replay instantly and you can seek in them. You can clear the cache from Settings. Please respect YouTube's terms and the artists you listen to.</p></details>
+      <details><summary>Does it play my own files?</summary><p>Yes: MP3, FLAC, OGG, Opus, M4A and WAV, with their tags and cover art.</p></details>
+      <details><summary>Why does Windows warn me about it?</summary><p>Windows warns about programs that aren't code-signed. Signing is being set up; until then, choose More info, then Run anyway. See the <a href="https://github.com/Agapenordev/sonavelt/blob/main/CODE_SIGNING.md">code signing policy</a>.</p></details>
+      <details><summary>Can I help?</summary><p>Bug reports, ideas and pull requests are welcome on <a href="https://github.com/Agapenordev/sonavelt">GitHub</a>. The <a href="https://github.com/Agapenordev/sonavelt/blob/main/ROADMAP.md">roadmap</a> shows what's next.</p></details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/logo.png" alt="">Sonavelt</a>
+    <div class="links">
+      <a href="https://github.com/Agapenordev/sonavelt">Source code</a>
+      <a href="https://github.com/Agapenordev/sonavelt/releases">Releases</a>
+      <a href="https://github.com/Agapenordev/sonavelt/blob/main/CODE_SIGNING.md">Code signing policy</a>
+      <a href="https://github.com/Agapenordev/sonavelt/blob/main/CODE_SIGNING.md#privacy">Privacy</a>
+      <a href="https://github.com/Agapenordev/sonavelt/blob/main/LICENSE">MIT license</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+// put the visitor's own system first
+if (/Linux|X11/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)) {
+  const win = document.querySelector('[data-os="windows"]'), lin = document.querySelector('[data-os="linux"]');
+  win.classList.replace("primary", "secondary");
+  lin.classList.replace("secondary", "primary");
+  lin.parentNode.insertBefore(lin, win);
+}
+for (const pre of document.querySelectorAll("pre:not([data-nocopy])")) {
+  const b = document.createElement("button");
+  b.className = "copy-btn";
+  b.textContent = "Copy";
+  b.addEventListener("click", () => {
+    navigator.clipboard.writeText(pre.querySelector("code").innerText.trim()).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
+  });
+  pre.appendChild(b);
+}
+</script>
+</body>
+</html>

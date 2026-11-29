@@ -7,6 +7,7 @@
 **One music player for YouTube, internet radio and your own files.**
 Free, no account, no ads. For Linux and Windows.
 
+[**Website**](https://agapenordev.github.io/sonavelt/) ·
 [**Download**](https://github.com/Agapenordev/sonavelt/releases/latest) ·
 [Install](#install) ·
 [Roadmap](ROADMAP.md) ·

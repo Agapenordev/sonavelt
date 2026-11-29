@@ -43,6 +43,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/mpris.rs` | MPRIS media controls over D-Bus (zbus, Linux only): media keys, lock screen, desktop widgets |
 | `src/updater.rs` | GitHub release check, download, validation and swap |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
+| `site/` | The website (one static page). `site/build.sh` adds the app's fonts; `.github/workflows/pages.yml` publishes it to GitHub Pages |
 
 ## Rules that keep this codebase working
 
