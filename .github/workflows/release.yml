@@ -192,3 +192,37 @@ jobs:
           git commit -m "Scoop: Sonavelt $v"
           git pull --rebase origin main
           git push origin HEAD:main
+
+  winget:
+    # Opens the pull request that brings the new version to winget. Runs once the package is in
+    # winget-pkgs and the secret WINGET_TOKEN (a classic token with public_repo scope) is set.
+    needs: [release, windows]
+    if: needs.release.outputs.exists == 'false' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      KOMAC_VERSION: 2.17.2
+    steps:
+      - name: Check winget is set up
+        id: ready
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then echo "No WINGET_TOKEN secret: skipping winget"; exit 0; fi
+          if ! gh api repos/microsoft/winget-pkgs/contents/manifests/a/Agapenordev/Sonavelt >/dev/null 2>&1; then
+            echo "Sonavelt isn't in winget-pkgs yet (submit winget/manifests first): skipping"; exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Submit the new version
+        if: steps.ready.outputs.go == 'true'
+        run: |
+          base=https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION
+          file=komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSLO "$base/$file" && curl -fsSLO "$base/SHA256SUMS"
+          grep "[ *]$file\$" SHA256SUMS | sha256sum -c -
+          tar xzf "$file"
+          v=${{ needs.release.outputs.version }}
+          ./komac update Agapenordev.Sonavelt --version "$v" \
+            --urls "https://github.com/${{ github.repository }}/releases/download/v$v/sonavelt-x86_64-windows.exe" \
+            --release-notes-url "https://github.com/${{ github.repository }}/releases/tag/v$v" --submit

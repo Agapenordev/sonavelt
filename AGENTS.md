@@ -44,6 +44,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/updater.rs` | GitHub release check, download, validation and swap |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
 | `bucket/sonavelt.json` | The Scoop manifest (Windows installs). The Release workflow updates its version, URL and hash |
+| `winget/` | The first winget manifests, for the one-time submission to `microsoft/winget-pkgs`; later versions are submitted by the Release workflow's `winget` job |
 | `site/` | The website (one static page). `site/build.sh` adds the app's fonts; `.github/workflows/pages.yml` publishes it to GitHub Pages |
 
 ## Rules that keep this codebase working
@@ -126,6 +127,8 @@ tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros t
 - `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from a
   Windows job that runs after the Linux one and adds them to the same release; it then commits the
   new version and hash to `bucket/sonavelt.json` so `scoop update` finds it
+- a pull request to winget with the new version (the `winget` job, once the package is in
+  winget-pkgs and the `WINGET_TOKEN` secret is set; it skips itself otherwise)
 
 Once SignPath is set up (see [CODE_SIGNING.md](CODE_SIGNING.md)), the Windows job waits for the
 signing request to be approved on SignPath before it packages the signed `.exe`; without the
