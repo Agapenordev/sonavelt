@@ -2034,6 +2034,9 @@ fn style(ctx: &egui::Context) {
         s.spacing.button_padding = vec2(16.0, 10.0);
         s.spacing.interact_size.y = 36.0;
         s.spacing.menu_margin = Margin::same(8);
+        // egui's default draws a bright bar plus a full-height track whenever the pointer is over a page
+        s.spacing.scroll.foreground_color = false;
+        s.spacing.scroll.active_background_opacity = 0.0;
         s.animation_time = 0.18;
         for (ts, size) in [
             (egui::TextStyle::Body, 14.0),
