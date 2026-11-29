@@ -174,3 +174,21 @@ jobs:
         run: gh release upload "v${{ needs.release.outputs.version }}" (Get-ChildItem dist/*.zip).FullName dist/sonavelt-x86_64-windows.exe dist/SHA256SUMS-windows
         env:
           GH_TOKEN: ${{ github.token }}
+
+      # Scoop installs from bucket/sonavelt.json in this repository: point it at the new release
+      - name: Update Scoop manifest
+        if: needs.release.outputs.exists == 'false' && !inputs.dry_run
+        shell: pwsh
+        run: |
+          $v = "${{ needs.release.outputs.version }}"
+          $m = Get-Content bucket/sonavelt.json -Raw | ConvertFrom-Json
+          $m.version = $v
+          $m.architecture.'64bit'.url = "https://github.com/${{ github.repository }}/releases/download/v$v/sonavelt-x86_64-windows.exe#/sonavelt.exe"
+          $m.architecture.'64bit'.hash = (Get-FileHash dist/sonavelt-x86_64-windows.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("bucket/sonavelt.json", (($m | ConvertTo-Json -Depth 10) -replace "`r`n", "`n") + "`n")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add bucket/sonavelt.json
+          git commit -m "Scoop: Sonavelt $v"
+          git pull --rebase origin main
+          git push origin HEAD:main

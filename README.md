@@ -59,17 +59,22 @@ yt-dlp needs for YouTube). Install them first, then download Sonavelt from
 
 ### Windows
 
+The easiest way is [Scoop](https://scoop.sh). It installs ffmpeg, yt-dlp and deno too, adds
+Sonavelt to the Start menu, and `scoop update sonavelt` gets new versions. Windows doesn't show its
+download warning for apps installed this way.
+
 ```powershell
-winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno
+scoop bucket add sonavelt https://github.com/Agapenordev/sonavelt
+scoop install sonavelt/sonavelt
 ```
 
-Download `sonavelt-…-x86_64-windows.zip`, unzip it into a folder you own (for example
-`Documents\Sonavelt`) and run `sonavelt.exe`.
+Or by hand: install the tools with `winget install Gyan.FFmpeg yt-dlp.yt-dlp DenoLand.Deno`, then
+download `sonavelt-…-x86_64-windows.zip`, unzip it into a folder you own (for example
+`Documents\Sonavelt`) and run `sonavelt.exe`. Windows may stop it the first time because it isn't
+code-signed: on *Windows protected your PC*, choose **More info**, then **Run anyway**.
 
-The Windows build isn't code-signed yet, so Windows may stop it the first time. If you see
-*Windows protected your PC*, choose **More info**, then **Run anyway**. *Smart App Control* has no
-such button and blocks unsigned apps until it's turned off. Signing is being set up: see the
-[code signing policy](CODE_SIGNING.md).
+*Smart App Control*, found on some new Windows 11 PCs, blocks unsigned apps however they're
+installed, until it's turned off. See the [code signing policy](CODE_SIGNING.md).
 
 ### Linux
 
