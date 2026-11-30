@@ -148,6 +148,8 @@ pub struct Library {
     pub radio_songs: Vec<(String, String)>,
     /// Per song: seconds to show synced lyrics later (negative: earlier).
     pub lyric_offsets: HashMap<String, f64>,
+    /// Where the last song (`recent[0]`) was when Sonavelt quit, in seconds.
+    pub resume: f64,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -198,6 +200,7 @@ impl Default for Library {
             listened: HashMap::new(),
             radio_songs: vec![],
             lyric_offsets: HashMap::new(),
+            resume: 0.0,
         }
     }
 }

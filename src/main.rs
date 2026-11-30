@@ -60,6 +60,9 @@ fn main() -> eframe::Result {
             break;
         }
     }
+    if let Some(a) = app.as_mut() {
+        a.save_position();
+    }
     Ok(())
 }
 
@@ -197,6 +200,8 @@ struct App {
     #[cfg(windows)]
     title_color: Option<Color32>,
     quitting: bool,
+    /// Seconds to start the restored last song at, until something is played.
+    resume: Option<f64>,
     picker: Option<String>,
     pick_query: String,
     genre_input: String,
@@ -241,6 +246,7 @@ impl App {
             #[cfg(windows)]
             title_color: None,
             quitting: false,
+            resume: None,
             picker: None,
             pick_query: String::new(),
             genre_input: String::new(),
@@ -299,6 +305,7 @@ impl App {
         if let Some(t) = app.lib.recent.first().cloned() {
             app.queue = vec![t.clone()];
             app.current = Some(t.clone());
+            app.resume = (app.lib.resume > 0.0).then_some(app.lib.resume);
             app.fetch_lyrics();
             app.warm_up(&[t]);
         }
@@ -395,14 +402,15 @@ impl App {
         self.play_gen += 1;
         self.lyric_line = None;
         self.buffering = false;
+        let at = self.resume.take().filter(|_| self.current.as_ref().is_some_and(|c| c.source == t.source)).unwrap_or(0.0);
         match &t.source {
-            Source::Local(p) => engine.play(&p.display().to_string(), 0.0),
+            Source::Local(p) => engine.play(&p.display().to_string(), at),
             Source::Radio(u) => engine.play(u, 0.0),
-            // already downloaded: instant. Otherwise stream while yt-dlp downloads.
+            // already downloaded: instant. Otherwise stream while yt-dlp downloads (from the start: a pipe can't seek).
             Source::YouTube(id) => match sources::youtube_cached(id) {
-                Some(path) => engine.play(&path, 0.0),
+                Some(path) => engine.play(&path, at),
                 None if let Some((url, _)) = self.warm.remove(id).filter(|(_, at)| at.elapsed().as_secs() < 3600) => {
-                    engine.play(&url, 0.0);
+                    engine.play(&url, at);
                     // the address plays now; the cache copy is for replays
                     if self.prefetched.insert(id.clone()) {
                         let id = id.clone();
@@ -529,6 +537,20 @@ impl App {
         }
     }
 
+    /// On quit: remember how far into the last song you were, so the next launch picks up there.
+    fn save_position(&mut self) {
+        let Ok(e) = &self.engine else { return };
+        let last = self.current.as_ref().filter(|c| !c.is_radio() && self.lib.recent.first().is_some_and(|r| r.source == c.source));
+        let at = match last {
+            None => 0.0,
+            Some(_) if e.active() => e.position(),
+            Some(_) => self.resume.unwrap_or(0.0),
+        };
+        // a song that was ending starts over next time instead of finishing at once
+        self.lib.resume = if e.duration().is_some_and(|d| at > d - 5.0) { 0.0 } else { at };
+        self.lib.save();
+    }
+
     fn toggle_play(&mut self) {
         match &self.engine {
             Ok(e) if e.active() => e.set_paused(!e.paused()),
@@ -566,7 +588,10 @@ impl App {
     }
 
     fn position(&self) -> f64 {
-        self.engine.as_ref().map(|e| e.position()).unwrap_or(0.0)
+        match &self.engine {
+            Ok(e) if e.active() => e.position(),
+            _ => self.resume.unwrap_or(0.0),
+        }
     }
 
     fn duration(&self) -> Option<f64> {
@@ -1513,11 +1538,13 @@ impl eframe::App for App {
         }
         egui::Panel::bottom("dock")
             .exact_size(104.0)
+            .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }))
             .show(ui, |ui| self.dock(ui));
         egui::Panel::left("nav")
             .exact_size(232.0)
+            .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(Margin { left: 20, right: 12, top: 24, bottom: 16 }))
             .show(ui, |ui| self.nav(ui));
