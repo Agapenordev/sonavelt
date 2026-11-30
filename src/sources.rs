@@ -12,8 +12,9 @@ const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", 
 /// Start one of the helper programs (ffmpeg, yt-dlp). On Windows without this a console window
 /// would flash up for every song.
 pub fn tool(program: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(program);
+    // wherever it's installed, even after Sonavelt started; yt-dlp finds deno and ffmpeg the same way
+    let mut cmd = Command::new(crate::tools::find(program).unwrap_or_else(|| program.into()));
+    cmd.env("PATH", crate::tools::child_path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

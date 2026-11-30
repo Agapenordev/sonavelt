@@ -1,0 +1,413 @@
+//! The programs Sonavelt plays through: ffmpeg, yt-dlp and deno (which yt-dlp needs for YouTube).
+//! Found wherever they were installed, even after Sonavelt started, or downloaded on request from
+//! their official releases into Sonavelt's own folder, checked against the published SHA-256.
+
+use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+pub const NEEDED: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
+
+/// Where downloaded tools live.
+fn bin_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_default().join("sonavelt").join("bin")
+}
+
+fn exe(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
+/// Folders to look in, Sonavelt's own first. On Windows a program keeps the PATH it started with,
+/// so tools installed afterwards are only in the PATH saved in the registry, which is read fresh.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![bin_dir()];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    #[cfg(windows)]
+    {
+        dirs.extend(windows::saved_path());
+        let local = dirs::data_local_dir().unwrap_or_default();
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        dirs.push(dirs::home_dir().unwrap_or_default().join("scoop").join("shims"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
+    dirs
+}
+
+/// The full path of a tool, if it's installed anywhere Sonavelt knows to look.
+pub fn find(name: &str) -> Option<PathBuf> {
+    search_dirs().into_iter().map(|d| d.join(exe(name))).find(|p| p.is_file())
+}
+
+/// The PATH to give ffmpeg and yt-dlp, so yt-dlp finds deno and ffmpeg the same way.
+pub fn child_path() -> OsString {
+    std::env::join_paths(search_dirs()).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+pub fn missing() -> Vec<&'static str> {
+    NEEDED.into_iter().filter(|n| find(n).is_none()).collect()
+}
+
+enum Pack {
+    Bare,
+    /// The file inside a zip whose path ends like this.
+    Zip(&'static str),
+    TarXz(&'static str),
+}
+
+/// Download address, checksum list and packaging, per tool and platform.
+fn source(name: &str) -> Option<(&'static str, &'static str, Pack)> {
+    let windows = cfg!(windows);
+    Some(match name {
+        "yt-dlp" if windows => (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            Pack::Bare,
+        ),
+        "yt-dlp" => (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            Pack::Bare,
+        ),
+        // the build ffmpeg.org links for Windows (winget's too): half the size of the GitHub one
+        "ffmpeg" if windows => (
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+            Pack::Zip("/bin/ffmpeg.exe"),
+        ),
+        "ffmpeg" => (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+            Pack::TarXz("/bin/ffmpeg"),
+        ),
+        "deno" if windows => (
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum",
+            Pack::Zip("deno.exe"),
+        ),
+        "deno" => (
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip",
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip.sha256sum",
+            Pack::Zip("deno"),
+        ),
+        _ => return None,
+    })
+}
+
+/// The hash for `file` in a checksum list: on its line ("<hash>  file"), or the only hash in a
+/// one-file list (deno's, which is PowerShell output on Windows; gyan.dev's, a bare hash).
+fn expected_hash(list: &str, file: &str) -> Option<String> {
+    let hex = |w: &str| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit());
+    let on_line = list.lines().find(|l| l.split_whitespace().any(|w| w.trim_start_matches('*') == file));
+    on_line.unwrap_or(list).split(|c: char| !c.is_ascii_hexdigit()).find(|w| hex(w)).map(str::to_lowercase)
+}
+
+/// Download, check and unpack one tool into Sonavelt's folder. `progress` goes from 0 to 1000.
+pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
+    let (url, sums, pack) = source(name).ok_or(format!("No download of {name} for this computer"))?;
+    let file = url.rsplit('/').next().unwrap_or(url);
+    let get = |u: &str| ureq::get(u).set("User-Agent", "sonavelt").call().map_err(|e| format!("Couldn't download {name}: {e}"));
+    let list = get(sums)?.into_string().map_err(|e| e.to_string())?;
+    let want = expected_hash(&list, file).ok_or(format!("No checksum published for {file}"))?;
+
+    let dir = bin_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let part = dir.join(format!("{file}.part"));
+    let resp = get(url)?;
+    let total: u64 = resp.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    let (mut body, mut out) = (resp.into_reader(), std::fs::File::create(&part).map_err(|e| e.to_string())?);
+    let (mut hash, mut buf, mut done) = (Sha256::new(), vec![0u8; 1 << 16], 0u64);
+    loop {
+        let n = body.read(&mut buf).map_err(|e| format!("Download of {name} stopped: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        done += n as u64;
+        if let Some(permille) = (done * 1000).checked_div(total) {
+            progress.store(permille as u32, Relaxed);
+        }
+    }
+    drop(out);
+    if hash.hex() != want {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("The {name} download didn't match its published checksum, so it wasn't installed"));
+    }
+
+    let target = dir.join(exe(name));
+    let unpacked = match pack {
+        Pack::Bare => std::fs::rename(&part, &target).map_err(|e| e.to_string()),
+        Pack::Zip(inside) => {
+            let bytes = unzip_one(&part, inside)?;
+            std::fs::write(&target, bytes).map_err(|e| e.to_string())
+        }
+        Pack::TarXz(inside) => {
+            let tmp = dir.join(format!("{name}-unpack"));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            let ok = crate::sources::tool("tar").arg("-xJf").arg(&part).arg("-C").arg(&tmp).status().is_ok_and(|s| s.success());
+            let found = walkdir::WalkDir::new(&tmp).into_iter().flatten().find(|e| e.path().to_string_lossy().replace('\\', "/").ends_with(inside));
+            let moved = match (ok, found) {
+                (true, Some(e)) => std::fs::rename(e.path(), &target).map_err(|e| e.to_string()),
+                _ => Err(format!("Couldn't unpack {name}")),
+            };
+            let _ = std::fs::remove_dir_all(&tmp);
+            moved
+        }
+    };
+    let _ = std::fs::remove_file(&part);
+    unpacked?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    progress.store(1000, Relaxed);
+    Ok(())
+}
+
+/// One file out of a zip: found through the central directory (local headers may leave sizes out),
+/// stored or deflated.
+fn unzip_one(zip: &Path, suffix: &str) -> Result<Vec<u8>, String> {
+    let bad = || "The download isn't a readable zip".to_string();
+    let mut f = std::fs::File::open(zip).map_err(|e| e.to_string())?;
+    let len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let tail_len = len.min(66_000);
+    let mut tail = vec![0u8; tail_len as usize];
+    f.seek(SeekFrom::Start(len - tail_len)).and_then(|_| f.read_exact(&mut tail)).map_err(|e| e.to_string())?;
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as u64;
+    let end = tail.windows(4).rposition(|w| w == [0x50, 0x4b, 0x05, 0x06]).ok_or_else(bad)?;
+    let (count, cd_size, cd_at) = (u16_at(&tail, end + 10), u32_at(&tail, end + 12), u32_at(&tail, end + 16));
+    let mut cd = vec![0u8; cd_size as usize];
+    f.seek(SeekFrom::Start(cd_at)).and_then(|_| f.read_exact(&mut cd)).map_err(|_| bad())?;
+    let mut at = 0;
+    for _ in 0..count {
+        if cd.get(at..at + 46).is_none_or(|h| h[..4] != [0x50, 0x4b, 0x01, 0x02]) {
+            return Err(bad());
+        }
+        let (method, size, name_len) = (u16_at(&cd, at + 10), u32_at(&cd, at + 20), u16_at(&cd, at + 28));
+        let (extra, comment, local) = (u16_at(&cd, at + 30), u16_at(&cd, at + 32), u32_at(&cd, at + 42));
+        let name = String::from_utf8_lossy(cd.get(at + 46..at + 46 + name_len).ok_or_else(bad)?).replace('\\', "/");
+        at += 46 + name_len + extra + comment;
+        if name != suffix && !name.ends_with(&format!("/{}", suffix.trim_start_matches('/'))) {
+            continue;
+        }
+        let mut head = [0u8; 30];
+        f.seek(SeekFrom::Start(local)).and_then(|_| f.read_exact(&mut head)).map_err(|_| bad())?;
+        f.seek(SeekFrom::Start(local + 30 + (u16_at(&head, 26) + u16_at(&head, 28)) as u64)).map_err(|_| bad())?;
+        let data = (&mut f).take(size);
+        let mut out = vec![];
+        match method {
+            0 => data.take(size).read_to_end(&mut out),
+            8 => flate2::read::DeflateDecoder::new(data).read_to_end(&mut out),
+            _ => return Err(bad()),
+        }
+        .map_err(|_| bad())?;
+        return Ok(out);
+    }
+    Err(format!("{suffix} isn't in the download"))
+}
+
+/// SHA-256 (FIPS 180-4), to check downloads against the checksums their projects publish.
+struct Sha256 {
+    h: [u32; 8],
+    block: Vec<u8>,
+    len: u64,
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74,
+    0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d,
+    0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e,
+    0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], block: Vec::with_capacity(64), len: 0 }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len += data.len() as u64;
+        while !data.is_empty() {
+            let take = (64 - self.block.len()).min(data.len());
+            self.block.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.block.len() == 64 {
+                let block: [u8; 64] = self.block[..].try_into().unwrap();
+                self.compress(&block);
+                self.block.clear();
+            }
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let t1 = h
+                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)).wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (s, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    fn hex(mut self) -> String {
+        let bits = self.len * 8;
+        self.update(&[0x80]);
+        while self.block.len() != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_be_bytes());
+        self.h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::path::PathBuf;
+    use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    /// The PATH new programs get (user, then system), with %VARIABLES% expanded.
+    pub fn saved_path() -> Vec<PathBuf> {
+        let read = |root: HKEY, key: &str| -> Option<String> {
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let (key, value) = (wide(key), wide("Path"));
+            let mut size = 0u32;
+            // REG_EXPAND_SZ values come back expanded when asked for as REG_SZ
+            let ok = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) } == 0;
+            if !ok || size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; size as usize / 2 + 1];
+            size = (buf.len() * 2) as u32;
+            let ok = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
+            ok.then(|| String::from_utf16_lossy(&buf[..size as usize / 2]).trim_end_matches('\0').to_string())
+        };
+        [read(HKEY_CURRENT_USER, "Environment"), read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")]
+            .into_iter()
+            .flatten()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_the_standard_vectors() {
+        let hex = |data: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(data);
+            h.hex()
+        };
+        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        // fed in pieces across block boundaries, as a download is
+        let mut h = Sha256::new();
+        for chunk in vec![b'a'; 1000].chunks(7) {
+            h.update(chunk);
+        }
+        assert_eq!(h.hex(), hex(&[b'a'; 1000]));
+    }
+
+    #[test]
+    fn checksum_lists_in_every_format() {
+        let sums = "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c  yt-dlp.exe\n249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d  yt-dlp_linux\n";
+        assert_eq!(expected_hash(sums, "yt-dlp_linux").unwrap(), "249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d");
+        let deno = "\r\nAlgorithm : SHA256\r\nHash      : CBA84B26E0DF5AE7F74FC66B86A95B866872A86292EBD84FA1E959927EDD93BF\r\nPath      : C:\\a\\deno.zip\r\n";
+        assert_eq!(expected_hash(deno, "deno-x86_64-pc-windows-msvc.zip").unwrap(), "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf");
+        let gyan = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd";
+        assert_eq!(expected_hash(gyan, "ffmpeg-release-essentials.zip").unwrap(), gyan);
+        assert_eq!(expected_hash("no hashes here", "x"), None);
+    }
+
+    // Downloads about 150 to 200 MB into Sonavelt's real folder; run with `cargo test -- --ignored installs_every_tool`
+    // (set XDG_DATA_HOME on Linux to try it in a scratch folder).
+    #[test]
+    #[ignore]
+    fn installs_every_tool() {
+        for name in NEEDED {
+            install(name, &AtomicU32::new(0)).unwrap();
+            let path = bin_dir().join(exe(name));
+            assert_eq!(find(name).as_deref(), Some(path.as_path()));
+            let out = std::process::Command::new(&path).arg(if name == "ffmpeg" { "-version" } else { "--version" }).output().unwrap();
+            assert!(out.status.success(), "{name} doesn't run");
+        }
+    }
+
+    #[test]
+    fn one_file_out_of_a_zip() {
+        // a zip with a stored and a deflated file, written by hand
+        fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+            let (mut out, mut cd) = (vec![], vec![]);
+            for (name, data, deflate) in files {
+                let body = if *deflate {
+                    let mut e = flate2::write::DeflateEncoder::new(vec![], flate2::Compression::default());
+                    e.write_all(data).unwrap();
+                    e.finish().unwrap()
+                } else {
+                    data.to_vec()
+                };
+                let method: u16 = if *deflate { 8 } else { 0 };
+                let at = out.len() as u32;
+                out.extend([0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0]);
+                out.extend(method.to_le_bytes());
+                out.extend([0u8; 16]); // time, crc and sizes: left out, as with data descriptors
+                out.extend((name.len() as u16).to_le_bytes());
+                out.extend([0, 0]);
+                out.extend(name.as_bytes());
+                out.extend(&body);
+                cd.extend([0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0]);
+                cd.extend(method.to_le_bytes());
+                cd.extend([0u8; 8]);
+                cd.extend((body.len() as u32).to_le_bytes());
+                cd.extend((data.len() as u32).to_le_bytes());
+                cd.extend((name.len() as u16).to_le_bytes());
+                cd.extend([0u8; 12]);
+                cd.extend(at.to_le_bytes());
+                cd.extend(name.as_bytes());
+            }
+            let cd_at = out.len() as u32;
+            out.extend(&cd);
+            out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+            out.extend((files.len() as u16).to_le_bytes());
+            out.extend((files.len() as u16).to_le_bytes());
+            out.extend((cd.len() as u32).to_le_bytes());
+            out.extend(cd_at.to_le_bytes());
+            out.extend([0, 0]);
+            out
+        }
+        let dir = std::env::temp_dir().join(format!("sonavelt-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.zip");
+        let big = b"ffmpeg ".repeat(5000);
+        std::fs::write(&path, zip(&[("ffmpeg-x/LICENSE.txt", b"license", false), ("ffmpeg-x/bin/ffmpeg.exe", &big, true), ("deno.exe", b"deno", false)]))
+            .unwrap();
+        assert_eq!(unzip_one(&path, "/bin/ffmpeg.exe").unwrap(), big);
+        assert_eq!(unzip_one(&path, "deno.exe").unwrap(), b"deno");
+        assert!(unzip_one(&path, "/bin/ffprobe.exe").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

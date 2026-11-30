@@ -9,6 +9,7 @@ mod mpris;
 mod recommend;
 mod sources;
 mod theme;
+mod tools;
 mod tray;
 mod updater;
 mod viz;
@@ -20,13 +21,18 @@ use library::{Background, Eq, Library, Palette, Source, Track};
 use rand::seq::SliceRandom;
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
 
 const GENRES: &[&str] =
     &["lofi", "jazz", "house", "techno", "synthwave", "chillout", "hiphop", "rock", "classical", "ambient", "reggae", "kpop", "metal", "afrobeat"];
 const ROW_H: f32 = 56.0;
+/// What each program Sonavelt plays through does, for the install screen.
+const NEEDED_TOOLS: [(&str, &str); 3] =
+    [("ffmpeg", "Decodes every song and station"), ("yt-dlp", "Finds and streams YouTube songs"), ("deno", "Lets yt-dlp open YouTube's player")];
 
 fn main() -> eframe::Result {
     library::migrate_from_rustwave();
@@ -82,6 +88,9 @@ impl eframe::App for Window<'_> {
 }
 
 enum Msg {
+    /// ffmpeg, yt-dlp or deno that couldn't be found.
+    ToolsMissing(Vec<&'static str>),
+    ToolsInstalled(Result<(), String>),
     Local(Vec<Track>),
     YouTube(Result<Vec<Track>, String>),
     Radio(Result<Vec<Track>, String>),
@@ -208,6 +217,11 @@ struct App {
     #[cfg(windows)]
     title_color: Option<Color32>,
     quitting: bool,
+    /// Tools Sonavelt can't play without, and the install of them: the tool being downloaded and how far (0 to 1000).
+    tools_missing: Vec<&'static str>,
+    tools_install: Option<(Arc<Mutex<&'static str>>, Arc<AtomicU32>)>,
+    tools_error: Option<String>,
+    tools_later: bool,
     /// Seconds to start the restored last song at, until something is played.
     resume: Option<f64>,
     picker: Option<String>,
@@ -256,6 +270,10 @@ impl App {
             #[cfg(windows)]
             title_color: None,
             quitting: false,
+            tools_missing: vec![],
+            tools_install: None,
+            tools_error: None,
+            tools_later: false,
             resume: None,
             picker: None,
             pick_query: String::new(),
@@ -307,6 +325,7 @@ impl App {
             lib,
         };
         app.scan();
+        app.spawn("tools", || Msg::ToolsMissing(tools::missing()));
         app.check_update(true);
         if app.home.stale() {
             app.refresh_home();
@@ -706,6 +725,25 @@ impl App {
                             self.warm_up(&top);
                         }
                         Err(e) => self.toast(e),
+                    }
+                }
+                Msg::ToolsMissing(m) => {
+                    self.busy.remove("tools");
+                    self.tools_missing = m;
+                }
+                Msg::ToolsInstalled(r) => {
+                    self.busy.remove("tools");
+                    self.tools_install = None;
+                    match r {
+                        Ok(()) => {
+                            self.tools_missing.clear();
+                            self.tools_error = None;
+                            self.toast("Ready to play");
+                        }
+                        Err(e) => {
+                            self.tools_error = Some(e);
+                            self.spawn("tools", || Msg::ToolsMissing(tools::missing()));
+                        }
                     }
                 }
                 Msg::Radio(r) => {
@@ -1590,6 +1628,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.paint_background(ui);
         self.picker_modal(&ctx);
+        self.tools_modal(&ctx);
 
         if let Err(e) = &self.engine {
             egui::Panel::top("err").frame(egui::Frame::new().fill(black(160)).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
@@ -2692,6 +2731,90 @@ impl App {
                 self.quitting = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    /// Without ffmpeg and yt-dlp nothing plays: offer to download them, instead of a list of commands.
+    fn tools_modal(&mut self, ctx: &egui::Context) {
+        if self.tools_missing.is_empty() || self.tools_later {
+            return;
+        }
+        let missing = self.tools_missing.clone();
+        let mut act = 0; // 1 install, 2 later, 3 check again
+        egui::Modal::new(egui::Id::new("tools")).frame(egui::Frame::new().fill(MENU).corner_radius(20).inner_margin(28).stroke(Stroke::new(1.0, HAIR))).show(
+            ctx,
+            |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("One more step").font(FontId::new(34.0, serif())).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Sonavelt plays music through a few free, open-source programs. Sonavelt can download them for you from their official releases, about 200 MB",
+                    )
+                    .color(TEXT2),
+                );
+                ui.add_space(16.0);
+                for name in NEEDED_TOOLS.iter().filter(|(n, _)| missing.contains(n)) {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                    let p = ui.painter();
+                    let current = self.tools_install.as_ref().filter(|(n, _)| *n.lock().unwrap() == name.0).map(|(_, at)| at.load(Relaxed));
+                    p.text(r.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, icon::DOWNLOAD_SIMPLE, FontId::proportional(18.0), TEXT2);
+                    text(p, r.left_top() + vec2(40.0, 4.0), name.0, 15.0, TEXT, 200.0, semibold());
+                    text(p, r.left_top() + vec2(40.0, 24.0), name.1, 12.0, TEXT2, r.width() - 120.0, FontFamily::Proportional);
+                    if let Some(at) = current {
+                        p.text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{}%", at / 10), FontId::monospace(12.0), TEXT2);
+                        let bar = Rect::from_min_size(r.left_bottom() + vec2(40.0, -2.0), vec2(r.width() - 40.0, 2.0));
+                        p.rect_filled(bar, 1, white(20));
+                        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * at as f32 / 1000.0, 2.0)), 1, self.aura.accent);
+                    }
+                }
+                if let Some(e) = &self.tools_error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(e).color(TEXT2));
+                }
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if self.tools_install.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Installing").color(TEXT2));
+                    } else {
+                        let label = if self.tools_error.is_some() { "Try again" } else { "Install" };
+                        if pill(ui, &format!("{}  {label}", icon::DOWNLOAD_SIMPLE), self.aura.accent, INK).clicked() {
+                            act = 1;
+                        }
+                        if pill(ui, "I installed them", white(26), TEXT).on_hover_text("Look for them again").clicked() {
+                            act = 3;
+                        }
+                        if pill(ui, "Later", white(14), TEXT2).clicked() {
+                            act = 2;
+                        }
+                    }
+                });
+            },
+        );
+        match act {
+            1 => {
+                let (current, at) = (Arc::new(Mutex::new(missing[0])), Arc::new(AtomicU32::new(0)));
+                self.tools_install = Some((current.clone(), at.clone()));
+                self.tools_error = None;
+                self.spawn("tools", move || {
+                    for name in missing {
+                        *current.lock().unwrap() = name;
+                        at.store(0, Relaxed);
+                        if let Err(e) = tools::install(name, &at) {
+                            return Msg::ToolsInstalled(Err(e));
+                        }
+                    }
+                    Msg::ToolsInstalled(Ok(()))
+                });
+            }
+            2 => self.tools_later = true,
+            3 => self.spawn("tools", || Msg::ToolsMissing(tools::missing())),
+            _ => {}
+        }
+        if self.tools_install.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 

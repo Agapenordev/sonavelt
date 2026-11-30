@@ -2987,6 +2987,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui-phosphor",
+ "flate2",
  "image",
  "ksni",
  "lofty",

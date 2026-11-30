@@ -11,6 +11,7 @@ repository = "https://github.com/Agapenordev/sonavelt"
 cpal = "0.18"
 dirs = "6"
 eframe = { version = "0.36", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+flate2 = "1"
 egui-phosphor = { version = "0.14", features = ["regular", "fill"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "ico"] }
 lofty = "0.24.0"
@@ -29,7 +30,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27", default-features = false }
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
 
 # the .exe's own icon, for Explorer, the desktop and the taskbar
 [target.'cfg(windows)'.build-dependencies]

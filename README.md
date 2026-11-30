@@ -54,8 +54,9 @@ Free, no account, no ads. For Linux and Windows.
 ## Install
 
 Sonavelt plays music through two free tools: **ffmpeg** and **yt-dlp** (plus **deno**, which
-yt-dlp needs for YouTube). Install them first, then download Sonavelt from
-[Releases](https://github.com/Agapenordev/sonavelt/releases/latest).
+yt-dlp needs for YouTube). If they're missing, Sonavelt offers to download them for you from their
+official releases (about 200 MB, checked against their published checksums). You can also
+install them yourself, as below.
 
 ### Windows
 
