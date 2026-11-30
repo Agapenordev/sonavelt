@@ -1,5 +1,5 @@
 {
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "One music player for YouTube, internet radio and your own files, with synced lyrics",
   "homepage": "https://agapenordev.github.io/sonavelt/",
   "license": "MIT",
@@ -10,8 +10,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Agapenordev/sonavelt/releases/download/v0.5.2/sonavelt-x86_64-windows.exe#/sonavelt.exe",
-      "hash": "b6b3f04fd1ce3dfc12c0e23a0fe8279e9808c95de795dfebc1cc4c670fac571c"
+      "url": "https://github.com/Agapenordev/sonavelt/releases/download/v0.5.3/sonavelt-x86_64-windows.exe#/sonavelt.exe",
+      "hash": "a11ce01e1debf9ea0aaef42abba88766502d06aea1f624d276bf08057e33f9b6"
     }
   },
   "bin": "sonavelt.exe",
