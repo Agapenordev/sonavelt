@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Mono samples kept of what was just played, for the spectrum view.
+pub const SCOPE: usize = 2048;
+
 #[derive(Default)]
 struct Shared {
     buf: Mutex<VecDeque<f32>>,
@@ -22,6 +25,8 @@ struct Shared {
     generation: AtomicU64,
     duration_ms: AtomicU64,
     error: Mutex<Option<String>>,
+    /// The last `SCOPE` samples played, mixed to mono.
+    scope: Mutex<VecDeque<f32>>,
 }
 
 pub struct Engine {
@@ -45,6 +50,8 @@ impl Engine {
         let config: cpal::StreamConfig = supported.config();
         let shared = Arc::new(Shared::default());
         shared.volume.store(0.7f32.to_bits(), Relaxed);
+        // reserved up front so the audio callback never allocates
+        shared.scope.lock().unwrap().reserve(SCOPE + 1);
         let stream = match format {
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone()),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared.clone()),
@@ -127,6 +134,10 @@ impl Engine {
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
     }
+    /// The last `SCOPE` samples played (mono), and their sample rate.
+    pub fn scope(&self) -> (Vec<f32>, u32) {
+        (self.shared.scope.lock().unwrap().iter().copied().collect(), self.rate)
+    }
     /// RMS of the last audio block, left and right.
     pub fn levels(&self) -> [f32; 2] {
         self.shared.levels.each_ref().map(|l| f32::from_bits(l.load(Relaxed)))
@@ -144,12 +155,19 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal:
                 let mut buf = sh.buf.lock().unwrap();
                 let mut frames = 0;
                 let mut sq = [0.0f32; 2];
+                let mut scope = sh.scope.lock().unwrap();
                 for frame in out.chunks_mut(ch) {
                     let have = !paused && buf.len() >= ch;
+                    let mut mono = 0.0;
                     for (c, s) in frame.iter_mut().enumerate() {
                         let v = if have { buf.pop_front().unwrap_or(0.0) } else { 0.0 };
                         sq[c.min(1)] += v * v;
+                        mono += v;
                         *s = T::from_sample(v * vol);
+                    }
+                    scope.push_back(mono / ch as f32);
+                    if scope.len() > SCOPE {
+                        scope.pop_front();
                     }
                     frames += have as u64;
                 }

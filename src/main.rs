@@ -2,6 +2,7 @@
 
 mod art;
 mod audio;
+mod discord;
 mod library;
 mod logo;
 mod mpris;
@@ -84,6 +85,8 @@ enum Msg {
     Local(Vec<Track>),
     YouTube(Result<Vec<Track>, String>),
     Radio(Result<Vec<Track>, String>),
+    /// The list saved from the last visit, for the list named by the label.
+    RadioCached(String, Option<Vec<Track>>),
     Resolved(u64, Result<String, String>),
     /// Videos whose addresses were looked up, and the addresses found.
     Warmed(Vec<String>, Vec<(String, String)>),
@@ -110,6 +113,8 @@ enum View {
     Heard,
     Queue,
     Playlist(String),
+    /// A playlist made for you, by its place in `Home::mixes`.
+    Mix(usize),
     Settings,
 }
 
@@ -190,10 +195,13 @@ struct App {
     listen_clock: Instant,
     /// Seconds heard of the current song, and whether that has already counted as a play.
     session_heard: (f64, bool),
-    marquee_phase: f32,
+    /// The no-lyrics spectrum: bar heights (falling smoothly) and their peak caps with hold time left.
+    bars: Vec<f32>,
+    peaks: Vec<(f32, f32)>,
     logo: egui::TextureHandle,
     tray: Option<tray::Handle>,
     mpris: Option<mpris::Mpris>,
+    discord: Option<discord::Discord>,
     tray_rx: Receiver<tray::TrayCmd>,
     tray_state: (String, bool),
     /// The color last given to the Windows title bar.
@@ -237,10 +245,12 @@ impl App {
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
         let tray = tray::spawn(tray_tx, ctx.clone());
         let mut app = Self {
-            marquee_phase: 0.0,
+            bars: vec![],
+            peaks: vec![],
             logo: logo_texture(&ctx),
             tray,
             mpris,
+            discord: discord::Discord::spawn(),
             tray_rx,
             tray_state: (String::new(), false),
             #[cfg(windows)]
@@ -310,6 +320,16 @@ impl App {
             app.warm_up(&[t]);
         }
         app.warm_home();
+        // once a day, every station list and its logos, saved so the Radio page opens ready
+        if sources::radio_lists_stale() {
+            std::thread::spawn(|| {
+                for (q, by_tag) in std::iter::once(("", false)).chain(GENRES.iter().map(|g| (*g, true))) {
+                    if let Ok(list) = sources::radio_search(q, by_tag) {
+                        art::warm_disk(list);
+                    }
+                }
+            });
+        }
         app
     }
 
@@ -339,7 +359,9 @@ impl App {
     }
 
     fn search_radio(&mut self, query: String, by_tag: bool, label: String) {
-        self.radio_label = label;
+        self.radio_label = label.clone();
+        let q = query.clone();
+        self.spawn("radio-cached", move || Msg::RadioCached(label, sources::radio_cached(&q, by_tag)));
         self.spawn("radio", move || Msg::Radio(sources::radio_search(&query, by_tag)));
     }
 
@@ -689,8 +711,24 @@ impl App {
                 Msg::Radio(r) => {
                     self.busy.remove("radio");
                     match r {
-                        Ok(v) => self.radios = v,
+                        Ok(v) => {
+                            // every logo starts loading now, not only once its card scrolls into view
+                            for t in &v {
+                                self.art.get(t);
+                            }
+                            self.radios = v;
+                        }
                         Err(e) => self.toast(format!("Radio directory unreachable: {e}")),
+                    }
+                }
+                Msg::RadioCached(label, list) => {
+                    self.busy.remove("radio-cached");
+                    // only while the fresh list is still on its way, and still the one asked for
+                    if let Some(v) = list.filter(|_| self.busy.contains("radio") && self.radio_label == label) {
+                        for t in &v {
+                            self.art.get(t);
+                        }
+                        self.radios = v;
                     }
                 }
                 Msg::Warmed(asked, found) => {
@@ -1235,6 +1273,7 @@ impl App {
             View::Settings | View::Home | View::Heard => &self.queue[..0],
             View::Queue => &self.queue,
             View::Playlist(n) => self.lib.playlists.get(n).map(Vec::as_slice).unwrap_or(&[]),
+            View::Mix(i) => self.home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
         }
         .to_vec()
     }
@@ -1270,7 +1309,7 @@ impl App {
             playing_idx,
             names: &names,
             removable,
-            suggested: false,
+            suggested: matches!(which, View::Mix(_)),
             why: None,
             playing: self.playing(),
             level: self.level,
@@ -1310,6 +1349,7 @@ impl App {
         match &cur {
             Some(t) => match self.art.get_hi(t) {
                 Some(a) => draw_art(&p, a, cover, 18),
+                None if t.is_radio() => viz::station_cover(&p, cover, &t.key(), &t.title, 18),
                 None => viz::fallback_cover(&p, cover, &t.key(), &t.title, 18),
             },
             None => {
@@ -1363,10 +1403,10 @@ impl App {
                 self.list(ui, View::NowPlaying);
                 return;
             }
-            // no lyrics (radio, not found, still searching): no tabs, the kinetic type fills the column
+            // no lyrics (radio, not found, still searching): no tabs, the spectrum fills the column
             let has_lyrics = cur.as_ref().is_some_and(|t| matches!(self.lyrics.get(&t.key()), Some(Ok(_))));
             if !has_lyrics {
-                self.marquee(ui);
+                self.no_lyrics(ui);
                 return;
             }
             self.lyrics(ui);
@@ -1516,6 +1556,26 @@ impl App {
                 ui.add_space(20.0);
                 self.list(ui, View::Playlist(name));
             }
+            View::Mix(i) => {
+                let Some(mix) = self.home.mixes.get(i).cloned() else { return self.set_view(View::Home) };
+                self.header(ui, &mix.title, &format!("Made for you · {} songs", mix.tracks.len()));
+                ui.label(RichText::new(&mix.subtitle).size(13.0).color(TEXT2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    self.play_buttons(ui, mix.tracks.clone());
+                    if self.lib.playlists.contains_key(&mix.title) {
+                        if pill(ui, &format!("{}  In your playlists", icon::CHECK), white(26), TEXT).clicked() {
+                            self.set_view(View::Playlist(mix.title.clone()));
+                        }
+                    } else if pill(ui, &format!("{}  Save to your playlists", icon::PLUS), white(26), TEXT).clicked() {
+                        self.lib.playlists.insert(mix.title.clone(), mix.tracks.clone());
+                        self.lib.save();
+                        self.toast(format!("Saved {} to your playlists", mix.title));
+                    }
+                });
+                ui.add_space(20.0);
+                self.list(ui, View::Mix(i));
+            }
         }
     }
 }
@@ -1604,6 +1664,7 @@ impl RowCtx<'_> {
 fn art_img(p: &egui::Painter, cache: &mut ArtCache, t: &Track, r: Rect, radius: u8) {
     match cache.get(t) {
         Some(a) => draw_art(p, a, r, radius),
+        None if t.is_radio() => viz::station_cover(p, r, &t.key(), &t.title, radius),
         None => viz::fallback_cover(p, r, &t.key(), &t.title, radius),
     }
 }
@@ -2079,7 +2140,7 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-// ---------- settings, kinetic type, picker, tray ----------
+// ---------- settings, no-lyrics spectrum, picker, tray ----------
 
 impl App {
     fn paint_background(&mut self, ui: &mut Ui) {
@@ -2100,37 +2161,68 @@ impl App {
         }
     }
 
-    /// Kinetic type for songs without lyrics: the title and artist in huge serif rows that
-    /// slide in alternating directions, quickening with the music.
-    fn marquee(&mut self, ui: &mut Ui) {
+    /// Songs without lyrics: a big heading and a spectrum analyzer of what's playing, bass to
+    /// treble, with peak caps that hang a moment and fall, like on a hi-fi.
+    fn no_lyrics(&mut self, ui: &mut Ui) {
         let Some(t) = self.current.clone() else { return };
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        // moves only while music plays; the per-frame repaint then comes from `tick`
-        if self.lib.settings.motion && self.playing() {
-            self.marquee_phase += dt * (1.0 + 1.2 * self.level);
-        }
+        let (heading, sub) = if t.is_radio() {
+            ("Live radio", self.radio_now.clone().map_or_else(|| t.title.clone(), |s| format!("On air: {s}")))
+        } else if t.title.to_lowercase().contains("instrumental") {
+            ("Instrumental", "The music by pitch: bass on the left, treble on the right".to_string())
+        } else if self.busy.contains("lyrics") {
+            ("Looking for lyrics", "The music by pitch: bass on the left, treble on the right".to_string())
+        } else {
+            ("No lyrics for this one", "The music by pitch: bass on the left, treble on the right".to_string())
+        };
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
-        let r = Rect::from_min_max(area.min + vec2(0.0, 16.0), area.max - vec2(0.0, 16.0));
-        let p = ui.painter().with_clip_rect(r);
-        let size = (r.height() / 4.2).clamp(48.0, 150.0);
-        let rows = ((r.height() / (size * 0.92)).floor() as usize).max(1);
-        let gap = (r.height() - rows as f32 * size * 0.92) / 2.0;
-        for i in 0..rows {
-            let second = if t.is_radio() { self.radio_now.as_ref().unwrap_or(&t.artist) } else { &t.artist };
-            let text = if i % 2 == 0 { &t.title } else { second };
-            let col = if i == rows / 2 { self.aura.accent.gamma_multiply(0.45 + 0.4 * self.level) } else { white((16.0 + 22.0 * self.level) as u8) };
-            let g = p.layout_no_wrap(format!("{text}  —  "), FontId::new(size, serif()), col);
-            let w = g.size().x.max(1.0);
-            let dir = if i % 2 == 0 { -1.0 } else { 1.0 };
-            let speed = 26.0 + 14.0 * (i % 3) as f32;
-            let offset = (self.marquee_phase * speed * dir).rem_euclid(w);
-            let y = r.top() + gap + i as f32 * size * 0.92;
-            let mut x = r.left() - offset - 40.0;
-            while x < r.right() + 40.0 {
-                p.galley(pos2(x, y), g.clone(), col);
-                x += w;
+        let h = (area.height() * 0.42).clamp(120.0, 300.0);
+        let top = area.center().y - (h * 1.4 + 120.0) / 2.0;
+        let p = ui.painter().clone();
+        text(&p, pos2(area.left(), top), heading, 56.0, TEXT, area.width(), serif());
+        text(&p, pos2(area.left(), top + 72.0), &sub, 14.0, TEXT2, area.width() - 16.0, FontFamily::Proportional);
+
+        let width = area.width() - 16.0;
+        let n = (((width + 4.0) / 16.0).floor() as usize).clamp(12, 64);
+        let live = match &self.engine {
+            Ok(e) if self.playing() => {
+                let (samples, rate) = e.scope();
+                viz::bands(&samples, rate, n)
             }
+            _ => vec![0.0; n],
+        };
+        self.bars.resize(n, 0.0);
+        self.peaks.resize(n, (0.0, 0.0));
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        for ((bar, peak), v) in self.bars.iter_mut().zip(self.peaks.iter_mut()).zip(live) {
+            // up at once, down smoothly, so beats punch and the rest settles
+            *bar = if v > *bar { v } else { *bar + (v - *bar) * (1.0 - (-dt / 0.12).exp()) };
+            if *bar >= peak.0 {
+                *peak = (*bar, 0.5);
+            } else if peak.1 > 0.0 {
+                peak.1 -= dt;
+            } else {
+                peak.0 = (peak.0 - dt * 0.7).max(0.0);
+            }
+        }
+
+        let gap = 4.0;
+        let bw = (width - gap * (n - 1) as f32) / n as f32;
+        let base = top + 120.0 + h;
+        let accent = self.aura.accent;
+        for (i, (bar, peak)) in self.bars.iter().zip(&self.peaks).enumerate() {
+            let x = area.left() + i as f32 * (bw + gap);
+            let bh = 4.0 + (h - 4.0) * bar;
+            p.rect_filled(Rect::from_min_max(pos2(x, base - bh), pos2(x + bw, base)), 3, accent);
+            // the bars mirrored faintly below, as on a glossy shelf
+            p.rect_filled(Rect::from_min_max(pos2(x, base + 4.0), pos2(x + bw, base + 4.0 + bh * 0.3)), 3, accent.gamma_multiply(0.16));
+            if peak.0 > 0.02 {
+                let y = base - 4.0 - (h - 4.0) * peak.0 - 8.0;
+                p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(bw, 4.0)), 2, TEXT.gamma_multiply(0.85));
+            }
+        }
+        if self.bars.iter().chain(self.peaks.iter().map(|p| &p.0)).any(|v| *v > 0.001) {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2196,8 +2288,17 @@ impl App {
             for shelf in &mut shelves {
                 shelf.tracks.retain(|t| !self.lib.dismissed(t));
             }
-            for (n, shelf) in shelves.iter().enumerate().filter(|(_, s)| !s.tracks.is_empty()) {
-                self.shelf(ui, n, shelf);
+            let mixes_at = shelves.len().min(2);
+            for (n, shelf) in shelves.iter().enumerate() {
+                if n == mixes_at {
+                    self.mix_shelf(ui);
+                }
+                if !shelf.tracks.is_empty() {
+                    self.shelf(ui, n, shelf);
+                }
+            }
+            if mixes_at == shelves.len() {
+                self.mix_shelf(ui);
             }
             if self.home.shelves.is_empty() && self.busy.contains("home") {
                 ui.add_space(24.0);
@@ -2239,6 +2340,45 @@ impl App {
         }
         if let Some(a) = act {
             self.apply(a, &shelf.tracks);
+        }
+    }
+
+    /// Playlists made for you, as cards with a cover of their first four songs; a click opens one.
+    fn mix_shelf(&mut self, ui: &mut Ui) {
+        if self.home.mixes.is_empty() {
+            return;
+        }
+        ui.add_space(28.0);
+        ui.label(RichText::new("Playlists for you").font(FontId::new(30.0, serif())).color(TEXT));
+        ui.label(RichText::new("Made from what you play. Save the ones you like").size(13.0).color(TEXT2));
+        ui.add_space(12.0);
+        let gap = 20.0;
+        let width = ui.available_width() - 12.0;
+        let (cols, cw) = card_columns(width, 176.0, gap);
+        let (band, _) = ui.allocate_exact_size(vec2(width, cw + 64.0), Sense::hover());
+        let mut open = None;
+        for (i, mix) in self.home.mixes.iter().take(cols).enumerate() {
+            let rect = Rect::from_min_size(band.min + vec2(i as f32 * (cw + gap), 0.0), vec2(cw, cw + 64.0));
+            let resp = ui.interact(rect, ui.id().with(("mix", i)), Sense::click());
+            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+            let img = Rect::from_min_size(rect.min, vec2(cw, cw));
+            let p = ui.painter();
+            let half = (cw - 4.0) / 2.0;
+            for (k, t) in mix.tracks.iter().take(4).enumerate() {
+                let cell = Rect::from_min_size(img.min + vec2((k % 2) as f32 * (half + 4.0), (k / 2) as f32 * (half + 4.0)), Vec2::splat(half));
+                art_img(p, &mut self.art, t, cell, 8);
+            }
+            if hover > 0.0 {
+                p.rect_filled(img, 8, black((60.0 * hover) as u8));
+            }
+            text(p, img.left_bottom() + vec2(2.0, 12.0), &mix.title, 15.0, TEXT, cw - 4.0, semibold());
+            text(p, img.left_bottom() + vec2(2.0, 33.0), &format!("{} songs", mix.tracks.len()), 13.0, TEXT2, cw - 4.0, FontFamily::Proportional);
+            if resp.on_hover_text(&mix.subtitle).clicked() {
+                open = Some(i);
+            }
+        }
+        if let Some(i) = open {
+            self.set_view(View::Mix(i));
         }
     }
 
@@ -2379,7 +2519,7 @@ impl App {
 
     /// Keep media keys, lock screens and desktop widgets in step with what's playing.
     fn mpris_tick(&mut self) {
-        if self.mpris.is_none() {
+        if self.mpris.is_none() && self.discord.is_none() {
             return;
         }
         let status = match (&self.engine, &self.current) {
@@ -2400,7 +2540,13 @@ impl App {
                 };
                 let art = match &t.source {
                     Source::YouTube(id) => Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
-                    Source::Radio(_) => t.art.clone(),
+                    // the logo the app found and shows; `art` itself lists the logo and website, space-separated
+                    Source::Radio(_) => art::logo_url(t).or_else(|| {
+                        // not loaded yet: the listed logo, if it is a picture rather than the website
+                        let first = t.art.as_deref()?.split_whitespace().next()?;
+                        let path = first.split(['?', '#']).next().unwrap_or(first).to_lowercase();
+                        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico"].iter().any(|e| path.ends_with(e)).then(|| first.to_string())
+                    }),
                     Source::Local(_) => None,
                 };
                 let length = if t.is_radio() { None } else { self.duration() };
@@ -2408,6 +2554,25 @@ impl App {
             }
         };
         let position = self.position();
+        if let Some(d) = &mut self.discord {
+            let start_ms = discord::now_ms().saturating_sub((position * 1000.0) as u64);
+            // YouTube titles carry "Artist - Song [Music Video]"; Discord gets them cleaned, like the lyrics search does
+            let (artist, title) = match &self.current {
+                Some(t) if matches!(t.source, Source::YouTube(_)) => sources::clean_title(t),
+                // a station's "artist" is its tags; Discord gets "Live radio" instead
+                Some(t) if t.is_radio() && self.radio_now.is_none() => (String::new(), now.title.clone()),
+                _ => (now.artist.clone(), now.title.clone()),
+            };
+            d.update((self.lib.settings.discord && now.status == "Playing").then(|| discord::Song {
+                title,
+                artist,
+                album: now.album.clone(),
+                // hqdefault is 4:3 with black bars baked in; mqdefault is the same frame at 16:9, which Discord crops to a clean square
+                art: now.art.as_ref().map(|a| a.replace("/hqdefault.jpg", "/mqdefault.jpg")),
+                start_ms,
+                end_ms: now.length.map(|l| start_ms + (l * 1000.0) as u64),
+            }));
+        }
         if let Some(m) = &mut self.mpris {
             m.update(now, position);
         }
@@ -2646,6 +2811,7 @@ impl App {
             let s = &mut self.lib.settings;
             let desc = if tray { "Closing the window keeps the music going. Quit from the tray" } else { "No tray found on your desktop, so closing quits" };
             row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+            row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
             let mut rescan = false;
             row(ui, "Music folder", "Where Your files looks for songs", |ui| {
                 let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Folder", icon::FOLDER_SIMPLE), 260.0, 14.0));

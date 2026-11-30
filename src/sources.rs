@@ -280,7 +280,9 @@ pub fn radio_now(url: &str) -> Option<String> {
 /// `StreamTitle='Artist - Song';StreamUrl='';` -> "Artist - Song"
 fn parse_icy(meta: &str) -> Option<String> {
     let title = meta.split("StreamTitle='").nth(1)?.split("';").next()?.trim();
-    (!title.is_empty() && title != "-").then(|| crate::library::plain_text(title))
+    // some stations put their web address there instead of a song ("Tracklist: https://...")
+    let link = title.contains("://") || title.contains("www.");
+    (!title.is_empty() && title != "-" && !link).then(|| crate::library::plain_text(title))
 }
 
 /// Hand-picked stations that are reliably great.
@@ -311,6 +313,29 @@ pub fn curated_radios() -> Vec<Track> {
     .collect()
 }
 
+/// Where a station list (Most loved, a genre) is kept between visits; name searches aren't kept.
+fn radio_list_file(query: &str, by_tag: bool) -> Option<std::path::PathBuf> {
+    let name = if query.is_empty() {
+        "most-loved".to_string()
+    } else if by_tag {
+        format!("tag-{}", query.replace(|c: char| !c.is_alphanumeric(), "-"))
+    } else {
+        return None;
+    };
+    Some(dirs::cache_dir()?.join("sonavelt").join("radio").join(format!("{name}.json")))
+}
+
+/// Saved station lists are a day old or missing: time to fetch them all again in the background.
+pub fn radio_lists_stale() -> bool {
+    let age = radio_list_file("", false).and_then(|f| std::fs::metadata(f).ok()?.modified().ok()?.elapsed().ok());
+    age.is_none_or(|a| a.as_secs() > 24 * 3600)
+}
+
+/// The station list from the last visit, to show at once while a fresh one loads.
+pub fn radio_cached(query: &str, by_tag: bool) -> Option<Vec<Track>> {
+    serde_json::from_slice(&std::fs::read(radio_list_file(query, by_tag)?).ok()?).ok()
+}
+
 /// Search radio-browser.info by tag (genre) or name; empty query = most voted worldwide.
 pub fn radio_search(query: &str, by_tag: bool) -> Result<Vec<Track>, String> {
     let base = "https://de1.api.radio-browser.info/json/stations";
@@ -325,13 +350,50 @@ pub fn radio_search(query: &str, by_tag: bool) -> Result<Vec<Track>, String> {
             .query("limit", "80")
     };
     let list: Vec<Value> = req.set("User-Agent", UA).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
-    let stations: Vec<Track> = list.iter().filter_map(station).collect();
+    // a name search is a station you asked for; lists and genres should hold music only
+    let stations: Vec<Track> = list.iter().filter(|s| !query.is_empty() && !by_tag || music_station(s)).filter_map(station).collect();
     // radio-browser still lists some streams that have moved or died; check them all at once
     let alive: Vec<bool> = std::thread::scope(|s| {
         let jobs: Vec<_> = stations.iter().map(|t| s.spawn(move || stream_alive(&t.source))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or(None) != Some(false)).collect()
     });
-    Ok(stations.into_iter().zip(alive).filter_map(|(t, ok)| ok.then_some(t)).collect())
+    let stations: Vec<Track> = stations.into_iter().zip(alive).filter_map(|(t, ok)| ok.then_some(t)).collect();
+    if let Some(file) = radio_list_file(query, by_tag)
+        && let Ok(json) = serde_json::to_vec(&stations)
+    {
+        let _ = std::fs::create_dir_all(file.parent().unwrap());
+        let _ = std::fs::write(file, json);
+    }
+    Ok(stations)
+}
+
+/// Tags of talk, news, sport and religious stations.
+const TALK: &[&str] = &[
+    "news",
+    "talk",
+    "politics",
+    "political",
+    "information",
+    "info",
+    "sport",
+    "sports",
+    "culture",
+    "religion",
+    "religious",
+    "quran",
+    "coran",
+    "islamic",
+    "sermon",
+    "comedy",
+    "новости",
+    "اسلامي",
+    "دين",
+];
+
+/// A station that plays music: tagged (untagged ones are often talk), and with no talk or news tag.
+fn music_station(s: &Value) -> bool {
+    let tags = s["tags"].as_str().unwrap_or("").to_lowercase();
+    !tags.trim().is_empty() && !tags.split(|c: char| !c.is_alphanumeric()).any(|w| TALK.contains(&w))
 }
 
 fn station(s: &Value) -> Option<Track> {
@@ -386,6 +448,10 @@ pub struct Lyrics {
 }
 
 pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
+    // the search drops "(Instrumental)" with the other brackets, and would find the sung version's words
+    if t.title.to_lowercase().contains("instrumental") {
+        return Err("No lyrics: instrumental".into());
+    }
     let (artist, title) = clean_title(t);
     let search = |query: &[(&str, &str)]| -> Result<Vec<Value>, String> {
         let mut req = ureq::get("https://lrclib.net/api/search").set("User-Agent", UA);
@@ -402,7 +468,9 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     if hits.is_empty() {
         hits = search(&[("q", &title)])?;
     }
-    let hit = best_lyrics(&hits, &artist, t.duration).ok_or("No lyrics found")?;
+    // "Artist - Song" names the artist for sure; a bare song title only has the channel, which may be a lyrics channel
+    let sure = t.title.contains(" - ");
+    let hit = best_lyrics(&hits, &artist, sure, t.duration).ok_or("No lyrics found")?;
     if let Some(synced) = hit["syncedLyrics"].as_str() {
         return Ok(Lyrics { synced: true, lines: parse_lrc(synced) });
     }
@@ -410,9 +478,9 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     Ok(Lyrics { synced: false, lines: plain.lines().map(|l| (0.0, l.to_string())).collect() })
 }
 
-/// The search hit that is this song: by the same artist or of the same length, synced if possible.
-/// A title-only search otherwise returns another artist's song with the same name.
-fn best_lyrics<'a>(hits: &'a [Value], artist: &str, duration: Option<f64>) -> Option<&'a Value> {
+/// The search hit that is this song: by the same artist (or, when the artist is only a guess, of the
+/// same length), synced if possible. A title-only search otherwise returns another artist's song with the same name.
+fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, duration: Option<f64>) -> Option<&'a Value> {
     let want = crate::library::artist_key(artist);
     hits.iter()
         .enumerate()
@@ -424,13 +492,13 @@ fn best_lyrics<'a>(hits: &'a [Value], artist: &str, duration: Option<f64>) -> Op
             let same_length = matches!((duration, h["duration"].as_f64()), (Some(a), Some(b)) if (a - b).abs() < 8.0);
             ((same_artist, same_length, h["syncedLyrics"].is_string(), std::cmp::Reverse(i)), h)
         })
-        .filter(|((same_artist, same_length, ..), _)| *same_artist || *same_length)
+        .filter(|((same_artist, same_length, ..), _)| *same_artist || (!artist_sure && *same_length))
         .max_by_key(|(rank, _)| *rank)
         .map(|(_, h)| h)
 }
 
 /// "Artist - Song (Official Video) [4K]" -> ("Artist", "Song")
-fn clean_title(t: &Track) -> (String, String) {
+pub fn clean_title(t: &Track) -> (String, String) {
     let mut s = String::new();
     let mut depth = 0;
     for c in t.title.chars() {
@@ -503,6 +571,18 @@ mod tests {
         assert_eq!(parse_icy("StreamTitle='It's Here - Song';"), Some("It's Here - Song".into()));
         assert_eq!(parse_icy("StreamTitle='';"), None);
         assert_eq!(parse_icy("StreamUrl='x';"), None);
+        assert_eq!(parse_icy("StreamTitle='Tracklist: https://dancewave.online/';"), None);
+    }
+
+    #[test]
+    fn talk_and_untagged_stations_are_not_music() {
+        let tagged = |tags: &str| serde_json::json!({ "tags": tags });
+        assert!(music_station(&tagged("club dance electronic house trance")));
+        assert!(music_station(&tagged("80s,national,pop,public radio,variety")));
+        assert!(!music_station(&tagged("music,news,persian,rfe-rl,talk")));
+        assert!(!music_station(&tagged("aac,information,public radio,radio france")));
+        assert!(!music_station(&tagged("اسلامي,دين")));
+        assert!(!music_station(&tagged("")));
     }
 
     #[test]
@@ -541,11 +621,13 @@ mod tests {
         };
         let hits = [hit("JMSN", 262.0, true), hit("David Kushner", 181.0, false), hit("David Kushner", 181.0, true)];
         let artist = |h: Option<&Value>| h.map(|h| (h["artistName"].as_str().unwrap().to_string(), h["syncedLyrics"].is_string()));
-        assert_eq!(artist(best_lyrics(&hits, "David Kushner", Some(183.0))), Some(("David Kushner".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "David Kushner", false, Some(183.0))), Some(("David Kushner".into(), true)));
         // a lyrics channel uploaded it: the length still finds it
-        assert_eq!(artist(best_lyrics(&hits, "7clouds", Some(183.0))), Some(("David Kushner".into(), true)));
-        assert_eq!(artist(best_lyrics(&hits, "7clouds", Some(400.0))), None);
-        assert_eq!(artist(best_lyrics(&hits, "", None)), Some(("JMSN".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, Some(183.0))), Some(("David Kushner".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, Some(400.0))), None);
+        assert_eq!(artist(best_lyrics(&hits, "", false, None)), Some(("JMSN".into(), true)));
+        // "Marvel83' - Dirty Dog", an instrumental: another artist's song of the same length is not it
+        assert_eq!(artist(best_lyrics(&hits, "Marvel83'", true, Some(183.0))), None);
     }
 }
 

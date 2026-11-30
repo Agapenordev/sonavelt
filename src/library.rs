@@ -94,6 +94,8 @@ pub struct Settings {
     pub beat: bool,
     pub ui_scale: f32,
     pub close_to_tray: bool,
+    /// Show the song on your Discord profile (Rich Presence).
+    pub discord: bool,
     /// Even out loudness between songs.
     pub level: bool,
     pub eq: Eq,
@@ -125,6 +127,7 @@ impl Default for Settings {
             beat: true,
             ui_scale: 1.0,
             close_to_tray: true,
+            discord: false,
             level: true,
             eq: Eq::Off,
         }

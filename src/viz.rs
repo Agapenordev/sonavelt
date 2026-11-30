@@ -119,6 +119,84 @@ pub fn eq(p: &Painter, center: Pos2, t: f32, level: f32, playing: bool, color: C
     }
 }
 
+/// Loudness per frequency band, 0 to 1, of the last samples played: `n` bands evenly spaced in
+/// pitch from 40 Hz to 16 kHz, as on a hi-fi spectrum analyzer.
+pub fn bands(samples: &[f32], rate: u32, n: usize) -> Vec<f32> {
+    if samples.len() < 64 || rate == 0 {
+        return vec![0.0; n];
+    }
+    // the FFT wants a power of two: the newest samples that fit one
+    let len = 1usize << (usize::BITS - 1 - samples.len().leading_zeros());
+    let tail = &samples[samples.len() - len..];
+    let mut re: Vec<f32> = tail.iter().enumerate().map(|(i, s)| s * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / len as f32).cos())).collect();
+    let mut im = vec![0.0f32; len];
+    fft(&mut re, &mut im);
+    // 4 / len: back to the amplitude of a sine, after the Hann window halved it
+    let mag = |k: usize| (re[k] * re[k] + im[k] * im[k]).sqrt() * 4.0 / len as f32;
+    let bin = |hz: f32| ((hz * len as f32 / rate as f32) as usize).min(len / 2 - 1);
+    (0..n)
+        .map(|b| {
+            let hz = |b: usize| 40.0 * (16000.0f32 / 40.0).powf(b as f32 / n as f32);
+            let (lo, hi) = (bin(hz(b)), bin(hz(b + 1)).max(bin(hz(b)) + 1));
+            let peak = (lo..hi).map(mag).fold(0.0f32, f32::max);
+            // music has far more energy low than high: tilt 3 dB per octave around 1 kHz so all bands move
+            let tilt = 3.0 * (hz(b) / 1000.0).log2();
+            // -60 dB is silence on the meter, -6 dB a full bar
+            ((20.0 * peak.max(1e-9).log10() + tilt + 60.0) / 54.0).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// In-place radix-2 FFT; `re.len()` must be a power of two.
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut size = 2;
+    while size <= n {
+        let step = -std::f32::consts::TAU / size as f32;
+        for start in (0..n).step_by(size) {
+            for k in 0..size / 2 {
+                let (wr, wi) = ((step * k as f32).cos(), (step * k as f32).sin());
+                let (a, b) = (start + k, start + k + size / 2);
+                let (tr, ti) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+        size *= 2;
+    }
+}
+
+/// A station with no logo to find (its site is down, or has none): its name on a tile of its own color.
+pub fn station_cover(p: &Painter, r: Rect, key: &str, name: &str, radius: u8) {
+    let h = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let fill: Color32 = egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, 0.4, 0.28, 1.0).into();
+    p.rect_filled(r, radius, fill);
+    let size = (r.width() * 0.13).clamp(11.0, 36.0);
+    let mut job = egui::text::LayoutJob::single_section(name.to_string(), egui::text::TextFormat::simple(FontId::new(size, serif()), white(230)));
+    job.wrap = egui::text::TextWrapping { max_width: r.width() * 0.8, max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
+    job.halign = egui::Align::Center;
+    let g = p.layout_job(job);
+    let icon = size * 0.9;
+    let top = r.center().y - (g.size().y + icon * 1.4) / 2.0;
+    p.text(pos2(r.center().x, top), egui::Align2::CENTER_TOP, egui_phosphor::regular::RADIO, FontId::proportional(icon), white(150));
+    p.galley(pos2(r.center().x, top + icon * 1.4), g, white(230));
+}
+
 /// Cover used before artwork arrives or when there is none.
 pub fn fallback_cover(p: &Painter, r: Rect, key: &str, title: &str, radius: u8) {
     let h = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
@@ -128,4 +206,21 @@ pub fn fallback_cover(p: &Painter, r: Rect, key: &str, title: &str, radius: u8) 
     p.rect_filled(r.shrink(r.width() * 0.18), r.width() * 0.4, c(0.4, 0.32));
     let initial = title.chars().find(|c| c.is_alphanumeric()).unwrap_or('#').to_uppercase().to_string();
     p.text(r.center() + vec2(0.0, r.height() * 0.02), egui::Align2::CENTER_CENTER, initial, FontId::new(r.height() * 0.46, serif()), white(200));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tone_lights_up_its_own_band() {
+        let rate = 48000;
+        let tone: Vec<f32> = (0..2048).map(|i| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / rate as f32).sin()).collect();
+        let b = bands(&tone, rate, 32);
+        let loudest = (0..32).max_by(|&x, &y| b[x].total_cmp(&b[y])).unwrap();
+        // band k covers 40 Hz * 400^(k/32) and up: 1 kHz falls in band 17
+        assert_eq!(loudest, 17, "{b:?}");
+        assert!(b[17] > 0.8 && b[3] < 0.2, "{b:?}");
+        assert!(bands(&[0.0; 2048], rate, 32).iter().all(|&v| v == 0.0));
+    }
 }

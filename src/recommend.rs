@@ -84,6 +84,9 @@ pub struct Home {
     /// Why each pick is there, by track key ("Because you play Runaway").
     #[serde(default)]
     pub why: HashMap<String, String>,
+    /// Playlists made for you, to play or save to your library.
+    #[serde(default)]
+    pub mixes: Vec<Shelf>,
 }
 
 struct Interest {
@@ -119,6 +122,8 @@ pub struct Taste {
     /// Artists you've actually played: showing them again is never "ignored".
     heard: HashSet<String>,
     radio_tag: Option<String>,
+    /// Writing systems of the songs you have (see `scripts`).
+    scripts: HashSet<&'static str>,
 }
 
 fn now_secs() -> u64 {
@@ -127,7 +132,7 @@ fn now_secs() -> u64 {
 
 fn cache_path() -> std::path::PathBuf {
     // v5: picks carry their reasons; older caches have none
-    dirs::cache_dir().unwrap_or_default().join("sonavelt").join("home-v5.json")
+    dirs::cache_dir().unwrap_or_default().join("sonavelt").join("home-v6.json")
 }
 
 impl Home {
@@ -157,6 +162,13 @@ impl Home {
             m => format!("updated {} h ago", m / 60),
         }
     }
+}
+
+/// A song's name short enough for a playlist title: "1986 - Lost in Lights – Vaporwave Night Drive" -> "1986 - Lost in Lights".
+fn radio_name(t: &Track) -> String {
+    let cut = [" // ", " | ", " – ", " (", " ["].iter().filter_map(|sep| t.title.find(sep)).min().unwrap_or(t.title.len());
+    let name = t.title[..cut].trim();
+    if name.chars().count() > 32 { format!("{}…", name.chars().take(31).collect::<String>().trim_end()) } else { name.to_string() }
 }
 
 /// Who a song is really by, for "one per artist" rules: the "Artist - Song" part of the title
@@ -193,6 +205,62 @@ fn song(t: &Track) -> String {
     let name = bare.split_once(" - ").map_or(bare.as_str(), |(_, s)| s).to_lowercase().replace("sped up", "");
     let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !NOISE.contains(w)).collect();
     format!("{}|{}", who(t), words.join(" "))
+}
+
+/// Words that mark an upload as something other than a song: pranks, vlogs, podcasts...
+const NOT_MUSIC: &[&str] = &[
+    "prank",
+    "pranks",
+    "vlog",
+    "reaction",
+    "reacts",
+    "podcast",
+    "episode",
+    "interview",
+    "trailer",
+    "gameplay",
+    "tutorial",
+    "unboxing",
+    "challenge",
+    "comedy",
+    "funny",
+    "shorts",
+    "news",
+    "asmr",
+    "review",
+    "documentary",
+    "movie",
+    "sermon",
+    "skit",
+];
+
+/// A song, not a clip that a Mix or search drifted into.
+fn music(t: &Track) -> bool {
+    let text = format!("{} {}", t.title, t.artist).to_lowercase();
+    !text.split(|c: char| !c.is_alphanumeric()).any(|w| NOT_MUSIC.contains(&w))
+}
+
+/// The non-Latin writing systems a text uses.
+fn scripts(s: &str) -> HashSet<&'static str> {
+    s.chars()
+        .filter_map(|c| match c as u32 {
+            0x0370..=0x03FF => Some("greek"),
+            0x0400..=0x052F => Some("cyrillic"),
+            0x0590..=0x05FF => Some("hebrew"),
+            0x0600..=0x06FF | 0x0750..=0x077F => Some("arabic"),
+            0x0900..=0x0DFF => Some("indic"),
+            0x0E00..=0x0E7F => Some("thai"),
+            0x1100..=0x11FF | 0xAC00..=0xD7AF => Some("korean"),
+            0x3040..=0x30FF => Some("japanese"),
+            0x4E00..=0x9FFF => Some("chinese"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Written in a script none of your songs use: a language you don't listen to.
+fn foreign(t: &Track, taste: &Taste) -> bool {
+    scripts(&format!("{} {}", t.title, t.artist)).iter().any(|s| !taste.scripts.contains(s))
 }
 
 /// Slowed, sped-up and other remakes of a song.
@@ -345,6 +413,8 @@ pub fn taste(lib: &Library) -> Taste {
     let known_songs = lib.recent.iter().chain(&lib.favorites).chain(lib.playlists.values().flatten()).chain(&fb.unliked).map(song).collect();
     let variants = interests.first().is_some_and(|i| matches!(i.title.as_str(), "Slowed + reverb" | "Sped up"));
     let heard = lib.recent.iter().chain(&lib.favorites).map(who).collect();
+    let scripts =
+        lib.recent.iter().chain(&lib.favorites).chain(lib.playlists.values().flatten()).flat_map(|t| scripts(&format!("{} {}", t.title, t.artist))).collect();
     let radio_tag = tag_time.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|(t, _)| t);
     Taste {
         interests,
@@ -357,6 +427,7 @@ pub fn taste(lib: &Library) -> Taste {
         shown: fb.impressions.clone(),
         heard,
         radio_tag,
+        scripts,
     }
 }
 
@@ -388,6 +459,8 @@ fn rank(mixes: &[(f64, String, Vec<Track>)], taste: &Taste) -> Vec<(Track, Strin
             if taste.known.contains(&t.key())
                 || taste.known_songs.contains(&key)
                 || !song_length(t)
+                || !music(t)
+                || foreign(t, taste)
                 || taste.blocked.iter().any(|a| by_artist(t, a))
                 || taste.genres.iter().any(|g| in_genre(t, g))
             {
@@ -460,13 +533,20 @@ fn blend(ranked: &[(f64, Vec<Track>)], n: usize) -> Vec<Track> {
 pub fn build(taste: Taste) -> Home {
     let mut shelves = Vec::new();
     let mut home_why = HashMap::new();
+    let mut mixes = Vec::new();
     let seeded = !taste.interests.is_empty();
     if !seeded {
         // nothing to go on yet: something to start with
         if let Ok(popular) = sources::youtube_search("top hits this week", 20) {
             let tracks: Vec<Track> = popular
                 .into_iter()
-                .filter(|t| song_length(t) && !taste.blocked.iter().any(|a| by_artist(t, a)) && !taste.genres.iter().any(|g| in_genre(t, g)))
+                .filter(|t| {
+                    song_length(t)
+                        && music(t)
+                        && !foreign(t, &taste)
+                        && !taste.blocked.iter().any(|a| by_artist(t, a))
+                        && !taste.genres.iter().any(|g| in_genre(t, g))
+                })
                 .collect();
             shelves.push(Shelf {
                 title: "Popular right now".into(),
@@ -476,7 +556,9 @@ pub fn build(taste: Taste) -> Home {
         }
     } else {
         // every interest's seeds and mixes, all in parallel
-        let ranked: Vec<(f64, Vec<(Track, String)>)> = std::thread::scope(|s| {
+        // per interest: its weight, its ranked picks with reasons, and its song radios
+        type Picked = (f64, Vec<(Track, String)>, Vec<Shelf>);
+        let ranked: Vec<Picked> = std::thread::scope(|s| {
             let jobs: Vec<_> = taste
                 .interests
                 .iter()
@@ -497,21 +579,44 @@ pub fn build(taste: Taste) -> Home {
                             let jobs: Vec<_> = seeds.iter().map(|(t, w, why)| s2.spawn(move || (*w, why.clone(), mix_for(t)))).collect();
                             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
                         });
-                        (interest.weight, rank(&mixes, taste))
+                        // a radio of each of your top songs: its own mix, cleaned like every pick
+                        let radios = interest
+                            .seeds
+                            .iter()
+                            .take(3)
+                            .zip(&mixes)
+                            .filter_map(|((seed, _), (_, _, mix))| {
+                                let tracks: Vec<Track> = rank(&[(1.0, String::new(), mix.clone())], taste).into_iter().map(|(t, _)| t).collect();
+                                (tracks.len() >= 8).then(|| Shelf {
+                                    title: format!("{} radio", radio_name(seed)),
+                                    subtitle: format!("Songs like {} by {}", short(seed), seed.artist),
+                                    tracks,
+                                })
+                            })
+                            .collect();
+                        (interest.weight, rank(&mixes, taste), radios)
                     })
                 })
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
         });
 
-        let why: HashMap<String, String> = ranked.iter().flat_map(|(_, l)| l).filter(|(_, r)| !r.is_empty()).map(|(t, r)| (t.key(), r.clone())).collect();
-        let ranked: Vec<(f64, Vec<Track>)> = ranked.into_iter().map(|(w, l)| (w, l.into_iter().map(|(t, _)| t).collect())).collect();
+        let why: HashMap<String, String> = ranked.iter().flat_map(|(_, l, _)| l).filter(|(_, r)| !r.is_empty()).map(|(t, r)| (t.key(), r.clone())).collect();
+        let (ranked, radios): (Vec<_>, Vec<_>) = ranked.into_iter().map(|(w, l, r)| ((w, l.into_iter().map(|(t, _)| t).collect::<Vec<_>>()), r)).unzip();
         home_why = why;
         let made = blend(&ranked, 16);
         let mut used: HashSet<String> = made.iter().map(Track::key).collect();
         if !made.is_empty() {
             shelves.push(Shelf { title: "Made for you".into(), subtitle: "A mix of everything you listen to".into(), tracks: made });
         }
+        // playlists: one per interest, holding all its picks, then the song radios
+        for (interest, (_, list)) in taste.interests.iter().zip(&ranked) {
+            if list.len() >= 10 {
+                let title = if interest.title == "Like what you play" { "Your mix".to_string() } else { format!("{} mix", interest.title) };
+                mixes.push(Shelf { title, subtitle: interest.subtitle.clone(), tracks: list.clone() });
+            }
+        }
+        mixes.extend(radios.into_iter().flatten());
         for (interest, (_, list)) in taste.interests.iter().zip(&ranked) {
             let rest: Vec<Track> = list.iter().filter(|t| used.insert(t.key())).take(12).cloned().collect();
             if rest.len() >= 6 {
@@ -528,7 +633,7 @@ pub fn build(taste: Taste) -> Home {
         subtitle: "Hand-picked internet radio".into(),
         tracks: sources::curated_radios(),
     }));
-    Home { made_at: now_secs(), shelves, seeded, why: home_why }
+    Home { made_at: now_secs(), shelves, seeded, why: home_why, mixes }
 }
 
 /// Seed songs for a genre interest: songs heard on its stations, topped up with what those
@@ -547,8 +652,11 @@ fn station_seeds(interest: &Interest) -> Vec<Track> {
         }
     }
     std::thread::scope(|s| {
-        let jobs: Vec<_> =
-            titles.iter().take(GENRE_SEEDS).map(|title| s.spawn(move || sources::youtube_search(title, 3).ok()?.into_iter().find(song_length))).collect();
+        let jobs: Vec<_> = titles
+            .iter()
+            .take(GENRE_SEEDS)
+            .map(|title| s.spawn(move || sources::youtube_search(title, 3).ok()?.into_iter().find(|t| song_length(t) && music(t))))
+            .collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     })
 }
@@ -594,7 +702,38 @@ mod tests {
             shown: shown.iter().map(|(k, n)| (yt(k, "", 0.0).key(), *n)).collect(),
             heard: HashSet::new(),
             radio_tag: None,
+            scripts: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn radio_names_are_short() {
+        assert_eq!(radio_name(&yt("1986 - Lost in Lights – Vaporwave & Retrowave Night Drive", "x", 1.0)), "1986 - Lost in Lights");
+        assert_eq!(radio_name(&yt("applause - lady gaga // slowed + reverb", "x", 1.0)), "applause - lady gaga");
+        assert_eq!(radio_name(&yt("Runaway", "x", 1.0)), "Runaway");
+    }
+
+    #[test]
+    fn clips_and_unfamiliar_languages_are_not_picked() {
+        let mut taste = taste_with(&[], &[], &[], &[]);
+        let picks = rank(
+            &[(
+                1.0,
+                String::new(),
+                vec![
+                    yt("Kalax - Dream", "Kalax", 300.0),
+                    yt("Ultimate Prank On Girlfriend", "Fun Channel", 300.0),
+                    yt("मेरा गाना", "Some Singer", 240.0),
+                    yt("Кино - Группа крови", "Kino", 280.0),
+                ],
+            )],
+            &taste,
+        );
+        let titles: Vec<&str> = picks.iter().map(|(t, _)| t.title.as_str()).collect();
+        assert_eq!(titles, ["Kalax - Dream"]);
+        // a script you do listen to is welcome
+        taste.scripts.insert("cyrillic");
+        assert_eq!(rank(&[(1.0, String::new(), vec![yt("Кино - Группа крови", "Kino", 280.0)])], &taste).len(), 1);
     }
 
     #[test]

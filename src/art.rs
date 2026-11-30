@@ -33,7 +33,7 @@ const THUMB: u32 = 256;
 const HI: u32 = 640;
 const MAX_TEXTURES: usize = 160;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
-const ART_DIR: &str = "art-v5";
+const ART_DIR: &str = "art-v6";
 
 pub struct ArtCache {
     map: HashMap<String, Slot>,
@@ -47,7 +47,7 @@ impl ArtCache {
         let (jobs, job_rx) = channel::<Job>();
         let (done_tx, done) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        for old in ["art", "art-v2", "art-v3", "art-v4"] {
+        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
@@ -133,12 +133,32 @@ impl ArtCache {
     }
 }
 
+/// Fill the disk cache with these tracks' artwork, a few at a time, without making textures:
+/// pages opened later find their pictures ready.
+pub fn warm_disk(tracks: Vec<Track>) {
+    let next = Mutex::new(tracks.into_iter());
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                while let Some(t) = { next.lock().unwrap().next() } {
+                    load(&t.key(), &t, THUMB);
+                }
+            });
+        }
+    });
+}
+
 /// Disk cache first, then the network; the decoded, resized image is cached as PNG.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR);
     let file = dir.join(format!("{hash:016x}.png"));
+    // a station logo's web address sits next to it, for Discord (see `logo_url`)
+    let url_file = file.with_extension("url");
     if let Ok(img) = image::open(&file) {
+        if let Ok(url) = std::fs::read_to_string(&url_file) {
+            LOGO_URLS.lock().unwrap().insert(t.key(), url);
+        }
         return Some(img.to_rgba8());
     }
     let (bytes, keep) = fetch(t, size)?;
@@ -148,6 +168,9 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     if keep {
         let _ = std::fs::create_dir_all(&dir);
         let _ = img.save(&file);
+        if let Some(url) = logo_url(t) {
+            let _ = std::fs::write(&url_file, url);
+        }
     }
     Some(img)
 }
@@ -183,6 +206,38 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
 
 const GOOGLE_ICONS: &str = "https://www.google.com/s2/favicons?domain=";
 
+/// A social network or link page: its icon is the network's logo (Facebook's "f"), not the station's.
+fn social(url: &str) -> bool {
+    const SITES: &[&str] = &[
+        "facebook.com",
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "youtube.com",
+        "vk.com",
+        "t.me",
+        "linktr.ee",
+        "tiktok.com",
+        "soundcloud.com",
+        "mixcloud.com",
+    ];
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").to_lowercase();
+    SITES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+/// laut.fm hosts thousands of small stations; radio-browser rarely has their logo, laut.fm's own API does.
+fn laut_fm_logo(stream: &str) -> Option<String> {
+    let rest = stream.split("://").nth(1)?;
+    let (host, path) = rest.split_once('/')?;
+    if !host.ends_with("laut.fm") {
+        return None;
+    }
+    let name = path.split(['?', '/']).next().filter(|n| !n.is_empty())?;
+    let info: serde_json::Value =
+        ureq::get(&format!("https://api.laut.fm/station/{name}")).timeout(std::time::Duration::from_secs(6)).call().ok()?.into_json().ok()?;
+    info["images"]["station_640x640"].as_str().map(str::to_string)
+}
+
 /// Bytes of a URL and whether they are an image (otherwise: a web page, or an error page).
 fn fetch_raw(url: &str) -> Option<(Vec<u8>, bool)> {
     // some logo servers are slow but fine; give them time before falling back
@@ -198,43 +253,59 @@ fn big(bytes: &[u8]) -> bool {
     image::load_from_memory(bytes).is_ok_and(|i| i.width().min(i.height()) >= 96)
 }
 
+/// Where each station's logo was found, by track key: Discord shows pictures by web address.
+static LOGO_URLS: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The web address of the logo Sonavelt shows for this station, once it has loaded.
+pub fn logo_url(t: &Track) -> Option<String> {
+    LOGO_URLS.lock().unwrap().get(&t.key()).cloned()
+}
+
 /// A station's logo, best first: the listed logo, then one found on the station's website,
 /// then any small real icon, and only then Google's favicon for the site (not cached).
 fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
-    let mut small: Option<Vec<u8>> = None;
-    let mut keep = |bytes: Vec<u8>| -> Option<(Vec<u8>, bool)> {
+    let found = |bytes: Vec<u8>, url: &str, keep: bool| {
+        LOGO_URLS.lock().unwrap().insert(t.key(), url.to_string());
+        Some((bytes, keep))
+    };
+    let mut small: Option<(Vec<u8>, String)> = None;
+    let mut keep = |bytes: Vec<u8>, url: &str| -> Option<(Vec<u8>, bool)> {
         if big(&bytes) {
-            return Some((bytes, true));
+            return found(bytes, url, true);
         }
-        small.get_or_insert(bytes);
+        small.get_or_insert((bytes, url.to_string()));
         None
     };
-    let candidates: Vec<String> = t
-        .art
-        .as_deref()
-        .unwrap_or("")
-        .split_whitespace()
-        // older saves point at Google's icon: look on the station's own site instead
-        .map(|c| c.strip_prefix(GOOGLE_ICONS).map_or(c.to_string(), |rest| format!("https://{}/", rest.split('&').next().unwrap_or(rest))))
+    let candidates: Vec<String> = laut_fm_logo(stream)
+        .into_iter()
+        .chain(
+            t.art
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                // older saves point at Google's icon: look on the station's own site instead
+                .map(|c| c.strip_prefix(GOOGLE_ICONS).map_or(c.to_string(), |rest| format!("https://{}/", rest.split('&').next().unwrap_or(rest)))),
+        )
+        .filter(|c| !social(c))
         .collect();
     for c in &candidates {
         let Some((bytes, image)) = fetch_raw(c) else { continue };
         if image {
-            if let Some(found) = keep(bytes) {
-                return Some(found);
+            if let Some(logo) = keep(bytes, c) {
+                return Some(logo);
             }
             continue;
         }
-        for icon in page_icons(&String::from_utf8_lossy(&bytes), c) {
+        for icon in page_icons(&String::from_utf8_lossy(&bytes), c).into_iter().filter(|i| !social(i)) {
             if let Some((bytes, true)) = fetch_raw(&icon)
-                && let Some(found) = keep(bytes)
+                && let Some(logo) = keep(bytes, &icon)
             {
-                return Some(found);
+                return Some(logo);
             }
         }
     }
-    if let Some(bytes) = small {
-        return Some((bytes, true)); // the station's own, just small: drawn centered on a tile
+    if let Some((bytes, url)) = small {
+        return found(bytes, &url, true); // the station's own, just small: drawn centered on a tile
     }
     let page = candidates.last().map_or(stream, |c| c.as_str());
     let host = page.split("://").nth(1)?.split(['/', ':', '?']).next()?;
@@ -253,10 +324,11 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
         "duckduckgo.",
         "bing.",
     ];
-    if SHARED.iter().any(|s| host.contains(s)) {
+    if SHARED.iter().any(|s| host.contains(s)) || social(page) {
         return None;
     }
-    fetch_raw(&format!("{GOOGLE_ICONS}{host}&sz=128")).filter(|(_, image)| *image).map(|(b, _)| (b, false))
+    let icon = format!("{GOOGLE_ICONS}{host}&sz=128");
+    fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(b, &icon, false))
 }
 
 /// Logo URLs a web page offers, best first: apple-touch-icons (largest first), icons of 96 px
@@ -390,5 +462,14 @@ mod tests {
     fn cover_uv_crops_wide_image_to_square() {
         let uv = cover_uv(16.0 / 9.0, Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(100.0, 100.0)));
         assert!((uv.width() - 9.0 / 16.0).abs() < 1e-4 && uv.height() == 1.0);
+    }
+
+    #[test]
+    fn social_pages_are_not_logo_sources() {
+        assert!(social("http://www.facebook.com/favicon.ico"));
+        assert!(social("https://facebook.com/panorama80"));
+        assert!(social("https://x.com/somefm"));
+        assert!(!social("https://radiofox.com/logo.png"));
+        assert!(!social("https://assets.laut.fm/93b0"));
     }
 }
