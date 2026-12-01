@@ -176,6 +176,10 @@ fn recv(p: &mut Box<dyn Pipe>) -> std::io::Result<()> {
     p.read_exact(&mut head)?;
     let op = u32::from_le_bytes(head[..4].try_into().unwrap());
     let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+    // anything can listen on that socket name: a reply claiming gigabytes is not Discord
+    if len > 1 << 20 {
+        return Err(std::io::Error::other("oversized reply"));
+    }
     let mut body = vec![0u8; len];
     p.read_exact(&mut body)?;
     // opcode 2 is Discord closing the connection (a wrong application ID, for one)

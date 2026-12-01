@@ -1301,27 +1301,17 @@ impl App {
         ui.add_space(24.0);
     }
 
-    fn track_source(&self, which: &View) -> Vec<Track> {
-        match which {
-            View::Local => &self.local,
-            View::YouTube => &self.yt,
-            View::Radio => &self.radios,
-            View::Favorites => &self.lib.favorites,
-            View::Recent | View::NowPlaying => &self.lib.recent,
-            View::Settings | View::Home | View::Heard => &self.queue[..0],
-            View::Queue => &self.queue,
-            View::Playlist(n) => self.lib.playlists.get(n).map(Vec::as_slice).unwrap_or(&[]),
-            View::Mix(i) => self.home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
-        }
-        .to_vec()
-    }
-
     fn list(&mut self, ui: &mut Ui, which: View) {
-        let mut list = self.track_source(&which);
-        if which == View::Radio {
+        // borrowed field by field, not copied: this runs every frame, and Your files can hold thousands of songs
+        let all = track_source(&which, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home);
+        let shown: Vec<Track>;
+        let list = if which == View::Radio {
             let blocked = &self.lib.feedback.hidden_genres;
-            list.retain(|t| !blocked.iter().any(|g| library::in_genre(t, g)));
-        }
+            shown = all.iter().filter(|t| !blocked.iter().any(|g| library::in_genre(t, g))).cloned().collect();
+            &shown[..]
+        } else {
+            all
+        };
         if list.is_empty() {
             let msg = match which {
                 View::Local => "No audio files in this folder yet",
@@ -1354,24 +1344,30 @@ impl App {
             accent: self.aura.accent,
         };
         let act = if matches!(which, View::YouTube | View::Radio) {
-            card_grid(ui, &list, &row, &mut self.art, which == View::Radio)
+            card_grid(ui, list, &row, &mut self.art, which == View::Radio)
         } else {
-            track_list(ui, &list, &idx, &row, &mut self.art)
+            track_list(ui, list, &idx, &row, &mut self.art)
         };
         if let Some(act) = act {
+            let list = list.to_vec();
             self.apply(act, &list);
         }
     }
 
-    fn play_buttons(&mut self, ui: &mut Ui, list: Vec<Track>) -> egui::Response {
+    /// Play and Shuffle for a view's songs, copied only when one is clicked (a library can be thousands).
+    fn play_buttons(&mut self, ui: &mut Ui, which: View) -> egui::Response {
         let accent = self.aura.accent;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            if pill(ui, &format!("{}  Play", icon::PLAY), accent, INK).clicked() && !list.is_empty() {
-                self.play_list(list.clone(), 0);
+            let songs = |app: &Self| track_source(&which, &app.local, &app.yt, &app.radios, &app.lib, &app.queue, &app.home).to_vec();
+            if pill(ui, &format!("{}  Play", icon::PLAY), accent, INK).clicked() {
+                let list = songs(self);
+                if !list.is_empty() {
+                    self.play_list(list, 0);
+                }
             }
             if pill(ui, &format!("{}  Shuffle", icon::SHUFFLE), white(26), TEXT).clicked() {
-                self.shuffle_play(list);
+                self.shuffle_play(songs(self));
             }
         })
         .response
@@ -1467,7 +1463,7 @@ impl App {
             View::Local => {
                 self.header(ui, "Your files", &format!("{} tracks · {}", self.local.len(), self.lib.music_dir));
                 ui.horizontal(|ui| {
-                    self.play_buttons(ui, self.local.clone());
+                    self.play_buttons(ui, View::Local);
                     ui.add_space(12.0);
                     let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Music folder", icon::FOLDER_SIMPLE), 280.0, 14.0));
                     if ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -1542,7 +1538,7 @@ impl App {
             View::Favorites => {
                 self.header(ui, "Favorites", &format!("{} songs", self.lib.favorites.len()));
                 ui.horizontal(|ui| {
-                    self.play_buttons(ui, self.lib.favorites.clone());
+                    self.play_buttons(ui, View::Favorites);
                     filter_box(ui, &mut self.filter);
                 });
                 ui.add_space(20.0);
@@ -1565,17 +1561,19 @@ impl App {
                 self.list(ui, View::Queue);
             }
             View::Playlist(name) => {
-                let list = self.lib.playlists.get(&name).cloned().unwrap_or_default();
-                self.header(ui, &name, &format!("Playlist · {} tracks", list.len()));
+                let count = self.lib.playlists.get(&name).map_or(0, Vec::len);
+                self.header(ui, &name, &format!("Playlist · {count} tracks"));
                 ui.horizontal(|ui| {
-                    self.play_buttons(ui, list.clone());
+                    self.play_buttons(ui, View::Playlist(name.clone()));
                     if pill(ui, &format!("{}  Add songs", icon::PLUS), white(26), TEXT).clicked() {
                         self.picker = Some(name.clone());
                         self.pick_query.clear();
                     }
-                    if !list.is_empty() && icon_btn(ui, icon::EXPORT, None, 40.0).on_hover_text("Export as M3U").clicked() {
+                    if count > 0 && icon_btn(ui, icon::EXPORT, None, 40.0).on_hover_text("Export as M3U").clicked() {
+                        let list = self.lib.playlists.get(&name).cloned().unwrap_or_default();
                         let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
-                        let stem = name.replace(['/', '\\'], "-");
+                        // characters Windows doesn't allow in file names, not only path separators
+                        let stem = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
                         // never overwrite a file that's already there
                         let path =
                             (1..).map(|n| dir.join(if n == 1 { format!("{stem}.m3u") } else { format!("{stem} {n}.m3u") })).find(|p| !p.exists()).unwrap();
@@ -1600,7 +1598,7 @@ impl App {
                 ui.label(RichText::new(&mix.subtitle).size(13.0).color(TEXT2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    self.play_buttons(ui, mix.tracks.clone());
+                    self.play_buttons(ui, View::Mix(i));
                     if self.lib.playlists.contains_key(&mix.title) {
                         if pill(ui, &format!("{}  In your playlists", icon::CHECK), white(26), TEXT).clicked() {
                             self.set_view(View::Playlist(mix.title.clone()));
@@ -1671,6 +1669,30 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+/// The songs a view shows, from the fields that hold them: borrowing only those leaves the rest of
+/// `App` (the art cache) free to borrow mutably alongside.
+fn track_source<'a>(
+    which: &View,
+    local: &'a [Track],
+    yt: &'a [Track],
+    radios: &'a [Track],
+    lib: &'a Library,
+    queue: &'a [Track],
+    home: &'a recommend::Home,
+) -> &'a [Track] {
+    match which {
+        View::Local => local,
+        View::YouTube => yt,
+        View::Radio => radios,
+        View::Favorites => &lib.favorites,
+        View::Recent | View::NowPlaying => &lib.recent,
+        View::Settings | View::Home | View::Heard => &[],
+        View::Queue => queue,
+        View::Playlist(n) => lib.playlists.get(n).map_or(&[][..], Vec::as_slice),
+        View::Mix(i) => home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
     }
 }
 
@@ -2088,12 +2110,20 @@ fn install_desktop_entry() {
     let entry = data.join("applications/sonavelt.desktop");
     let body = format!(
         "[Desktop Entry]\nType=Application\nName=Sonavelt\nComment=Music from YouTube, radio and your files\nExec={}\nIcon=sonavelt\nCategories=Audio;Music;Player;\nStartupWMClass=sonavelt\n",
-        exe.display()
+        desktop_exec(&exe.display().to_string())
     );
     if std::fs::read_to_string(&entry).ok().as_deref() != Some(body.as_str()) {
         let _ = std::fs::create_dir_all(entry.parent().unwrap());
         let _ = std::fs::write(&entry, body);
     }
+}
+
+/// A path quoted for a desktop entry's Exec line: unquoted, a space in the folder name breaks the
+/// launcher. The spec escapes `"` `$` `` ` `` and `\` inside quotes, and the file format doubles backslashes.
+#[cfg(target_os = "linux")]
+fn desktop_exec(path: &str) -> String {
+    let inner: String = path.chars().flat_map(|c| if matches!(c, '"' | '$' | '`' | '\\') { vec!['\\', c] } else { vec![c] }).collect();
+    format!("\"{}\"", inner.replace('\\', "\\\\"))
 }
 
 fn ease(t: f32) -> f32 {
@@ -3167,4 +3197,15 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
     p.rect_filled(r, 14, lerp(white(40), TEXT, t));
     let knob = pos2(r.left() + 14.0 + t * 20.0, r.center().y);
     p.circle_filled(knob, 10.0, lerp(TEXT, INK, t));
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_paths_are_quoted() {
+        assert_eq!(super::desktop_exec("/home/u/My Apps/sonavelt"), r#""/home/u/My Apps/sonavelt""#);
+        // `$` is escaped for the Exec line, then that backslash doubled for the file format
+        assert_eq!(super::desktop_exec("/opt/a$b/sonavelt"), r#""/opt/a\\$b/sonavelt""#);
+    }
 }

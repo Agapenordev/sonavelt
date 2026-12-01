@@ -281,6 +281,13 @@ impl Sha256 {
     }
 }
 
+/// A Windows wide string up to its first NUL. Expanding %SystemRoot% in place leaves a shorter
+/// string, then a NUL, then leftovers of the original: a NUL in PATH stops every program from starting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn until_nul(wide: &[u16]) -> String {
+    String::from_utf16_lossy(wide.split(|&c| c == 0).next().unwrap_or_default())
+}
+
 #[cfg(windows)]
 mod windows {
     use std::path::PathBuf;
@@ -300,7 +307,7 @@ mod windows {
             let mut buf = vec![0u16; size as usize / 2 + 1];
             size = (buf.len() * 2) as u32;
             let ok = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
-            ok.then(|| String::from_utf16_lossy(&buf[..size as usize / 2]).trim_end_matches('\0').to_string())
+            ok.then(|| super::until_nul(&buf))
         };
         [read(HKEY_CURRENT_USER, "Environment"), read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")]
             .into_iter()
@@ -330,6 +337,13 @@ mod tests {
             h.update(chunk);
         }
         assert_eq!(h.hex(), hex(&[b'a'; 1000]));
+    }
+
+    #[test]
+    fn registry_strings_end_at_the_first_nul() {
+        let wide: Vec<u16> = "C:\\WINDOWS\\system32\0oot%\\system32\0\0".encode_utf16().collect();
+        assert_eq!(until_nul(&wide), "C:\\WINDOWS\\system32");
+        assert_eq!(until_nul(&[]), "");
     }
 
     #[test]

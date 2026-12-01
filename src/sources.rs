@@ -519,13 +519,19 @@ pub fn clean_title(t: &Track) -> (String, String) {
 }
 
 fn parse_lrc(s: &str) -> Vec<(f64, String)> {
-    s.lines()
-        .filter_map(|l| {
-            let (stamp, text) = l.strip_prefix('[')?.split_once(']')?;
-            let (m, sec) = stamp.split_once(':')?;
-            Some((m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?, text.trim().to_string()))
-        })
-        .collect()
+    let mut lines: Vec<(f64, String)> = vec![];
+    for l in s.lines() {
+        // "[00:12.00][00:45.00]chorus": one line, sung at every timestamp in front of it
+        let (mut stamps, mut rest) = (vec![], l.trim());
+        while let Some((stamp, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            let Some(t) = stamp.split_once(':').and_then(|(m, sec)| Some(m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?)) else { break };
+            stamps.push(t);
+            rest = after;
+        }
+        lines.extend(stamps.into_iter().map(|t| (t, rest.trim().to_string())));
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines
 }
 
 #[cfg(test)]
@@ -573,6 +579,14 @@ mod tests {
         assert_eq!(parse_icy("StreamTitle='';"), None);
         assert_eq!(parse_icy("StreamUrl='x';"), None);
         assert_eq!(parse_icy("StreamTitle='Tracklist: https://dancewave.online/';"), None);
+    }
+
+    #[test]
+    fn lrc_lines_with_several_timestamps() {
+        let lrc = "[ar:Someone]\n[00:01.00]first\n[00:03.50][00:10.00]chorus\n[00:05.00]second";
+        let parsed = parse_lrc(lrc);
+        let got: Vec<(f64, &str)> = parsed.iter().map(|(t, l)| (*t, l.as_str())).collect();
+        assert_eq!(got, [(1.0, "first"), (3.5, "chorus"), (5.0, "second"), (10.0, "chorus")]);
     }
 
     #[test]
