@@ -1,4 +1,4 @@
-# Bump `version` in Cargo.toml and push to main: this builds Sonavelt for Linux and Windows and
+# Bump `version` in Cargo.toml and push to main: this builds Sonavelt for Linux, Windows and Android and
 # publishes the GitHub release vX.Y.Z, which installed copies then offer as an in-app update.
 # Run it by hand with "dry run" on to build and package without publishing.
 
@@ -161,6 +161,52 @@ jobs:
           git commit -m "Scoop: Sonavelt $v"
           git pull --rebase origin main
           git push origin HEAD:main
+
+  android:
+    # adds the Android APK to the release; the app's updater downloads exactly sonavelt-android.apk
+    needs: release
+    if: needs.release.outputs.exists == 'false' || inputs.dry_run
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platforms;android-37.1 build-tools;36.0.0
+
+      - name: Test and build
+        run: |
+          # updates only install over an app signed with this same key
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export SONAVELT_KEYSTORE="$RUNNER_TEMP/release.jks"
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk sonavelt-android.apk
+          sha256sum sonavelt-android.apk > SHA256SUMS-android
+        env:
+          KEYSTORE_B64: ${{ secrets.SONAVELT_KEYSTORE_B64 }}
+          SONAVELT_KEYSTORE_PASSWORD: ${{ secrets.SONAVELT_KEYSTORE_PASSWORD }}
+          SONAVELT_KEY_ALIAS: sonavelt
+
+      - name: Keep build as artifact (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonavelt-${{ needs.release.outputs.version }}-android
+          path: |
+            android/sonavelt-android.apk
+            android/SHA256SUMS-android
+
+      - name: Add to release
+        if: needs.release.outputs.exists == 'false' && !inputs.dry_run
+        run: gh release upload "v${{ needs.release.outputs.version }}" sonavelt-android.apk SHA256SUMS-android
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   winget:
     # Opens the pull request that brings the new version to winget. Runs once the package is in

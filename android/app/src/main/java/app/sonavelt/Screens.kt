@@ -1,0 +1,581 @@
+// The pages: Home, YouTube, Radio, Library and its lists, playlists, mixes, Heard on radio and
+// Settings. Same content and copy as the desktop views, laid out for a phone.
+package app.sonavelt
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+
+@Composable
+fun Spinner(size: Dp = 20.dp, color: Color = TEXT2) {
+    val t by produceState(0f) { while (true) withFrameNanos { value = it / 1e9f } }
+    Canvas(Modifier.size(size)) { drawArc(color, t * 300f, 270f, false, style = Stroke(2.dp.toPx())) }
+}
+
+/** A scrolling page under the status bar; `width` lets grids pick their column count. */
+@Composable
+fun Page(content: LazyListScope.(width: Dp) -> Unit) {
+    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val w = maxWidth - 40.dp
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top + 20.dp, bottom = 24.dp)) { content(w) }
+    }
+}
+
+/** How many cards of about `target` width fit, and their exact width. */
+fun cardColumns(width: Dp, target: Dp, gap: Dp): Pair<Int, Dp> {
+    val cols = ((width + gap) / (target + gap)).toInt().coerceAtLeast(1)
+    return cols to (width - gap * (cols - 1)) / cols
+}
+
+fun LazyListScope.trackRows(app: AppState, list: List<Track>, view: View, removable: Boolean = false, suggested: Boolean = false) {
+    val f = app.filter.lowercase()
+    val idx = list.indices.filter { f.isEmpty() || "${list[it].title} ${list[it].artist}".lowercase().contains(f) }
+    items(idx, key = { "$it:${list[it].src}" }) { i ->
+        val current = if (view == View.Queue) i == app.qpos && app.current != null else app.current?.src == list[i].src
+        TrackRow(app, list, i, view, current, removable, suggested)
+    }
+}
+
+fun LazyListScope.cardGrid(app: AppState, list: List<Track>, view: View, wide: Boolean, width: Dp) {
+    val gap = 16.dp
+    val (cols, cw) = cardColumns(width, if (wide) 248.dp else 150.dp, gap)
+    items(list.indices.chunked(cols)) { row ->
+        Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            row.forEach { i -> TrackCard(app, list, i, view, wide, Modifier.width(cw)) }
+        }
+    }
+}
+
+@Composable
+fun PlayButtons(app: AppState, list: () -> List<Track>, extra: @Composable () -> Unit = {}) {
+    Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Pill("Play", app.accent, INK, Ic.PLAY) { app.playList(list(), 0) }
+        Pill("Shuffle", white(26), TEXT, Ic.SHUFFLE) { app.shufflePlay(list()) }
+        extra()
+    }
+}
+
+@Composable
+fun FilterBox(app: AppState) = Input(app.filter, "Filter", { app.filter = it }, Modifier.fillMaxWidth().padding(bottom = 12.dp), 15, ime = ImeAction.Done)
+
+// ---------- Home ----------
+
+@Composable
+fun HomePage(app: AppState) {
+    val lib = app.lib
+    val home = app.home
+    var shelves = home.shelves
+    if (lib.recent.isNotEmpty()) {
+        // live, not cached: always your latest plays, right after the top picks
+        shelves = shelves.toMutableList().apply { add(minOf(1, size), Shelf("Jump back in", "What you played lately", lib.recent.take(12))) }
+    }
+    // feedback applies at once, before the next rebuild
+    shelves = shelves.map { s -> s.copy(tracks = s.tracks.filter { !lib.dismissed(it) }) }
+    val mixesAt = minOf(2, shelves.size)
+    Page { width ->
+        item {
+            Row(verticalAlignment = Alignment.Top) {
+                Box(Modifier.weight(1f)) { Header("Home") }
+                if ("home" in app.busy) Box(Modifier.padding(10.dp)) { Spinner() } else IconBtn(Ic.ARROWS_CLOCKWISE) { app.refreshHome() }
+                IconBtn(Ic.GEAR_SIX, if (app.update is Update.Available) app.accent else null) { app.go(View.Settings) }
+            }
+        }
+        item { QuickTiles(app, width) }
+        shelves.forEachIndexed { n, shelf ->
+            if (n == mixesAt) item { MixShelf(app) }
+            if (shelf.tracks.isNotEmpty()) item(key = "shelf$n${shelf.title}") { ShelfRow(app, shelf) }
+        }
+        if (mixesAt == shelves.size) item { MixShelf(app) }
+        if (home.shelves.isEmpty() && "home" in app.busy) item { Empty("Updating picks") }
+    }
+}
+
+@Composable
+private fun ShelfTitle(title: String, subtitle: String) = Column(Modifier.padding(top = 24.dp, bottom = 12.dp)) {
+    T(title, 28, TEXT, Serif)
+    T(subtitle, 13, TEXT2, lines = 2)
+}
+
+@Composable
+fun ShelfRow(app: AppState, shelf: Shelf) {
+    ShelfTitle(shelf.title, shelf.subtitle)
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        items(shelf.tracks.size) { i ->
+            TrackCard(app, shelf.tracks, i, View.Home, false, Modifier.width(150.dp), why = app.home.why[shelf.tracks[i].key], suggested = true)
+        }
+    }
+}
+
+/** Playlists made for you, as cards with a cover of their first four songs; a tap opens one. */
+@Composable
+fun MixShelf(app: AppState) {
+    val mixes = app.home.mixes
+    if (mixes.isEmpty()) return
+    ShelfTitle("Playlists for you", "Made from what you play. Save the ones you like")
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        items(mixes.size) { i ->
+            val mix = mixes[i]
+            Column(Modifier.width(150.dp).tap { app.go(View.Mix(i)) }) {
+                Collage(mix.tracks)
+                Spacer(Modifier.height(10.dp))
+                T(mix.title, 15, TEXT, SemiBold)
+                T("${mix.tracks.size} songs", 13, TEXT2)
+            }
+        }
+    }
+}
+
+/** A square cover of a list's first four songs; under four, the first one's cover alone. */
+@Composable
+fun Collage(tracks: List<Track>) = if (tracks.size < 4) ArtImage(tracks[0], 8, Modifier.fillMaxWidth().aspectRatio(1f)) else Column(Modifier.fillMaxWidth().aspectRatio(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    for (r in 0..1) Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (c in 0..1) tracks.getOrNull(r * 2 + c)?.let { ArtImage(it, 8, Modifier.weight(1f).fillMaxSize()) } ?: Spacer(Modifier.weight(1f))
+    }
+}
+
+/** Spotify-style quick picks: favorites, playlists and recent plays as wide tiles. */
+@Composable
+fun QuickTiles(app: AppState, width: Dp) {
+    val lib = app.lib
+    val tiles = mutableListOf<Any>()
+    if (lib.favorites.isNotEmpty()) tiles += "fav"
+    tiles.addAll(lib.playlists.filter { it.value.isNotEmpty() }.keys.take(3).map { View.Playlist(it) })
+    tiles.addAll(lib.recent.filter { !lib.dismissed(it) }.take(6 - tiles.size))
+    if (tiles.isEmpty()) return
+    val gap = 10.dp
+    val tw = (width - gap) / 2
+    Column(Modifier.padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(gap)) {
+        tiles.chunked(2).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                row.forEach { tile ->
+                    val src = remember { MutableInteractionSource() }
+                    val h = pressed(src)
+                    // the play button plays; the rest of a tile opens it, like Spotify
+                    val (label, play, open) = when (tile) {
+                        is View.Playlist -> Triple(tile.name, { app.playList(lib.playlists[tile.name].orEmpty().toList(), 0) }, { app.go(tile) })
+                        is Track -> Triple(tile.title, { app.playNow(tile) }, { app.playNow(tile) })
+                        else -> Triple("Favorites", { app.playList(lib.favorites.toList(), 0) }, { app.go(View.Favorites) })
+                    }
+                    Row(
+                        Modifier.width(tw).height(56.dp).clip(RoundedCornerShape(10.dp)).background(white((18 + 14 * h).toInt())).tap(src, onClick = open),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        when (tile) {
+                            is View.Playlist -> lib.playlists[tile.name]?.firstOrNull()?.let { ArtImage(it, 0, Modifier.size(56.dp)) } ?: FallbackCover(tile.name, tile.name, 0, Modifier.size(56.dp))
+                            is Track -> ArtImage(tile, 0, Modifier.size(56.dp))
+                            else -> Box(Modifier.size(56.dp).background(FAVORITES_TILE), contentAlignment = Alignment.Center) { FillIcon(Ic.HEART, 22, TEXT) }
+                        }
+                        T(label, 14, TEXT, SemiBold, lines = 2, modifier = Modifier.weight(1f).padding(horizontal = 10.dp))
+                        if (tile !is Track) Box(Modifier.padding(end = 10.dp).size(30.dp).clip(CircleShape).background(app.accent).tap(onClick = play), contentAlignment = Alignment.Center) {
+                            Icon(Ic.PLAY, 14, INK)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- YouTube and Radio ----------
+
+@Composable
+fun YouTubePage(app: AppState) = Page { width ->
+    item { Header("YouTube") }
+    item {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Input(app.ytQuery, "What do you want to hear", { app.ytQuery = it }, Modifier.weight(1f), 17) { app.searchYouTube() }
+            if (listOf("yt", "import").any { it in app.busy }) Box(Modifier.padding(start = 12.dp)) { Spinner() }
+        }
+        // a pasted playlist link: keep it as a Sonavelt playlist
+        val url = app.ytQuery.trim()
+        if (url.startsWith("http") && "list=" in url && app.yt.isNotEmpty() && "import" !in app.busy) {
+            Box(Modifier.padding(top = 12.dp)) { Pill("Save as playlist", white(26), TEXT, Ic.PLAYLIST) { app.importPlaylist(url) } }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+    cardGrid(app, app.yt, View.YouTube, true, width)
+}
+
+/** The tag as people write it: "hiphop" searches, "Hip-hop" shows. */
+fun genreName(g: String) = mapOf("lofi" to "Lo-fi", "hiphop" to "Hip-hop", "kpop" to "K-pop", "chillout" to "Chill-out")[g] ?: g.replaceFirstChar { it.uppercase() }
+
+@Composable
+fun RadioPage(app: AppState) = Page { width ->
+    val blocked = app.lib.feedback.hiddenGenres
+    val list = app.radios.filter { t -> blocked.none { inGenre(t, it) } }
+    item { Header("Radio") }
+    item {
+        // one swipeable row that runs past the page margins to the screen edges
+        LazyRow(
+            Modifier.layout { m, c ->
+                val bleed = 20.dp.roundToPx()
+                val p = m.measure(c.copy(minWidth = c.maxWidth + 2 * bleed, maxWidth = c.maxWidth + 2 * bleed))
+                layout(c.maxWidth, p.height) { p.place(-bleed, 0) }
+            },
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item { Chip("Our picks", app.radioLabel == "Our picks") { app.curated() } }
+            item { Chip("Most loved", app.radioLabel == "Most loved") { app.searchRadio("", false, "Most loved") } }
+            items(GENRES) { g -> Chip(genreName(g), app.radioLabel == g) { app.searchRadio(g, true, g) } }
+        }
+        Row(Modifier.padding(top = 12.dp, bottom = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+            Input(app.radioQuery, "Station", { app.radioQuery = it }, Modifier.weight(1f), 15) {
+                val q = app.radioQuery.trim()
+                if (q.isNotEmpty()) app.searchRadio(q, false, "“$q”")
+            }
+            if ("radio" in app.busy) Box(Modifier.padding(start = 12.dp)) { Spinner() }
+        }
+    }
+    if (list.isEmpty()) item { Empty("Nothing here yet") } else cardGrid(app, list, View.Radio, false, width)
+}
+
+// ---------- Library ----------
+
+@Composable
+private fun NavItem(glyph: String, label: String, count: Int? = null, dot: Color? = null, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Row(
+        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(12.dp)).background(white((13 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(glyph, 19, lerp(TEXT2, TEXT, h))
+        T(label, 16, lerp(TEXT2, TEXT, h), modifier = Modifier.weight(1f).padding(start = 14.dp))
+        when {
+            dot != null -> Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+            count != null && count > 0 -> T("$count", 11, MUTED, Mono)
+        }
+    }
+}
+
+@Composable
+private fun Section(s: String) = T(s, 12, MUTED, modifier = Modifier.padding(top = 20.dp, bottom = 6.dp, start = 12.dp))
+
+@Composable
+fun LibraryPage(app: AppState) {
+    var naming by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    val playlists = app.lib.playlists
+    Page {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 16.dp)) {
+                LogoMark(Modifier.size(34.dp))
+                T("Sonavelt", 34, TEXT, Serif, modifier = Modifier.padding(start = 10.dp))
+            }
+            Section("Playlists")
+            LazyRow(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(playlists.keys.toList()) { n ->
+                    val songs = playlists[n].orEmpty()
+                    Column(Modifier.width(140.dp).tap { app.go(View.Playlist(n)) }) {
+                        if (songs.isEmpty()) Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) { Icon(Ic.PLAYLIST, 32, MUTED) }
+                        else Collage(songs)
+                        Spacer(Modifier.height(8.dp))
+                        T(n, 15, TEXT, SemiBold)
+                        T("${songs.size} songs", 13, TEXT2)
+                    }
+                }
+                // after your playlists; a tap asks for the name below
+                item {
+                    Column(Modifier.width(140.dp).tap { naming = true }) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).border(1.dp, HAIR, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) { Icon(Ic.PLUS, 36, TEXT2) }
+                        Spacer(Modifier.height(8.dp))
+                        T("New playlist", 15, TEXT, SemiBold)
+                    }
+                }
+            }
+            // Done creates the playlist and opens it
+            if (naming) {
+                Input(name, "Name it, then press Done", { name = it }, Modifier.fillMaxWidth().padding(vertical = 4.dp), 15, Ic.PLAYLIST, ImeAction.Done) {
+                    val n = name.trim()
+                    naming = false
+                    name = ""
+                    if (n.isNotEmpty()) app.newPlaylist(n)
+                }
+            }
+            Section("Library")
+            NavItem(Ic.FOLDER_SIMPLE, "Your files") { app.go(View.Local) }
+            NavItem(Ic.HEART, "Favorites", app.lib.favorites.size) { app.go(View.Favorites) }
+            NavItem(Ic.CLOCK_COUNTER_CLOCKWISE, "Recently played") { app.go(View.Recent) }
+            NavItem(Ic.BROADCAST, "Heard on radio") { app.go(View.Heard) }
+            NavItem(Ic.QUEUE, "Queue", app.queue.size) { app.go(View.Queue) }
+        }
+    }
+}
+
+@Composable
+fun LocalPage(app: AppState) {
+    val ctx = LocalContext.current
+    val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+    var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it; if (it) app.scan() }
+    LaunchedEffect(granted) { if (granted && app.local.isEmpty()) app.scan() else if (!granted) ask.launch(perm) }
+    Page {
+        item {
+            Header("Your files", "${app.local.size} tracks on this phone")
+            if (!granted) {
+                Pill("Allow access to your music", app.accent, INK, Ic.FOLDER_SIMPLE) { ask.launch(perm) }
+                return@item
+            }
+            PlayButtons(app, { app.local }) { if ("local" in app.busy) Spinner() }
+            FilterBox(app)
+        }
+        if (granted) {
+            if (app.local.isEmpty() && "local" !in app.busy) item { Empty("No music on this phone yet") }
+            trackRows(app, app.local, View.Local)
+        }
+    }
+}
+
+@Composable
+fun ListPage(app: AppState, view: View) {
+    val lib = app.lib
+    when (view) {
+        View.Favorites -> Page {
+            item { Header("Favorites", "${lib.favorites.size} songs"); PlayButtons(app, { lib.favorites.toList() }); FilterBox(app) }
+            if (lib.favorites.isEmpty()) item { Empty("Tap the heart on any song to keep it here") }
+            trackRows(app, lib.favorites.toList(), view, removable = true)
+        }
+        View.Recent -> Page {
+            item { Header("Recently played", "Your last 50") }
+            if (lib.recent.isEmpty()) item { Empty("Songs you play will show up here") }
+            trackRows(app, lib.recent.toList(), view, removable = true)
+        }
+        View.Queue -> Page {
+            item {
+                Header("Queue", if (app.shuffle) "${app.queue.size} tracks · shuffle on" else "${app.queue.size} tracks")
+                if (app.queue.size > app.qpos + 1) Box(Modifier.padding(bottom = 16.dp)) {
+                    Pill("Clear upcoming", white(26), TEXT) { app.player.removeMediaItems(app.qpos + 1, app.player.mediaItemCount) }
+                }
+            }
+            if (app.queue.isEmpty()) item { Empty("The queue is empty") }
+            trackRows(app, app.queue, view, removable = true)
+        }
+        else -> {}
+    }
+}
+
+@Composable
+fun PlaylistPage(app: AppState, name: String) {
+    val list = app.lib.playlists[name]?.toList().orEmpty()
+    val ctx = LocalContext.current
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
+        if (uri != null) runCatching { ctx.contentResolver.openOutputStream(uri)!!.use { it.write(toM3u(list).toByteArray()) } }
+            .onSuccess { app.toast("Exported $name") }.onFailure { app.toast("Couldn't export: ${it.message}") }
+    }
+    Page {
+        item {
+            Header(name, "Playlist · ${list.size} tracks")
+            PlayButtons(app, { list }) {}
+            Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Pill("Add songs", white(26), TEXT, Ic.PLUS) { app.picker = name }
+                // characters file systems don't allow in names, not only path separators
+                if (list.isNotEmpty()) IconBtn(Ic.EXPORT) { export.launch(name.replace(Regex("[/\\\\:*?\"<>|]"), "-") + ".m3u") }
+                IconBtn(Ic.TRASH) { app.deletePlaylist(name) }
+            }
+            FilterBox(app)
+        }
+        if (list.isEmpty()) item { Empty("Empty for now. Use Add songs, or long-press any song elsewhere") }
+        trackRows(app, list, View.Playlist(name), removable = true)
+    }
+}
+
+@Composable
+fun MixPage(app: AppState, i: Int) {
+    val mix = app.home.mixes.getOrNull(i)
+    if (mix == null) { LaunchedEffect(Unit) { app.back() }; return }
+    Page {
+        item {
+            Header(mix.title, "Made for you · ${mix.tracks.size} songs")
+            T(mix.subtitle, 13, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 12.dp))
+            PlayButtons(app, { mix.tracks })
+            Box(Modifier.padding(bottom = 16.dp)) {
+                if (mix.title in app.lib.playlists) Pill("In your playlists", white(26), TEXT, Ic.CHECK) { app.go(View.Playlist(mix.title)) }
+                else Pill("Save to your playlists", white(26), TEXT, Ic.PLUS) { app.savePlaylistOf(mix.title, mix.tracks) }
+            }
+        }
+        trackRows(app, mix.tracks, View.Mix(i), suggested = true)
+    }
+}
+
+/** Songs your stations played while you listened, ready to play or keep from YouTube. */
+@Composable
+fun HeardPage(app: AppState) {
+    val lib = app.lib
+    val names = (lib.recent + lib.favorites).filter { it.isRadio }.associate { it.key to it.title }
+    val seen = HashSet<String>()
+    val songs = lib.radioSongs.filter { seen.add(it.second.lowercase()) }
+    Page {
+        item {
+            Header("Heard on radio", "${songs.size} songs your stations played while you listened")
+            if ("heard" in app.busy) Box(Modifier.padding(bottom = 8.dp)) { Spinner() }
+        }
+        if (songs.isEmpty()) item { Empty("Play a station and its songs show up here") }
+        items(songs) { (station, song) ->
+            Row(Modifier.fillMaxWidth().height(ROW_H.dp).tap { app.heard(song, false) }, verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) { Icon(Ic.BROADCAST, 16, MUTED) }
+                Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                    T(song, 15, TEXT, SemiBold)
+                    T(names[station]?.let { "On $it" } ?: "A station you played", 13, TEXT2)
+                }
+                IconBtn(Ic.HEART, size = 36.dp, iconSize = 17) { app.heard(song, true) }
+                IconBtn(Ic.MAGNIFYING_GLASS, size = 36.dp, iconSize = 17) { app.ytQuery = song; app.searchYouTube(); app.tab(View.YouTube) }
+            }
+        }
+    }
+}
+
+// ---------- Settings ----------
+
+@Composable
+private fun Group(title: String) = T(title, 28, TEXT, Serif, modifier = Modifier.padding(top = 28.dp, bottom = 4.dp))
+
+/** One settings line: title and description, the control on the right, or under them when wide. */
+@Composable
+private fun SettingRow(title: String, desc: String, below: Boolean = false, control: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                T(title, 15, TEXT, SemiBold)
+                T(desc, 13, TEXT2, lines = 3)
+            }
+            if (!below) control()
+        }
+        if (below) Box(Modifier.padding(top = 10.dp)) { control() }
+        Box(Modifier.fillMaxWidth().padding(top = 10.dp).height(1.dp).background(HAIR))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsPage(app: AppState) {
+    val s = app.lib.settings
+    fun set(f: (Settings) -> Settings) = app.updateSettings(f)
+    var genre by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { app.measureCache() }
+    Page {
+        item {
+            Header("Settings")
+            Group("Look")
+            SettingRow("Background", "What fills the screen behind everything", below = true) {
+                Segmented(s.background, listOf(Background.Aura to "Aura", Background.BlurredCover to "Blurred cover", Background.Solid to "Solid")) { v -> set { it.copy(background = v) } }
+            }
+            SettingRow("Colors", "Follow each song's artwork, or keep one mood", below = true) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Palette.entries.forEach { p ->
+                        Swatch(p.name, if (p == Palette.Artwork) app.accent else palette(p).second, s.palette == p) { set { it.copy(palette = p) } }
+                    }
+                }
+            }
+            SettingRow("Brightness", "How strongly the background glows", below = true) {
+                Slider((s.brightness - 0.2f) / 0.8f, app.accent, live = true) { v -> set { it.copy(brightness = 0.2f + v * 0.8f) } }
+            }
+            SettingRow("Moving background", "Let the colors drift slowly") { Toggle(s.motion) { set { it.copy(motion = !it.motion) } } }
+            SettingRow("React to the beat", "Background and cover pulse with the music") { Toggle(s.beat) { set { it.copy(beat = !it.beat) } } }
+            SettingRow("Interface size", "Scale everything up or down", below = true) {
+                Segmented(s.uiScale, listOf(0.9f to "90%", 1f to "100%", 1.1f to "110%", 1.25f to "125%")) { v -> set { it.copy(uiScale = v) } }
+            }
+
+            Group("Sound")
+            SettingRow("Even out loudness", "Loud and quiet songs play at a similar level") { Toggle(s.level) { set { it.copy(level = !it.level) } } }
+            SettingRow("Equalizer", "Shape the sound", below = true) {
+                Segmented(s.eq, listOf(Eq.Off to "Off", Eq.Bass to "Bass", Eq.Vocal to "Vocal", Eq.Bright to "Bright")) { v -> set { it.copy(eq = v) } }
+            }
+
+            Group("Recommendations")
+            val fb = app.lib.feedback
+            SettingRow("What you've hidden", "${fb.hidden.size} songs and ${fb.hiddenArtists.size} artists hidden from Home, ${fb.unliked.size} songs un-hearted") {
+                Pill("Reset", white(26), TEXT) { app.resetFeedback() }
+            }
+            SettingRow("Blocked genres", "Never recommended, and hidden from radio lists", below = true) {
+                Column {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        fb.hiddenGenres.forEach { g -> Chip(genreName(g), false, Ic.X) { app.setGenres(fb.hiddenGenres - g) } }
+                    }
+                    Input(genre, "Block a genre", { genre = it }, Modifier.fillMaxWidth().padding(top = 8.dp), 14, Ic.PROHIBIT, ImeAction.Done) {
+                        val g = genre.trim().lowercase()
+                        if (g.length >= 2 && g !in fb.hiddenGenres) app.setGenres(fb.hiddenGenres + g)
+                        genre = ""
+                    }
+                }
+            }
+
+            Group("Updates")
+            val u = app.update
+            SettingRow(
+                "Sonavelt $VERSION",
+                when (u) {
+                    Update.Idle -> "Updates come from the project's GitHub releases"
+                    Update.Checking -> "Checking GitHub for a new release"
+                    Update.UpToDate -> "You're on the latest version"
+                    is Update.Available -> "${u.release.version} is out"
+                    is Update.Installing -> "Downloading ${u.version}"
+                    is Update.Failed -> u.message
+                },
+            ) {
+                when (u) {
+                    Update.Checking, is Update.Installing -> Spinner()
+                    is Update.Available -> Pill("Update", app.accent, INK) { app.installUpdate() }
+                    else -> Pill("Check", white(26), TEXT) { app.checkUpdate(quiet = false) }
+                }
+            }
+            Group("Storage")
+            SettingRow("YouTube downloads", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB of songs saved for instant replay") {
+                Pill("Clear", white(26), TEXT) { app.clearCache() }
+            }
+            Spacer(Modifier.height(40.dp))
+        }
+    }
+}

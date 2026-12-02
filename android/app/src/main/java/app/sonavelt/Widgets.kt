@@ -1,0 +1,380 @@
+// Widgets drawn in Sonavelt's own look (pills, chips, sliders, toggles, rows, cards, sheets),
+// the touch versions of the ones in main.rs. Hover becomes press; right-click becomes long-press.
+package app.sonavelt
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+fun fmtTime(s: Double): String { val t = s.coerceAtLeast(0.0).toLong(); return "%d:%02d".format(t / 60, t % 60) }
+
+@Composable
+fun T(s: String, size: Int, color: Color = TEXT, font: FontFamily = Sans, lines: Int = 1, modifier: Modifier = Modifier) =
+    BasicText(s, modifier, TextStyle(fontFamily = font, fontSize = size.sp, color = color, lineHeight = (size * 1.25f).sp), overflow = TextOverflow.Ellipsis, maxLines = lines)
+
+@Composable
+fun Icon(glyph: String, size: Int = 19, color: Color = TEXT2, modifier: Modifier = Modifier) =
+    BasicText(glyph, modifier, TextStyle(fontFamily = Phosphor, fontSize = size.sp, color = color, lineHeight = size.sp))
+
+@Composable
+fun FillIcon(glyph: String, size: Int, color: Color) =
+    BasicText(glyph, style = TextStyle(fontFamily = PhosphorFill, fontSize = size.sp, color = color, lineHeight = size.sp))
+
+/** Favorites get a filled red heart so they stand out on any background; others an outline. */
+@Composable
+fun Heart(fav: Boolean, size: Int, idle: Color = TEXT2) =
+    BasicText(Ic.HEART, style = TextStyle(fontFamily = if (fav) PhosphorFill else Phosphor, fontSize = size.sp, color = if (fav) HEART_RED else idle, lineHeight = size.sp))
+
+/** Click and long-press without the platform ripple: every widget draws its own press state. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun Modifier.tap(source: MutableInteractionSource? = null, onLong: (() -> Unit)? = null, onClick: () -> Unit): Modifier {
+    val haptic = LocalHapticFeedback.current
+    return combinedClickable(source ?: remember { MutableInteractionSource() }, null, onLongClick = onLong?.let { { haptic.performHapticFeedback(HapticFeedbackType.LongPress); it() } }, onClick = onClick)
+}
+
+/** Pressed, eased over about 0.15 s, like the desktop's hover. */
+@Composable
+fun pressed(source: MutableInteractionSource): Float {
+    val p by source.collectIsPressedAsState()
+    return animateFloatAsState(if (p) 1f else 0f, tween(150), label = "press").value
+}
+
+@Composable
+fun Pill(label: String, fill: Color, color: Color, icon: String? = null, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Row(
+        Modifier.height(44.dp).scale(1f - 0.03f * h).clip(RoundedCornerShape(10.dp)).background(fill).background(white((16 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        icon?.let { Icon(it, 16, color) }
+        T(label, 15, color, SemiBold)
+    }
+}
+
+@Composable
+fun Chip(label: String, selected: Boolean, icon: String? = null, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Box(
+        Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(if (selected) TEXT else white((10 + 14 * h).toInt()))
+            .border(1.dp, if (selected) TEXT else HAIR, RoundedCornerShape(18.dp)).tap(src, onClick = onClick).padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            T(label, 14, if (selected) INK else TEXT)
+            icon?.let { Icon(it, 13, if (selected) INK else TEXT2) }
+        }
+    }
+}
+
+@Composable
+fun IconBtn(glyph: String, active: Color? = null, size: Dp = 40.dp, iconSize: Int = 19, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Box(Modifier.size(size).clip(CircleShape).background(white((18 * h).toInt())).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(glyph, (iconSize * (1 - 0.06f * h)).toInt(), active ?: lerp(TEXT2, TEXT, h))
+    }
+}
+
+@Composable
+fun HeartBtn(fav: Boolean, size: Int = 19, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    // a small pop when it turns red
+    val pop by animateFloatAsState(if (fav) 1f else 0f, tween(200), label = "pop")
+    Box(Modifier.size(40.dp).clip(CircleShape).background(white((18 * h).toInt())).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+        Box(Modifier.scale(1f + 0.25f * kotlin.math.sin(pop * Math.PI.toFloat()))) { Heart(fav, size, lerp(TEXT2, TEXT, h)) }
+    }
+}
+
+/** The big round play button; a spinning arc while the first audio is on its way. */
+@Composable
+fun PlayBtn(playing: Boolean, loading: Boolean, size: Dp = 56.dp, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(TEXT).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+        if (loading) {
+            val t by produceState(0f) { while (true) withFrameNanos { value = it / 1e9f } }
+            Canvas(Modifier.size(size * 0.4f)) {
+                drawArc(INK, t * 290f, 250f, false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+            }
+        } else {
+            Icon(if (playing) Ic.PAUSE else Ic.PLAY, (size.value * 0.42f).toInt(), INK, Modifier.offset(x = if (playing) 0.dp else 1.dp))
+        }
+    }
+}
+
+/** Thin slider. Reports while dragging if `live`, otherwise only when let go (seeking restarts the decoder). */
+@Composable
+fun Slider(value: Float, accent: Color, modifier: Modifier = Modifier, live: Boolean = false, onChange: (Float) -> Unit) {
+    var drag by remember { mutableStateOf<Float?>(null) }
+    val h by animateFloatAsState(if (drag != null) 1f else 0f, tween(150), label = "slider")
+    Canvas(
+        modifier.height(28.dp).fillMaxWidth()
+            .pointerInput(Unit) { detectTapGestures { onChange((it.x / size.width).coerceIn(0f, 1f)) } }
+            .pointerInput(live) {
+                detectDragGestures(
+                    onDragStart = { drag = (it.x / size.width).coerceIn(0f, 1f) },
+                    onDragEnd = { drag?.let(onChange); drag = null },
+                    onDragCancel = { drag = null },
+                ) { change, _ -> drag = (change.position.x / size.width).coerceIn(0f, 1f); if (live) drag?.let(onChange) }
+            },
+    ) {
+        val shown = drag ?: value.coerceIn(0f, 1f)
+        val th = (3 + 2 * h).dp.toPx()
+        val y = size.height / 2
+        drawRoundRect(white(34), Offset(0f, y - th / 2), Size(size.width, th), CornerRadius(th))
+        drawRoundRect(accent, Offset(0f, y - th / 2), Size(size.width * shown, th), CornerRadius(th))
+        drawCircle(TEXT, (4 + 3 * h).dp.toPx(), Offset(size.width * shown, y))
+    }
+}
+
+@Composable
+fun Toggle(on: Boolean, onClick: () -> Unit) {
+    val t by animateFloatAsState(if (on) 1f else 0f, tween(180), label = "toggle")
+    Box(Modifier.size(48.dp, 28.dp).clip(RoundedCornerShape(14.dp)).background(lerp(white(40), TEXT, t)).tap(onClick = onClick)) {
+        Box(Modifier.offset(x = (4 + 20 * t).dp, y = 4.dp).size(20.dp).clip(CircleShape).background(lerp(TEXT, INK, t)))
+    }
+}
+
+@Composable
+fun <T> Segmented(value: T, options: List<Pair<T, String>>, onPick: (T) -> Unit) {
+    Row(Modifier.clip(RoundedCornerShape(10.dp)).background(white(18)).padding(4.dp)) {
+        for ((v, label) in options) {
+            val sel by animateFloatAsState(if (v == value) 1f else 0f, tween(180), label = "seg")
+            Box(Modifier.height(32.dp).clip(RoundedCornerShape(6.dp)).background(TEXT.copy(alpha = TEXT.alpha * sel)).tap { onPick(v) }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                T(label, 14, lerp(TEXT, INK, sel))
+            }
+        }
+    }
+}
+
+@Composable
+fun Swatch(label: String, dot: Color, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.height(36.dp).clip(RoundedCornerShape(8.dp)).background(white(18)).then(if (selected) Modifier.border(1.5.dp, TEXT, RoundedCornerShape(8.dp)) else Modifier)
+            .tap(onClick = onClick).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.size(12.dp).clip(CircleShape).background(dot))
+        T(label, 14, if (selected) TEXT else TEXT2)
+    }
+}
+
+@Composable
+fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, size: Int = 16, icon: String? = Ic.MAGNIFYING_GLASS, ime: ImeAction = ImeAction.Search, onGo: () -> Unit = {}) {
+    BasicTextField(
+        value, onChange, modifier, singleLine = true,
+        textStyle = TextStyle(fontFamily = Sans, fontSize = size.sp, color = TEXT),
+        cursorBrush = SolidColor(TEXT),
+        keyboardOptions = KeyboardOptions(imeAction = ime),
+        keyboardActions = KeyboardActions(onAny = { onGo() }),
+        decorationBox = { inner ->
+            Row(Modifier.clip(RoundedCornerShape(10.dp)).background(white(16)).padding(horizontal = 14.dp, vertical = (size * 0.7f).dp), verticalAlignment = Alignment.CenterVertically) {
+                icon?.let { Icon(it, size, MUTED); Spacer(Modifier.width(10.dp)) }
+                Box(Modifier.weight(1f)) { if (value.isEmpty()) T(hint, size, MUTED); inner() }
+                if (value.isNotEmpty()) Icon(Ic.X, size - 2, MUTED, Modifier.tap { onChange("") })
+            }
+        },
+    )
+}
+
+@Composable
+fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom = 20.dp)) {
+    T(title, 44, TEXT, Serif)
+    meta?.let { T(it, 12, TEXT2, Mono, lines = 2) }
+}
+
+@Composable
+fun Empty(msg: String) = T(msg, 22, MUTED, Serif, lines = 3, modifier = Modifier.padding(vertical = 16.dp))
+
+/** A track's artwork, or its fallback cover while there is none. */
+@Composable
+fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, hi: Boolean = false) {
+    val art = rememberArt(t, hi)
+    when {
+        art == null && t.isRadio -> StationCover(t.key, t.title, radius, modifier)
+        art == null -> FallbackCover(t.key, t.title, radius, modifier)
+        // a tiny favicon stretched looks smeared: center it on a tile of its own color
+        art.small -> Box(modifier.clip(RoundedCornerShape(radius.dp)).background(art.grid[5].copy(alpha = 0.6f).compositeOver(INK)), contentAlignment = Alignment.Center) {
+            Image(art.img, null, Modifier.fillMaxSize(0.42f).clip(RoundedCornerShape((radius * 0.6f).dp)), contentScale = ContentScale.Fit, filterQuality = FilterQuality.Medium)
+        }
+        else -> Image(art.img, null, modifier.clip(RoundedCornerShape(radius.dp)), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Medium)
+    }
+}
+
+private fun Color.compositeOver(bg: Color) = Color(red * alpha + bg.red * (1 - alpha), green * alpha + bg.green * (1 - alpha), blue * alpha + bg.blue * (1 - alpha))
+
+/** Seconds into the song, refreshed while shown. */
+@Composable
+fun rememberPosition(app: AppState, everyMs: Long = 250): Double {
+    val p by produceState(app.position(), app.current) { while (true) { value = app.position(); delay(everyMs) } }
+    return p
+}
+
+/** The three bouncing bars of the playing song. */
+@Composable
+fun EqMark(app: AppState, modifier: Modifier = Modifier) {
+    val t by produceState(0f) { while (true) withFrameNanos { value = it / 1e9f } }
+    Canvas(modifier.size(20.dp)) { eqBars(center, t, app.level, app.playing, app.accent) }
+}
+
+const val ROW_H = 56
+
+/** One song in a list: number (or the playing bars), cover, title and artist, length, heart, menu. */
+@Composable
+fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Boolean, removable: Boolean, suggested: Boolean = false) {
+    val t = list[i]
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    val fav = app.lib.isFav(t)
+    val openMenu = { app.menu = TrackMenu(list, i, view, removable, suggested, null) }
+    Row(
+        Modifier.fillMaxWidth().height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
+            .tap(src, onLong = openMenu) { app.apply(RowAct.Play(i), list, view) },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterEnd) {
+            if (current) EqMark(app) else T("${i + 1}", 12, MUTED, Mono)
+        }
+        Spacer(Modifier.width(10.dp))
+        ArtImage(t, 8, Modifier.size(40.dp))
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            T(t.title, 15, if (current) app.accent else TEXT, SemiBold)
+            T(t.artist, 13, TEXT2)
+        }
+        t.duration?.let { T(fmtTime(it), 12, MUTED, Mono) }
+        if (fav) Box(Modifier.size(36.dp).tap { app.apply(RowAct.Fav(i), list, view) }, contentAlignment = Alignment.Center) { Heart(true, 17) }
+        Box(Modifier.size(36.dp).tap(onClick = openMenu), contentAlignment = Alignment.Center) { Icon(Ic.DOTS_THREE_VERTICAL, 18, TEXT2) }
+    }
+}
+
+/** One artwork card: the cover (16:9 for YouTube videos, square otherwise), title and artist under it. */
+@Composable
+fun TrackCard(app: AppState, list: List<Track>, i: Int, view: View, wide: Boolean, modifier: Modifier = Modifier, why: String? = null, suggested: Boolean = false) {
+    val t = list[i]
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    val current = app.current?.src == t.src
+    val fav = app.lib.isFav(t)
+    Column(modifier.tap(src, onLong = { app.menu = TrackMenu(list, i, view, false, suggested, why) }) { app.apply(RowAct.Play(i), list, view) }) {
+        Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16 / 9f else 1f).scale(1f - 0.02f * h)) {
+            ArtImage(t, 14, Modifier.fillMaxSize())
+            if (h > 0f) Box(Modifier.fillMaxSize().clip(RoundedCornerShape(14.dp)).background(black((70 * h).toInt())))
+            if (current) {
+                Box(Modifier.fillMaxSize().border(2.dp, app.accent, RoundedCornerShape(14.dp)))
+                Box(Modifier.padding(10.dp).size(28.dp, 24.dp).clip(RoundedCornerShape(8.dp)).background(black(170)), contentAlignment = Alignment.Center) { EqMark(app) }
+            }
+            t.duration?.let { d ->
+                Box(Modifier.align(Alignment.BottomStart).padding(10.dp).clip(RoundedCornerShape(6.dp)).background(black(170)).padding(horizontal = 5.dp, vertical = 2.dp)) {
+                    T(fmtTime(d), 11, TEXT, Mono)
+                }
+            }
+            if (fav) Box(Modifier.align(Alignment.TopEnd).padding(8.dp).size(32.dp).clip(CircleShape).background(black(150)).tap { app.toggleFav(t) }, contentAlignment = Alignment.Center) {
+                Heart(true, 16)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        T(t.title, 15, if (current) app.accent else TEXT, SemiBold)
+        T(t.artist, 13, TEXT2)
+    }
+}
+
+/** A sheet that rises from the bottom over a dimmed page; tapping outside closes it. */
+@Composable
+fun Sheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val shown by produceState(0f) { value = 1f }
+    val a by animateFloatAsState(shown, tween(200), label = "sheet")
+    Box(Modifier.fillMaxSize().background(black((140 * a).toInt())).tap(onClick = onDismiss), contentAlignment = Alignment.BottomCenter) {
+        Column(
+            Modifier.fillMaxWidth().widthIn(max = 640.dp).offset(y = (40 * (1 - a)).dp).clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(MENU)
+                .border(1.dp, HAIR, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).tap {}.padding(horizontal = 20.dp, vertical = 16.dp)
+                .navigationBarsPadding().imePadding(),
+        ) {
+            Box(Modifier.align(Alignment.CenterHorizontally).size(36.dp, 4.dp).clip(CircleShape).background(white(40)))
+            Spacer(Modifier.height(12.dp))
+            content()
+        }
+    }
+}
+
+/** One line in a sheet's menu. */
+@Composable
+fun MenuItem(glyph: String, label: String, color: Color = TEXT, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Row(
+        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(10.dp)).background(white((14 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(glyph, 18, TEXT2)
+        T(label, 15, color)
+    }
+}
+
+@Composable
+fun BoxScope.Hairline() = Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(1.dp).background(HAIR))

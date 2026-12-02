@@ -5,7 +5,7 @@
 # Sonavelt
 
 **One music player for YouTube, internet radio and your own files.**
-Free, no account, no ads. For Linux and Windows.
+Free, no account, no ads. For Linux, Windows and [Android](android/).
 
 [**Website**](https://agapenordev.github.io/sonavelt/) ·
 [**Download**](https://github.com/Agapenordev/sonavelt/releases/latest) ·
@@ -181,4 +181,4 @@ Lyrics from [LRCLIB](https://lrclib.net), radio directory from
 Sonavelt plays YouTube through `yt-dlp`. Please respect YouTube's terms and the artists whose
 music you enjoy.
 
-[MIT](LICENSE) © 2026 Agapenordev
+[MIT](LICENSE) © 2026 Agapenordev. The Android app in [`android/`](android/) is [GPLv3](android/LICENSE), because the YouTube library it uses is.

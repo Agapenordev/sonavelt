@@ -1,0 +1,213 @@
+// Playback: one ExoPlayer for the app's life, shared with a MediaSessionService that gives Android
+// the notification, lock screen and headset controls (the desktop's tray and MPRIS). Replaces
+// audio.rs: Media3 decodes; a tee on the audio path gives the spectrum and beat their samples.
+package app.sonavelt
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Equalizer
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** The newest samples played, mono, for the spectrum and the beat. Written on the audio thread. */
+@OptIn(UnstableApi::class)
+class Scope : TeeAudioProcessor.AudioBufferSink {
+    private val ring = FloatArray(4096)
+    private var at = 0
+    @Volatile var rate = 0
+        private set
+    private var channels = 2
+    private var encoding = C.ENCODING_PCM_16BIT
+
+    override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+        rate = sampleRateHz; channels = maxOf(channelCount, 1); this.encoding = encoding
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer) {
+        val b = buffer.duplicate().order(ByteOrder.nativeOrder())
+        synchronized(ring) {
+            when (encoding) {
+                C.ENCODING_PCM_16BIT -> while (b.remaining() >= 2 * channels) {
+                    var s = 0f
+                    repeat(channels) { s += b.short / 32768f }
+                    ring[at] = s / channels; at = (at + 1) % ring.size
+                }
+                C.ENCODING_PCM_FLOAT -> while (b.remaining() >= 4 * channels) {
+                    var s = 0f
+                    repeat(channels) { s += b.float }
+                    ring[at] = s / channels; at = (at + 1) % ring.size
+                }
+                else -> {}
+            }
+        }
+    }
+
+    /** The last 2048 samples, oldest first. */
+    fun samples(): FloatArray = synchronized(ring) { FloatArray(2048) { ring[(at - 2048 + it + ring.size) % ring.size] } }
+
+    /** Loudness of the last ~20 ms, as RMS. */
+    fun rms(): Float {
+        val s = samples()
+        val n = maxOf(rate / 50, 64).coerceAtMost(s.size)
+        var sum = 0f
+        for (i in s.size - n until s.size) sum += s[i] * s[i]
+        return kotlin.math.sqrt(sum / n)
+    }
+}
+
+@OptIn(UnstableApi::class)
+class Playback(ctx: Context) {
+    val scope = Scope()
+    /** YouTube songs, kept for replay and instant seeking, by video id. */
+    val cache = SimpleCache(File(ctx.cacheDir, "youtube"), LeastRecentlyUsedCacheEvictor(1L shl 30), StandaloneDatabaseProvider(ctx))
+    val player: ExoPlayer
+    private var eq: Equalizer? = null
+    private var dyn: DynamicsProcessing? = null
+
+    init {
+        val renderers = object : DefaultRenderersFactory(ctx) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(TeeAudioProcessor(scope))).build()
+        }
+        val http = DefaultHttpDataSource.Factory().setUserAgent(BROWSER_UA).setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
+        // "yt://<id>" becomes the video's audio address only when the cache doesn't have it
+        val youtube = ResolvingDataSource.Factory(http) { spec ->
+            if (spec.uri.scheme != "yt") return@Factory spec
+            val url = YouTube.audioUrl(spec.uri.host!!)
+            spec.withUri(Uri.parse(url)).withAdditionalHeaders(YouTube.headersFor(url))
+        }
+        val cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(youtube).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http)))
+        player = ExoPlayer.Builder(ctx, renderers)
+            .setMediaSourceFactory(sources)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+        player.audioSessionId = Util.generateAudioSessionIdV21(ctx)
+    }
+
+    /** Sound settings onto the player's audio session: an equalizer preset and loudness evening. */
+    @Synchronized // first run is on a background thread at launch; the session id must be read on main
+    fun applySound(s: Settings, session: Int = player.audioSessionId) {
+        runCatching {
+            val e = eq ?: Equalizer(0, session).also { eq = it }
+            val (lo, hi) = e.bandLevelRange.let { it[0].toInt() to it[1].toInt() }
+            for (b in 0 until e.numberOfBands) {
+                val hz = e.getCenterFreq(b.toShort()) / 1000f
+                val db = when (s.eq) {
+                    Eq.Off -> 0f
+                    Eq.Bass -> if (hz <= 150) 6f else if (hz <= 400) 3f else 0f
+                    Eq.Vocal -> if (hz in 150f..400f) -3f else if (hz in 1500f..5000f) 4f else 0f
+                    Eq.Bright -> if (hz >= 5000) 5f else if (hz >= 2500) 2f else 0f
+                }
+                e.setBandLevel(b.toShort(), (db * 100).toInt().coerceIn(lo, hi).toShort())
+            }
+            e.enabled = s.eq != Eq.Off
+        }
+        runCatching {
+            // a gentle compressor with makeup gain, like ffmpeg's dynaudnorm on desktop: works on live streams too
+            val d = dyn ?: run {
+                val cfg = DynamicsProcessing.Config.Builder(DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2, false, 0, true, 1, false, 0, true).build()
+                cfg.setMbcBandAllChannelsTo(0, DynamicsProcessing.MbcBand(true, 20000f, 10f, 300f, 3f, -24f, 6f, -90f, 1f, 0f, 6f))
+                cfg.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(true, true, 0, 1f, 60f, 10f, -1f, 0f))
+                DynamicsProcessing(0, session, cfg).also { dyn = it }
+            }
+            d.enabled = s.level
+        }
+    }
+
+    fun clearCache() = cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
+    fun cacheBytes() = cache.cacheSpace
+}
+
+/** YouTube through the replay cache, everything else (stations, HLS, your files) straight. */
+@OptIn(UnstableApi::class)
+private class Router(private val yt: MediaSource.Factory, private val other: MediaSource.Factory) : MediaSource.Factory {
+    override fun setDrmSessionManagerProvider(p: DrmSessionManagerProvider) = apply { yt.setDrmSessionManagerProvider(p); other.setDrmSessionManagerProvider(p) }
+    override fun setLoadErrorHandlingPolicy(p: LoadErrorHandlingPolicy) = apply { yt.setLoadErrorHandlingPolicy(p); other.setLoadErrorHandlingPolicy(p) }
+    override fun getSupportedTypes() = other.supportedTypes
+    override fun createMediaSource(item: MediaItem): MediaSource =
+        if (item.localConfiguration?.uri?.scheme == "yt") yt.createMediaSource(item) else other.createMediaSource(item)
+}
+
+/** A track as the player and the media notification see it. */
+fun mediaItem(t: Track): MediaItem {
+    val uri = when {
+        t.isYouTube -> "yt://${t.ref}"
+        else -> t.ref
+    }
+    val art = when {
+        t.isYouTube -> "https://i.ytimg.com/vi/${t.ref}/hqdefault.jpg"
+        // the logo the app found; else the listed logo, if it is a picture rather than the website
+        t.isRadio -> ArtCache.logoUrl(t) ?: t.art?.split(' ')?.firstOrNull()?.takeIf { a ->
+            listOf(".png", ".jpg", ".jpeg", ".webp", ".gif").any { a.substringBefore('?').lowercase().endsWith(it) }
+        }
+        else -> null
+    }
+    return MediaItem.Builder()
+        .setMediaId(t.key)
+        .setUri(uri)
+        .apply { if (t.isYouTube) setCustomCacheKey("yt:${t.ref}") }
+        .setMediaMetadata(
+            MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setArtworkUri(art?.let(Uri::parse))
+                .setIsPlayable(true).setMediaType(if (t.isRadio) MediaMetadata.MEDIA_TYPE_RADIO_STATION else MediaMetadata.MEDIA_TYPE_MUSIC).build(),
+        )
+        .build()
+}
+
+@OptIn(UnstableApi::class)
+class PlaybackService : MediaSessionService() {
+    private var session: MediaSession? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        session = MediaSession.Builder(this, SonaveltApp.state.playback.player).setSessionActivity(open).build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // swiped away while paused: nothing to keep running for
+        val p = session?.player
+        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) stopSelf()
+    }
+
+    override fun onDestroy() {
+        session?.release() // the player belongs to the app and outlives the service
+        session = null
+        super.onDestroy()
+    }
+}
