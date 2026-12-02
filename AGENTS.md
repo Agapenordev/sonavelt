@@ -47,6 +47,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
 | `bucket/sonavelt.json` | The Scoop manifest (Windows installs). The Release workflow updates its version, URL and hash |
 | `winget/` | The first winget manifests, for the one-time submission to `microsoft/winget-pkgs`; later versions are submitted by the Release workflow's `winget` job |
+| `android/` | The Android app (Kotlin, Compose, Media3), GPLv3. Its own README; ports the logic above and shares the version in `Cargo.toml` |
 | `site/` | The website (one static page). `site/build.sh` adds the app's fonts; `.github/workflows/pages.yml` publishes it to GitHub Pages |
 
 ## Rules that keep this codebase working
