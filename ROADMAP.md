@@ -71,6 +71,12 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - **Songs start right away more often.** The top Home picks, the top search results, the next songs
   in the queue and the song waiting at launch are looked up in the background, ready to play.
 
+## Shipped in 0.5.6
+
+- **Android.** Sonavelt on your phone: YouTube, radio and your files, synced lyrics, picks, playlists,
+  lock screen and headphone controls, and in-app updates. Released with every version as
+  `sonavelt-android.apk`.
+
 ## Next
 
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
