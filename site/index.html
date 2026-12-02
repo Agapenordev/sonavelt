@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,199 +8,227 @@
 <meta property="og:title" content="Sonavelt">
 <meta property="og:description" content="One music player for YouTube, internet radio and your own files. Windows, Linux and Android. Free, no account, no ads.">
 <meta property="og:image" content="img/home.webp">
-<meta name="theme-color" content="#0c0a0b">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="img/logo.png">
+<script>document.documentElement.className = "js";</script>
 <style>
-@font-face { font-family: "Instrument Serif"; src: url(fonts/InstrumentSerif.ttf); font-display: swap; }
 @font-face { font-family: "Bricolage"; src: url(fonts/Bricolage-Regular.ttf); font-display: swap; }
 @font-face { font-family: "Bricolage"; src: url(fonts/Bricolage-SemiBold.ttf); font-weight: 600; font-display: swap; }
-@font-face { font-family: "DM Mono"; src: url(fonts/DMMono.ttf); font-display: swap; }
 
-/* The page is Sonavelt playing itself: a Now playing panel, lyrics that light up as you scroll,
-   and the scroll position as the song's progress. Same fonts and colors as the app. */
 :root {
-  --ink: #0c0a0b;
-  --glass: rgba(255, 255, 255, 0.05);
-  --line: rgba(255, 255, 255, 0.09);
-  --text: #f3ece2;
-  --text2: rgba(243, 236, 226, 0.68);
-  --muted: rgba(243, 236, 226, 0.5);
-  --dim: rgba(243, 236, 226, 0.26);
+  --bg: #000;
+  --raised: #111013;
+  --line: rgba(255, 255, 255, 0.1);
+  --text: #f5f5f7;
+  --text2: #a1a1a6;
+  --muted: #6e6e73;
   --cream: #f8ead6;
   --velvet: #b0264a;
-  --serif: "Instrument Serif", Georgia, serif;
-  --sans: "Bricolage", system-ui, sans-serif;
-  --mono: "DM Mono", ui-monospace, monospace;
+  --sans: "Bricolage", system-ui, -apple-system, sans-serif;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 * { box-sizing: border-box; }
-html { scroll-padding-top: 24vh; }
-body { margin: 0; background: var(--ink); color: var(--text); font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
-/* the aura the app paints from the cover; here the cover is Sonavelt's own velvet */
-body::before { content: ""; position: fixed; inset: 0; z-index: -1; background:
-  radial-gradient(55% 60% at 18% 30%, rgba(176, 38, 74, 0.3), transparent 70%),
-  radial-gradient(45% 55% at 90% 95%, rgba(92, 15, 42, 0.45), transparent 70%), var(--ink); }
+html { scroll-behavior: smooth; scroll-padding-top: 56px; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.55 var(--sans); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; overflow-x: clip; }
 img { display: block; max-width: 100%; height: auto; }
 a { color: inherit; }
-button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 2px solid var(--cream); outline-offset: 3px; border-radius: 6px; }
-.mono { font: 12px/16px var(--mono); color: var(--muted); }
-.icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.wrap { width: min(1200px, 100% - 48px); margin: 0 auto; }
+.icon { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-.page { width: min(1240px, 100% - 64px); margin: 0 auto; display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 96px; }
+/* big type, the way a launch page talks */
+.display { font-weight: 600; font-size: clamp(48px, 7.4vw, 104px); line-height: 0.98; letter-spacing: -0.045em; margin: 0; }
+.headline { font-weight: 600; font-size: clamp(40px, 5.6vw, 80px); line-height: 1; letter-spacing: -0.04em; margin: 0; }
+.headline span, .display span { color: var(--text2); }
+.kicker { display: block; font-weight: 600; font-size: 17px; color: var(--cream); margin-bottom: 16px; }
+.copy { color: var(--text2); font-size: clamp(18px, 1.6vw, 21px); line-height: 1.5; max-width: 32rem; margin: 24px 0 0; }
+.copy b { color: var(--text); font-weight: 600; }
 
-/* ── the player ─────────────────────────────────────────── */
-.player { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; justify-content: center; gap: 20px; padding: 24px 0; }
-.bar { display: flex; align-items: center; justify-content: space-between; }
-.bar .now { display: flex; align-items: center; gap: 8px; }
-.bar .now::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--velvet); }
-.bar nav { display: flex; gap: 16px; }
-.bar nav a { text-decoration: none; transition: color 0.15s var(--ease); }
-.bar nav a:hover { color: var(--text); }
-.cover { width: min(100%, 38vh); aspect-ratio: 1; border-radius: 14px; position: relative; overflow: hidden;
-  background: linear-gradient(150deg, #8c1d3f, #4a0c22); box-shadow: 0 40px 80px -40px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.12); }
-.cover svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-.cover .mono { position: absolute; left: 16px; bottom: 14px; color: rgba(248, 234, 214, 0.7); }
-.title { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-.title h1 { font: 400 44px/1 var(--serif); margin: 0; letter-spacing: -0.01em; }
-.title p { margin: 6px 0 0; color: var(--text2); font-size: 15px; }
-.star { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; color: var(--text2); transition: color 0.15s var(--ease), background-color 0.15s var(--ease); }
-.star:hover { color: var(--text); background: var(--glass); }
+/* the light each screenshot throws, taken from its own colors (pre-blurred: a live blur this large is slow) */
+.glow { position: relative; isolation: isolate; }
+.glow::before { content: ""; position: absolute; z-index: -1; inset: -18% -10%; background: var(--g) center / cover no-repeat; opacity: 0.75;
+  -webkit-mask-image: radial-gradient(closest-side, #000 25%, transparent); mask-image: radial-gradient(closest-side, #000 25%, transparent); }
+.shot { border-radius: 16px; border: 1px solid rgba(255, 255, 255, 0.12); background: #0d0c0e; box-shadow: 0 50px 100px -40px rgba(0, 0, 0, 0.9); }
+.phone { border-radius: 30px; border: 1px solid rgba(255, 255, 255, 0.14); background: #0d0c0e; box-shadow: 0 50px 100px -30px rgba(0, 0, 0, 0.95); }
 
-.scrub { display: grid; gap: 6px; }
-.track { position: relative; height: 20px; cursor: pointer; touch-action: none; }
-.track::before, .track i { content: ""; position: absolute; left: 0; top: 9px; height: 3px; border-radius: 2px; }
-.track::before { right: 0; background: rgba(255, 255, 255, 0.14); }
-.track i { width: 0; background: var(--cream); }
-.track b { position: absolute; top: 4px; left: 0; width: 13px; height: 13px; margin-left: -6px; border-radius: 50%; background: var(--cream); box-shadow: 0 0 0 4px rgba(12, 10, 11, 0.5); }
-.times { display: flex; justify-content: space-between; }
-.controls { display: flex; align-items: center; justify-content: center; gap: 28px; }
-.controls button { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; color: var(--text2); transition: color 0.15s var(--ease), transform 0.15s var(--ease); }
-.controls button:hover { color: var(--text); }
-.controls .play { width: 60px; height: 60px; background: var(--cream); color: var(--ink); }
-.controls .play:hover { color: var(--ink); transform: scale(1.04); }
-.controls .play:active { transform: scale(0.97); }
-.controls .play .icon { width: 22px; height: 22px; fill: currentColor; stroke: none; }
-.controls .play .pause { display: none; }
-.playing .controls .play .pause { display: block; }
-.playing .controls .play .go { display: none; }
+/* nav */
+nav { position: fixed; inset: 0 0 auto; z-index: 30; background: rgba(0, 0, 0, 0.6); backdrop-filter: saturate(1.6) blur(18px); border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+nav .wrap { display: flex; align-items: center; gap: 28px; height: 56px; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 600; font-size: 18px; letter-spacing: -0.02em; margin-right: auto; }
+.brand img { width: 26px; height: 26px; }
+nav .links { display: flex; gap: 28px; font-size: 14px; }
+nav .links a { text-decoration: none; color: var(--text2); transition: color 0.15s var(--ease); }
+nav .links a:hover { color: var(--text); }
+.pick { position: relative; }
+.pick summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border-radius: 16px; background: var(--text); color: #000; font-weight: 600; font-size: 14px; transition: background-color 0.15s var(--ease); }
+.pick summary::-webkit-details-marker { display: none; }
+.pick summary:hover { background: #fff; }
+.pick summary .icon { width: 14px; height: 14px; }
+.pick[open] summary .chev { transform: rotate(180deg); }
+.pick .menu { position: absolute; right: 0; top: 44px; width: 280px; padding: 6px; border-radius: 14px; background: rgba(28, 28, 30, 0.96); backdrop-filter: blur(20px); border: 1px solid var(--line); box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.9); }
+.pick .menu a { display: grid; grid-template-columns: 18px 1fr auto; gap: 12px; align-items: center; padding: 10px 12px; border-radius: 10px; text-decoration: none; font-size: 15px; transition: background-color 0.15s var(--ease); }
+.pick .menu a:hover { background: rgba(255, 255, 255, 0.08); }
+.pick .menu small { color: var(--muted); font-size: 13px; }
 
-/* downloads: the visitor's system as the main button, the other two beside each other */
-.dls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.dl { display: flex; align-items: center; justify-content: center; gap: 8px; height: 44px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 15px; background: var(--glass); border: 1px solid var(--line); transition: background-color 0.15s var(--ease), transform 0.15s var(--ease); }
-.dl:hover { background: rgba(255, 255, 255, 0.1); }
-.dl:active { transform: scale(0.98); }
-.dl.primary { grid-column: 1 / -1; order: -1; height: 52px; font-size: 16px; background: var(--cream); color: var(--ink); border-color: transparent; }
-.dl.primary:hover { background: #fff6ea; }
-.dl small { font: 400 13px var(--sans); opacity: 0.65; }
-.dl small:empty { display: none; }
-.dl .icon { width: 18px; height: 18px; }
-.ver a { color: var(--text2); }
+/* buttons */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; height: 52px; padding: 0 28px; border-radius: 26px; text-decoration: none; font-weight: 600; font-size: 17px; background: var(--text); color: #000; transition: background-color 0.15s var(--ease), transform 0.15s var(--ease); }
+.btn:hover { background: #fff; transform: scale(1.02); }
+.btn:active { transform: scale(0.98); }
+.btn small { font-weight: 400; font-size: 14px; opacity: 0.6; }
+.btn small:empty { display: none; }
+.link { color: var(--cream); text-decoration: none; font-size: 17px; display: inline-flex; align-items: center; gap: 4px; }
+.link:hover { text-decoration: underline; }
 
-/* ── the lyrics: each section opens with a line that lights up when you reach it ── */
-.verses { padding: 22vh 0 20vh; min-width: 0; }
-.line { font: 400 clamp(40px, 4.4vw, 64px)/1.06 var(--serif); letter-spacing: -0.015em; margin: 0; color: var(--dim); transition: color 0.45s var(--ease); cursor: pointer; }
-.line.now { color: var(--text); }
-.intro .line { font-size: clamp(48px, 5.6vw, 80px); }
-.verse { margin-bottom: 176px; }
-.verse > p, .verse .body { color: var(--text2); font-size: 18px; line-height: 30px; max-width: 34rem; margin: 24px 0 0; }
-.verse .body p { margin: 0 0 12px; }
-.shots { margin-top: 40px; display: grid; grid-template-columns: minmax(0, 1fr) 24%; gap: 20px; align-items: end; }
-.shots.one { grid-template-columns: minmax(0, 1fr); }
-.shots.phones { grid-template-columns: repeat(2, minmax(0, 220px)); }
-.shot { border-radius: 12px; border: 1px solid var(--line); box-shadow: 0 32px 64px -32px rgba(0, 0, 0, 0.9); background: #141213; }
-.shot.phone { border-radius: 22px; }
-.points { list-style: none; padding: 0; margin: 28px 0 0; max-width: 34rem; }
-.points li { display: grid; grid-template-columns: 20px 1fr; gap: 14px; padding: 12px 0; border-top: 1px solid var(--line); color: var(--text2); }
-.points li:last-child { border-bottom: 1px solid var(--line); }
-.points .icon { color: var(--muted); margin-top: 4px; }
-.points b { color: var(--text); font-weight: 600; }
+/* hero: the headline, the download, then the app tilting up into view */
+.hero { padding: 152px 0 0; text-align: center; }
+.hero .copy { margin: 24px auto 0; }
+.hero .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 16px 28px; margin-top: 36px; }
+.hero .fine { color: var(--muted); font-size: 14px; margin-top: 16px; }
+.stage { position: relative; width: min(1280px, 100% - 48px); margin: 72px auto 0; perspective: 1800px; }
+.stage .tilt { transform-origin: 50% 0; transform: rotateX(var(--tilt, 0deg)) scale(var(--scale, 1)); will-change: transform; }
+.stage .phone { position: absolute; right: -2%; bottom: -10%; width: 19%; }
 
-/* the queue: everything else, as songs up next */
-.queue { list-style: none; padding: 0; margin: 36px 0 0; }
-.queue li { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 8px; border-radius: 10px; transition: background-color 0.15s var(--ease); }
-.queue li:hover { background: var(--glass); }
-.queue .art { width: 44px; height: 44px; border-radius: 8px; display: grid; place-items: center; background: rgba(255, 255, 255, 0.06); color: var(--text2); }
-.queue b { display: block; font-weight: 600; font-size: 15px; line-height: 20px; }
-.queue span { display: block; color: var(--muted); font-size: 14px; line-height: 20px; }
-.queue em { font: normal 12px var(--mono); color: var(--muted); }
+/* a feature, one screen each */
+.feature { padding: 200px 0 0; }
+.feature .head { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 48px; align-items: end; margin-bottom: 72px; }
+.feature .head .copy { margin: 0; }
+.feature .pair { display: grid; grid-template-columns: minmax(0, 1fr) 22%; gap: 32px; align-items: end; }
+.feature .split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 80px; align-items: center; }
+.feature .split .phone { width: min(320px, 80%); margin: 0 auto; }
 
-/* setup and questions */
-.setup { display: grid; gap: 12px; margin-top: 36px; }
-.setup details, .faq details { border: 1px solid var(--line); border-radius: 12px; background: rgba(255, 255, 255, 0.03); }
-.setup summary, .faq summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 16px 20px; font-weight: 600; }
-.setup summary::-webkit-details-marker, .faq summary::-webkit-details-marker { display: none; }
-.setup summary .mono, .faq summary::after { margin-left: auto; }
-.faq summary::after { content: "+"; font: 18px/1 var(--mono); color: var(--muted); transition: transform 0.15s var(--ease); }
-.faq details[open] summary::after { transform: rotate(45deg); }
-.setup .in, .faq p { padding: 0 20px 20px; color: var(--text2); margin: 0; }
-.setup ol { margin: 0; padding-left: 20px; }
-.setup li { margin-bottom: 10px; }
-.setup li b { color: var(--text); font-weight: 600; }
-.faq { display: grid; gap: 12px; margin-top: 36px; }
-code { font: 13px var(--mono); color: var(--cream); }
-pre { position: relative; margin: 8px 0 0; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line); border-radius: 8px; padding: 12px 64px 12px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/20px var(--mono); color: var(--cream); }
-pre[data-nocopy] { padding-right: 12px; }
-.copy-btn { position: absolute; top: 8px; right: 8px; height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); color: var(--text2); font: 12px var(--sans); }
+/* full-bleed band: the app wearing a station's colors */
+.band { margin-top: 200px; position: relative; isolation: isolate; overflow: hidden; }
+.band img { width: 100%; height: min(86vh, 900px); object-fit: cover; object-position: 30% center; }
+.band::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #000 0%, rgba(0, 0, 0, 0.9) 35%, rgba(0, 0, 0, 0.3) 60%, rgba(0, 0, 0, 0) 80%), linear-gradient(0deg, #000 0%, transparent 25%), linear-gradient(180deg, #000 0%, transparent 20%); }
+.band .over { position: absolute; z-index: 1; inset: 0; display: flex; align-items: center; }
+
+/* three phones fanned out */
+.fan { position: relative; height: clamp(420px, 52vw, 720px); margin-top: 72px; }
+.fan .phone { position: absolute; top: 0; width: clamp(180px, 22vw, 300px); left: 50%; }
+.fan .p1 { transform: translateX(-150%) translateY(8%) rotate(-7deg); }
+.fan .p2 { transform: translateX(-50%); z-index: 2; }
+.fan .p3 { transform: translateX(50%) translateY(8%) rotate(7deg); }
+
+/* numbers */
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; margin-top: 72px; }
+.stats div { border-top: 1px solid var(--line); padding-top: 20px; }
+.stats b { display: block; font-weight: 600; font-size: clamp(44px, 5vw, 72px); line-height: 1; letter-spacing: -0.04em; }
+.stats span { display: block; color: var(--text2); margin-top: 10px; font-size: 16px; }
+
+/* everything else */
+.grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 72px; }
+.tile { background: var(--raised); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 20px; padding: 28px 24px; transition: background-color 0.2s var(--ease); }
+.tile:hover { background: #17161a; }
+.tile .icon { width: 26px; height: 26px; color: var(--cream); }
+.tile h3 { margin: 28px 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+.tile p { margin: 0; color: var(--text2); font-size: 15px; line-height: 1.5; }
+.tile small { display: block; margin-top: 14px; color: var(--muted); font-size: 13px; }
+
+/* download */
+.platforms { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 72px; }
+.plat { position: relative; background: var(--raised); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 24px; padding: 32px; display: flex; flex-direction: column; overflow: hidden; isolation: isolate; }
+.plat.yours { border-color: rgba(248, 234, 214, 0.35); }
+.plat.yours::before { content: ""; position: absolute; z-index: -1; inset: 0; background: radial-gradient(80% 60% at 50% 0%, rgba(176, 38, 74, 0.35), transparent 70%); }
+.plat .icon { width: 36px; height: 36px; stroke-width: 1.3; color: var(--text); }
+.plat h3 { font-size: 32px; font-weight: 600; letter-spacing: -0.03em; margin: 40px 0 8px; }
+.plat p { margin: 0; color: var(--text2); font-size: 15px; }
+.plat .btn { margin-top: 32px; height: 46px; font-size: 15px; padding: 0 20px; background: rgba(255, 255, 255, 0.1); color: var(--text); align-self: flex-start; }
+.plat .btn:hover { background: rgba(255, 255, 255, 0.16); }
+.plat.yours .btn { background: var(--text); color: #000; }
+.plat .yourtag { position: absolute; top: 32px; right: 32px; font-size: 13px; color: var(--cream); display: none; }
+.plat.yours .yourtag { display: block; }
+.plat .more { margin-top: 14px; font-size: 14px; color: var(--muted); }
+.plat .more a { color: var(--text2); }
+
+.help { margin-top: 16px; display: grid; gap: 10px; }
+.help details, .faq details { background: var(--raised); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 16px; }
+.help summary, .faq summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 18px 24px; font-weight: 600; }
+.help summary::-webkit-details-marker, .faq summary::-webkit-details-marker { display: none; }
+.help summary::after, .faq summary::after { content: "+"; margin-left: auto; font-size: 22px; font-weight: 400; color: var(--muted); transition: transform 0.15s var(--ease); }
+.help details[open] summary::after, .faq details[open] summary::after { transform: rotate(45deg); }
+.help .in, .faq p { padding: 0 24px 22px; color: var(--text2); margin: 0; }
+.help ol { margin: 0; padding-left: 20px; }
+.help li { margin-bottom: 10px; }
+.help li b { color: var(--text); }
+code { font: 14px ui-monospace, "DM Mono", monospace; color: var(--cream); }
+pre { position: relative; margin: 8px 0 0; background: #000; border: 1px solid var(--line); border-radius: 10px; padding: 12px 64px 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 ui-monospace, "DM Mono", monospace; color: var(--cream); }
+pre[data-nocopy] { padding-right: 14px; }
+.copy-btn { position: absolute; top: 8px; right: 8px; height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--line); background: #1c1c1e; color: var(--text2); font: 12px var(--sans); cursor: pointer; }
 .copy-btn:hover { color: var(--text); }
 
-.end .dls { max-width: 380px; margin-top: 32px; }
-footer { padding: 0 0 48px; display: flex; flex-wrap: wrap; gap: 8px 20px; }
-footer a { text-decoration: none; }
+.faq { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 64px; }
+.faq > div { display: grid; gap: 10px; }
+
+.closing { text-align: center; padding: 220px 0 0; }
+.closing .glow::before { inset: -60% -20%; }
+.closing .actions { margin-top: 40px; display: flex; justify-content: center; gap: 16px 28px; flex-wrap: wrap; align-items: center; }
+
+footer { margin-top: 160px; border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 13px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
+footer .links { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-left: auto; }
+footer a { text-decoration: none; color: var(--text2); }
 footer a:hover { color: var(--text); }
 
-/* the phone's mini player, like the app's dock */
-.dock { display: none; }
-
-@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
-.player > *, .intro { animation: rise 0.5s var(--ease) both; }
-.player > :nth-child(2) { animation-delay: 0.05s; }
-.player > :nth-child(3) { animation-delay: 0.1s; }
-.player > :nth-child(n + 4) { animation-delay: 0.15s; }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } html { scroll-behavior: auto; } }
-
-@media (max-height: 760px) and (min-width: 1001px) {
-  .player { gap: 14px; }
-  .cover { width: min(100%, 30vh); }
-  .title h1 { font-size: 36px; }
+/* reveal once, as each part comes into view */
+.js .reveal { opacity: 0; transform: translateY(48px) scale(0.98); transition: opacity 0.9s var(--ease), transform 0.9s var(--ease); transition-delay: var(--d, 0s); }
+.js .reveal.in { opacity: 1; transform: none; }
+@keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+.hero .display, .hero .copy, .hero .actions, .hero .fine { animation: rise 0.8s var(--ease) both; }
+.hero .copy { animation-delay: 0.08s; }
+.hero .actions { animation-delay: 0.16s; }
+.hero .fine { animation-delay: 0.22s; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .js .reveal { opacity: 1; transform: none; }
+  .stage .tilt { transform: none !important; }
 }
+
 @media (max-width: 1000px) {
-  html { scroll-padding-top: 16vh; }
-  .page { grid-template-columns: minmax(0, 1fr); gap: 0; width: min(640px, 100% - 40px); }
-  .player { position: static; height: auto; padding: 20px 0 8px; gap: 20px; }
-  .player .scrub, .player .controls { display: none; }
-  .cover { width: 100%; aspect-ratio: 16 / 9; }
-  .verses { padding: 72px 0 120px; }
-  .verse { margin-bottom: 120px; }
-  .line, .intro .line { font-size: clamp(36px, 9vw, 52px); }
-  .shots { grid-template-columns: minmax(0, 1fr) 30%; gap: 12px; }
-  .shot.phone { border-radius: 14px; }
-  .dock { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 12px; align-items: center; position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 10; padding: 8px 8px 8px 8px; border-radius: 14px; background: rgba(24, 20, 22, 0.92); backdrop-filter: blur(16px); border: 1px solid var(--line); box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.8); transform: translateY(140%); transition: transform 0.35s var(--ease); overflow: hidden; }
-  .dock.shown { transform: none; }
-  .dock .mini { width: 44px; height: 44px; border-radius: 8px; background: linear-gradient(150deg, #8c1d3f, #4a0c22); display: grid; place-items: center; }
-  .dock .mini svg { width: 70%; height: 70%; }
-  .dock b { display: block; font-weight: 600; font-size: 15px; line-height: 20px; }
-  .dock span { display: block; color: var(--muted); font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .dock a { height: 40px; padding: 0 16px; border-radius: 10px; display: flex; align-items: center; gap: 6px; background: var(--cream); color: var(--ink); text-decoration: none; font-weight: 600; font-size: 14px; }
-  .dock i { position: absolute; left: 0; bottom: 0; height: 2px; width: 0; background: var(--cream); }
+  .feature .head, .feature .split, .faq { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .feature .head { margin-bottom: 48px; }
+  .feature .split .phone { width: min(300px, 70%); }
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 40px; }
+  .platforms { grid-template-columns: minmax(0, 1fr); }
+  .plat.yours { order: -1; }
+  .feature { padding-top: 140px; }
+  .band { margin-top: 140px; }
+}
+@media (max-width: 640px) {
+  body { font-size: 16px; }
+  nav .links { display: none; }
+  .hero { padding-top: 112px; }
+  .btn { width: 100%; }
+  .stage { margin-top: 48px; width: calc(100% - 32px); }
+  .stage .phone { width: 30%; right: -4%; bottom: -14%; border-radius: 16px; }
+  .feature .pair { grid-template-columns: minmax(0, 1fr) 28%; gap: 12px; }
+  .phone { border-radius: 18px; }
+  .band img { height: 56vh; object-position: 22% center; }
+  .band::after { bottom: auto; height: 56vh; background: linear-gradient(0deg, #000 0%, transparent 30%), linear-gradient(180deg, #000 0%, transparent 20%); }
+  .band .over { position: static; margin-top: 24px; }
+  .fan { height: 112vw; }
+  .fan .phone { width: 44vw; }
+  .fan .p1 { transform: translateX(-118%) translateY(10%) rotate(-7deg); }
+  .fan .p3 { transform: translateX(18%) translateY(10%) rotate(7deg); }
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .stats b { font-size: 44px; }
+  .plat { padding: 24px; }
+  .plat .yourtag { top: 24px; right: 24px; }
+  .closing { padding-top: 160px; }
+  footer .links { margin-left: 0; }
 }
 </style>
 </head>
 <body>
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-  <symbol id="s-mark" viewBox="0 0 200 200"><path d="M128 50C98 60 72 84 92 102s14 44-22 56" fill="none" stroke="#f8ead6" stroke-width="22" stroke-linecap="round"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></symbol>
-  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7Z"/></symbol>
-  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 20 9 12l10-8v16ZM5 19V5"/></symbol>
-  <symbol id="i-next" viewBox="0 0 24 24"><path d="m5 4 10 8-10 8V4ZM19 5v14"/></symbol>
-  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z"/></symbol>
-  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
   <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
-  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></symbol>
   <symbol id="i-yt" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4"/><path d="m10 9 5 3-5 3V9Z"/></symbol>
-  <symbol id="i-radio" viewBox="0 0 24 24"><path d="M4.9 19.1a10 10 0 0 1 0-14.2M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M19.1 4.9a10 10 0 0 1 0 14.2"/><circle cx="12" cy="12" r="2"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M10.7 5.1A10 10 0 0 1 22 12a13 13 0 0 1-1.7 2.7M6.6 6.6A13.5 13.5 0 0 0 2 12a10 10 0 0 0 15.4 5.4M2 2l20 20M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
   <symbol id="i-eq" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
@@ -208,120 +236,170 @@ footer a:hover { color: var(--text); }
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
   <symbol id="i-keys" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h13M3 12h13M3 18h9M19 15v6M16 18h6"/></symbol>
-  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></symbol>
   <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2"/></symbol>
-  <symbol id="i-palette" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2a10 10 0 0 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A5.6 5.6 0 0 0 22 9.8C22 5.5 17.5 2 12 2Z"/></symbol>
-  <symbol id="i-discord" viewBox="0 0 24 24"><path d="M8 15c2.5 1.3 5.5 1.3 8 0M9 11h.01M15 11h.01M7 4c-2 .5-3 1-4 2-1.5 3-2 6.5-1.5 10.5 1.5 1.5 3 2.3 5 2.7l1-2M17 4c2 .5 3 1 4 2 1.5 3 2 6.5 1.5 10.5-1.5 1.5-3 2.3-5 2.7l-1-2"/></symbol>
 </svg>
 
-<div class="page">
-  <!-- ── Now playing: Sonavelt ── -->
-  <aside class="player" id="get">
-    <div class="bar mono">
-      <span class="now">Now playing</span>
-      <nav><a href="#faq">FAQ</a><a href="https://github.com/Agapenordev/sonavelt">GitHub</a></nav>
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/logo.png" alt="">Sonavelt</a>
+    <div class="links">
+      <a href="#lyrics">Features</a>
+      <a href="#android">Android</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/Agapenordev/sonavelt">GitHub</a>
     </div>
-    <div class="cover" role="img" aria-label="Sonavelt's cover: a cream S on velvet">
-      <svg><use href="#s-mark"/></svg>
-      <span class="mono" id="cover-ver">Free · open source</span>
-    </div>
-    <div class="title">
-      <div><h1>Sonavelt</h1><p>YouTube, radio and your files, in one player</p></div>
-      <a class="star" href="https://github.com/Agapenordev/sonavelt" title="Star it on GitHub" aria-label="Star Sonavelt on GitHub"><svg class="icon"><use href="#i-heart"/></svg></a>
-    </div>
-    <div class="scrub">
-      <div class="track" id="track" role="slider" aria-label="Page position" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i><b></b></div>
-      <div class="times mono"><span id="t-now">0:00</span><span id="t-all">3:42</span></div>
-    </div>
-    <div class="controls">
-      <button id="prev" aria-label="Previous section"><svg class="icon"><use href="#i-prev"/></svg></button>
-      <button class="play" id="play" aria-label="Play the page"><svg class="icon go"><use href="#i-play"/></svg><svg class="icon pause"><use href="#i-pause"/></svg></button>
-      <button id="next" aria-label="Next section"><svg class="icon"><use href="#i-next"/></svg></button>
-    </div>
-    <div class="dls">
-      <a class="dl primary" data-os="windows" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe"><svg class="icon"><use href="#i-down"/></svg><span>Windows</span><small data-size="sonavelt-x86_64-windows.exe"></small></a>
-      <a class="dl" data-os="linux" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux"><svg class="icon"><use href="#i-terminal"/></svg><span>Linux</span><small data-size="sonavelt-x86_64-linux"></small></a>
-      <a class="dl" data-os="android" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk"><svg class="icon"><use href="#i-phone"/></svg><span>Android</span><small data-size="sonavelt-android.apk"></small></a>
-    </div>
-    <p class="mono ver" style="margin:0"><span class="v">Latest version</span> · <a href="https://github.com/Agapenordev/sonavelt/releases/latest">What's new</a> · <a href="#setup">Setup help</a></p>
-  </aside>
+    <details class="pick">
+      <summary><svg class="icon"><use href="#i-down"/></svg>Download<svg class="icon chev"><use href="#i-chev"/></svg></summary>
+      <div class="menu">
+        <a href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe"><svg class="icon"><use href="#i-monitor"/></svg>Windows<small data-size="sonavelt-x86_64-windows.exe">.exe</small></a>
+        <a href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux"><svg class="icon"><use href="#i-terminal"/></svg>Linux<small data-size="sonavelt-x86_64-linux">x86_64</small></a>
+        <a href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk"><svg class="icon"><use href="#i-phone"/></svg>Android<small data-size="sonavelt-android.apk">.apk</small></a>
+      </div>
+    </details>
+  </div>
+</nav>
 
-  <!-- ── the lyrics ── -->
-  <main class="verses">
-    <section class="verse intro">
-      <h2 class="line">Every song on YouTube</h2>
-      <h2 class="line">Every station on the air</h2>
-      <h2 class="line">Every file you own</h2>
-      <h2 class="line">One player</h2>
-      <p>Sonavelt plays YouTube, internet radio and your music files from one library, with one queue and one heart button for all of it. Free, no account, no ads, on Windows, Linux and Android.</p>
-    </section>
+<header class="hero">
+  <div class="wrap">
+    <h1 class="display">Every song. Every station.<br><span>One player.</span></h1>
+    <p class="copy">YouTube, internet radio and your own music files in one library, with lyrics that scroll along and picks that learn from what you play.</p>
+    <div class="actions">
+      <a class="btn" id="get" href="#download"><svg class="icon"><use href="#i-down"/></svg><span>Download</span><small></small></a>
+      <a class="link" href="#download">Windows, Linux and Android <svg class="icon" style="width:16px;height:16px"><use href="#i-right"/></svg></a>
+    </div>
+    <p class="fine">Free and open source. No account, no ads.</p>
+  </div>
+  <div class="stage glow" style="--g: url('img/glow-home.webp')">
+    <div class="tilt" id="tilt">
+      <img class="shot" src="img/home.webp" width="1600" height="856" fetchpriority="high" alt="Sonavelt on a computer: the Home page with quick tiles and shelves of picks">
+      <img class="phone" src="img/android-lyrics.webp" width="540" height="1200" alt="Sonavelt on a phone, playing a song with synced lyrics">
+    </div>
+  </div>
+</header>
 
-    <section class="verse">
-      <h2 class="line">Lyrics that keep time</h2>
-      <p>Synced lyrics scroll with the song and light up the line you're on, like the lines on this page. Tap a line to jump there. When a song has lyrics, they simply show up.</p>
-      <div class="shots">
+<main>
+  <section class="feature" id="lyrics">
+    <div class="wrap">
+      <div class="head reveal">
+        <div><span class="kicker">Synced lyrics</span><h2 class="headline">Every word,<br><span>right on time.</span></h2></div>
+        <p class="copy">Lyrics scroll with the song and light up the line you're on. <b>Tap any line to jump there.</b> When a song has lyrics, they simply show up.</p>
+      </div>
+      <div class="pair glow reveal" style="--g: radial-gradient(closest-side, #b0264a, transparent)">
         <img class="shot" src="img/lyrics.webp" width="1600" height="856" loading="lazy" alt="Now playing on a computer, with lyrics next to the cover and the current line lit">
-        <img class="shot phone" src="img/android-lyrics.webp" width="540" height="1200" loading="lazy" alt="Now playing on a phone, with synced lyrics above the controls">
+        <img class="phone" src="img/android-lyrics.webp" width="540" height="1200" loading="lazy" alt="Now playing on a phone, with synced lyrics">
       </div>
-    </section>
+    </div>
+  </section>
 
-    <section class="verse">
-      <h2 class="line">The radio, and the song it's playing</h2>
-      <p>Thousands of stations from radio-browser.info: hand-picked ones, the most loved, genres and search. Dead streams are hidden, and the song on air shows under the station, one tap from YouTube.</p>
-      <div class="shots one"><img class="shot" src="img/radio.webp" width="1600" height="856" loading="lazy" alt="The Radio page: genre filters and a grid of station logos"></div>
-      <ul class="points">
-        <li><svg class="icon"><use href="#i-history"/></svg><span><b>Heard on radio.</b> Every song your stations played while you listened, kept in one list to play or heart.</span></li>
-      </ul>
-    </section>
-
-    <section class="verse">
-      <h2 class="line">Picks that learn from listening</h2>
-      <p>Home fills up with music like yours: artists you love, new ones close to them, and stations in your genres.</p>
-      <div class="shots one"><img class="shot" src="img/home.webp" width="1600" height="856" loading="lazy" alt="The Home page: quick tiles, then shelves of picks with album art"></div>
-      <ul class="points">
-        <li><svg class="icon"><use href="#i-list"/></svg><span><b>Real listening only.</b> A play counts after 30 seconds, so a song you test for a moment teaches nothing.</span></li>
-        <li><svg class="icon"><use href="#i-heart"/></svg><span><b>Every shelf says why.</b> “Because you play Runaway”.</span></li>
-        <li><svg class="icon"><use href="#i-eye"/></svg><span><b>Private session</b>, and genres you can block for good.</span></li>
-      </ul>
-    </section>
-
-    <section class="verse">
-      <h2 class="line">The colors of what's playing</h2>
-      <p>The whole app takes its colors from the cover of the song or station, and changes with it. This page is in Sonavelt's own.</p>
-      <div class="shots one"><img class="shot" src="img/now-playing.webp" width="1600" height="856" loading="lazy" alt="A radio station playing, the song on air in large letters over its green colors"></div>
-    </section>
-
-    <section class="verse">
-      <h2 class="line">In your pocket, too</h2>
-      <p>The same library on your phone, with controls on the notification, the lock screen and your headphones. A 6 MB app that updates itself.</p>
-      <div class="shots phones">
-        <img class="shot phone" src="img/android-home.webp" width="540" height="1200" loading="lazy" alt="Home on a phone: quick tiles, stations to try and recent songs">
-        <img class="shot phone" src="img/android-radio.webp" width="540" height="1200" loading="lazy" alt="Radio on a phone: genre chips and station logos">
+  <section class="feature" id="radio">
+    <div class="wrap">
+      <div class="head reveal">
+        <div><span class="kicker">Internet radio</span><h2 class="headline">Thousands of stations.<br><span>None of them dead.</span></h2></div>
+        <p class="copy">Hand-picked stations, the most loved, genres and search. Dead streams are hidden, and <b>the song on air shows right under the station</b>, one tap from YouTube.</p>
       </div>
-    </section>
+      <div class="pair glow reveal" style="--g: url('img/glow-radio.webp')">
+        <img class="shot" src="img/radio.webp" width="1600" height="856" loading="lazy" alt="The Radio page: genre filters and a grid of station logos">
+        <img class="phone" src="img/android-radio.webp" width="540" height="1200" loading="lazy" alt="Radio on a phone: genre chips and station logos">
+      </div>
+    </div>
+  </section>
 
-    <section class="verse">
-      <h2 class="line">Up next</h2>
-      <p>Everything else in it, and where it plays.</p>
-      <ol class="queue">
-        <li><span class="art"><svg class="icon"><use href="#i-yt"/></svg></span><div><b>YouTube</b><span>Search, or paste a video or playlist link and keep it as a playlist</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-folder"/></svg></span><div><b>Your files</b><span>MP3, FLAC, OGG, Opus, M4A and WAV, with tags and cover art</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-list"/></svg></span><div><b>Your library</b><span>Favorites, playlists, queue, history, shuffle, M3U export</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-eq"/></svg></span><div><b>Sound</b><span>Even out loudness; Bass, Vocal and Bright presets</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-refresh"/></svg></span><div><b>Updates itself</b><span>A new version installs from Settings in one click</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-lock"/></svg></span><div><b>Stays on your device</b><span>One local file, no account, no telemetry</span></div><em>Both</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-phone"/></svg></span><div><b>Lock screen and earbuds</b><span>Play, pause and skip without opening the app</span></div><em>Phone</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-keys"/></svg></span><div><b>Tray, media keys, shortcuts</b><span>Close to tray; media keys and lock screen on Linux</span></div><em>Computer</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-discord"/></svg></span><div><b>Discord status</b><span>Show what you're playing, if you turn it on</span></div><em>Computer</em></li>
-        <li><span class="art"><svg class="icon"><use href="#i-palette"/></svg></span><div><b>Make it yours</b><span>Backgrounds, color moods, interface size, sleep timer</span></div><em>Computer</em></li>
-      </ol>
-    </section>
+  <section class="feature">
+    <div class="wrap split">
+      <div class="reveal">
+        <span class="kicker">Picks for you</span>
+        <h2 class="headline">It learns what<br><span>you love.</span></h2>
+        <p class="copy">Home fills up with music like yours, from what you actually listen to. <b>A play counts after 30 seconds</b>, so a song you test for a moment teaches nothing. Every shelf says why it's there.</p>
+        <p class="copy">Listening to something you'd rather keep to yourself? <b>Private session</b> remembers nothing.</p>
+      </div>
+      <div class="glow reveal" style="--g: url('img/glow-android-home.webp')">
+        <img class="phone" src="img/android-home.webp" width="540" height="1200" loading="lazy" alt="Home on a phone: quick tiles, stations to try and recent songs">
+      </div>
+    </div>
+  </section>
 
-    <section class="verse" id="setup">
-      <h2 class="line">Setting up</h2>
-      <p>The download is all most people need. If you want more:</p>
-      <div class="setup">
-        <details data-os="windows"><summary><svg class="icon"><use href="#i-monitor"/></svg>Windows<span class="mono">10 and 11</span></summary>
+  <section class="band">
+    <img src="img/now-playing.webp" width="1600" height="856" loading="lazy" alt="Sonavelt playing a radio station, the whole window in the station's green, the song on air in large letters">
+    <div class="over">
+      <div class="wrap reveal">
+        <span class="kicker">Looks like the music</span>
+        <h2 class="headline">It wears<br>what you play.</h2>
+        <p class="copy">The whole app takes its colors from the cover of the song or station, and changes with it.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature" id="android">
+    <div class="wrap" style="text-align:center">
+      <div class="reveal">
+        <span class="kicker">Android</span>
+        <h2 class="headline">Now in your pocket.</h2>
+        <p class="copy" style="margin-inline:auto">The same library on your phone, with controls on the notification, the lock screen and your headphones. A 6 MB app that keeps itself up to date.</p>
+      </div>
+      <div class="fan glow reveal" style="--g: url('img/glow-android-home.webp')">
+        <img class="phone p1" src="img/android-radio.webp" width="540" height="1200" loading="lazy" alt="Radio on a phone">
+        <img class="phone p2" src="img/android-home.webp" width="540" height="1200" loading="lazy" alt="Home on a phone">
+        <img class="phone p3" src="img/android-lyrics.webp" width="540" height="1200" loading="lazy" alt="Lyrics on a phone">
+      </div>
+    </div>
+  </section>
+
+  <section class="feature">
+    <div class="wrap">
+      <h2 class="headline reveal">Light. Fast.<br><span>Yours.</span></h2>
+      <div class="stats">
+        <div class="reveal"><b>3</b><span>sources in one library: YouTube, radio and your files</span></div>
+        <div class="reveal" style="--d:.06s"><b>130 MB</b><span>of memory on the computer, about</span></div>
+        <div class="reveal" style="--d:.12s"><b>6 MB</b><span>for the whole Android app</span></div>
+        <div class="reveal" style="--d:.18s"><b>0</b><span>accounts, ads or trackers</span></div>
+      </div>
+      <div class="grid">
+        <div class="tile reveal"><svg class="icon"><use href="#i-yt"/></svg><h3>YouTube</h3><p>Search, or paste a video or playlist link and keep it as a playlist.</p></div>
+        <div class="tile reveal" style="--d:.05s"><svg class="icon"><use href="#i-folder"/></svg><h3>Your files</h3><p>MP3, FLAC, OGG, Opus, M4A and WAV, with tags and cover art.</p></div>
+        <div class="tile reveal" style="--d:.1s"><svg class="icon"><use href="#i-history"/></svg><h3>Heard on radio</h3><p>Every song your stations played while you listened, ready to heart.</p></div>
+        <div class="tile reveal" style="--d:.15s"><svg class="icon"><use href="#i-eq"/></svg><h3>Sound</h3><p>Even out loudness, and Bass, Vocal and Bright presets.</p></div>
+        <div class="tile reveal"><svg class="icon"><use href="#i-list"/></svg><h3>Your library</h3><p>Favorites, playlists, queue, history, shuffle and M3U export.</p></div>
+        <div class="tile reveal" style="--d:.05s"><svg class="icon"><use href="#i-refresh"/></svg><h3>Updates itself</h3><p>A new version installs from Settings in one click.</p></div>
+        <div class="tile reveal" style="--d:.1s"><svg class="icon"><use href="#i-phone"/></svg><h3>Lock screen and earbuds</h3><p>Play, pause and skip without opening the app.</p><small>Android</small></div>
+        <div class="tile reveal" style="--d:.15s"><svg class="icon"><use href="#i-keys"/></svg><h3>Tray, keys and Discord</h3><p>Close to tray, keyboard shortcuts, media keys and Discord status.</p><small>Windows and Linux</small></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature" id="download">
+    <div class="wrap">
+      <div class="head reveal" style="display:block;margin:0">
+        <span class="kicker">Download</span>
+        <h2 class="headline">Get Sonavelt.<br><span>It's free.</span></h2>
+      </div>
+      <div class="platforms">
+        <div class="plat reveal" data-os="windows">
+          <span class="yourtag">Your system</span>
+          <svg class="icon"><use href="#i-monitor"/></svg>
+          <h3>Windows</h3>
+          <p>Windows 10 and 11</p>
+          <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe"><svg class="icon"><use href="#i-down"/></svg>Download<small data-size="sonavelt-x86_64-windows.exe"></small></a>
+          <p class="more">Or with <a href="#help">Scoop</a></p>
+        </div>
+        <div class="plat reveal" data-os="linux" style="--d:.06s">
+          <span class="yourtag">Your system</span>
+          <svg class="icon"><use href="#i-terminal"/></svg>
+          <h3>Linux</h3>
+          <p>x86_64, glibc 2.35 or newer</p>
+          <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux"><svg class="icon"><use href="#i-down"/></svg>Download<small data-size="sonavelt-x86_64-linux"></small></a>
+          <p class="more">Needs ffmpeg and yt-dlp: <a href="#help">commands</a></p>
+        </div>
+        <div class="plat reveal" data-os="android" style="--d:.12s">
+          <span class="yourtag">Your system</span>
+          <svg class="icon"><use href="#i-phone"/></svg>
+          <h3>Android</h3>
+          <p>Android 9 or newer</p>
+          <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk"><svg class="icon"><use href="#i-down"/></svg>Download<small data-size="sonavelt-android.apk"></small></a>
+          <p class="more"><a href="#help">How to install</a></p>
+        </div>
+      </div>
+      <div class="help" id="help">
+        <details data-os="windows"><summary>Installing on Windows</summary>
           <div class="in"><ol>
             <li><b>Run sonavelt.exe.</b> It offers to fetch ffmpeg and yt-dlp, the free tools it plays music with.</li>
             <li><b>Or use <a href="https://scoop.sh">Scoop</a></b>, which installs everything and adds it to the Start menu:
@@ -329,7 +407,7 @@ footer a:hover { color: var(--text); }
 scoop install sonavelt/sonavelt</code></pre></li>
             <li>“Windows protected your PC” appears because the .exe isn't code-signed: choose More info, then Run anyway. With Scoop it doesn't.</li>
           </ol></div></details>
-        <details data-os="linux"><summary><svg class="icon"><use href="#i-terminal"/></svg>Linux<span class="mono">x86_64, glibc 2.35+</span></summary>
+        <details data-os="linux"><summary>Installing on Linux</summary>
           <div class="in"><ol>
             <li><b>Install the tools</b>
               <pre data-nocopy><code># Arch
@@ -343,136 +421,97 @@ sudo zypper install ffmpeg yt-dlp</code></pre></li>
 ./sonavelt-x86_64-linux</code></pre></li>
             <li>It adds itself to your app launcher on first launch.</li>
           </ol></div></details>
-        <details data-os="android"><summary><svg class="icon"><use href="#i-phone"/></svg>Android<span class="mono">9 or newer</span></summary>
+        <details data-os="android"><summary>Installing on Android</summary>
           <div class="in"><ol>
             <li><b>Open the APK</b> once it has downloaded.</li>
             <li><b>Allow installs</b> from your browser when Android asks.</li>
             <li><b>Done.</b> New versions install from Settings, inside the app.</li>
           </ol></div></details>
       </div>
-    </section>
+    </div>
+  </section>
 
-    <section class="verse" id="faq">
-      <h2 class="line">Questions</h2>
-      <div class="faq">
+  <section class="feature" id="faq">
+    <div class="wrap faq">
+      <h2 class="headline reveal">Questions.</h2>
+      <div>
         <details><summary>Is it free?</summary><p>Yes, and open source, with no ads, no paid tier and no account. The desktop app is MIT licensed; the Android app is GPLv3, because the YouTube library it uses is.</p></details>
         <details><summary>What does it send over the internet?</summary><p>Only what it needs: your searches to YouTube and radio-browser.info, song names to LRCLIB for lyrics, and a check for new versions on GitHub. No telemetry, no Sonavelt server. The <a href="https://github.com/Agapenordev/sonavelt/blob/main/PRIVACY.md">privacy page</a> lists every service.</p></details>
         <details><summary>Why isn't it on Google Play?</summary><p>Google Play doesn't allow apps that play YouTube this way. Install the APK from here instead: every version is signed with the same key, and the app updates itself.</p></details>
         <details><summary>Does it download music?</summary><p>YouTube songs are kept in a cache so they replay instantly and you can seek in them. You can clear it from Settings. Please respect YouTube's terms and the artists you listen to.</p></details>
         <details><summary>Can I help?</summary><p>Bug reports, ideas and pull requests are welcome on <a href="https://github.com/Agapenordev/sonavelt">GitHub</a>. The <a href="https://github.com/Agapenordev/sonavelt/blob/main/ROADMAP.md">roadmap</a> shows what's next.</p></details>
       </div>
-    </section>
+    </div>
+  </section>
 
-    <section class="verse end">
-      <h2 class="line">Press play</h2>
-      <p>Windows, Linux and Android. Your library stays on your device.</p>
-      <div class="dls" id="dls-end"></div>
-    </section>
+  <section class="closing">
+    <div class="wrap glow" style="--g: radial-gradient(closest-side, #b0264a, transparent)">
+      <img src="img/logo.png" width="96" height="96" alt="" style="margin:0 auto 32px" class="reveal">
+      <h2 class="display reveal">Press play.</h2>
+      <div class="actions reveal">
+        <a class="btn" id="get2" href="#download"><svg class="icon"><use href="#i-down"/></svg><span>Download</span><small></small></a>
+        <a class="link" href="#download">All platforms <svg class="icon" style="width:16px;height:16px"><use href="#i-right"/></svg></a>
+      </div>
+    </div>
+  </section>
+</main>
 
-    <footer class="mono">
+<footer>
+  <div class="wrap">
+    <span>Sonavelt · Free and open source</span>
+    <div class="links">
       <a href="https://github.com/Agapenordev/sonavelt">Source code</a>
       <a href="https://github.com/Agapenordev/sonavelt/releases">Releases</a>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/PRIVACY.md">Privacy</a>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/LICENSE">MIT license</a>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/android/LICENSE">Android: GPLv3</a>
-    </footer>
-  </main>
-</div>
-
-<div class="dock" id="dock">
-  <span class="mini"><svg><use href="#s-mark"/></svg></span>
-  <div><b>Sonavelt</b><span id="dock-line">Every song on YouTube</span></div>
-  <a id="dock-get" href="#get"><svg class="icon" style="width:16px;height:16px"><use href="#i-down"/></svg>Get it</a>
-  <i></i>
-</div>
+    </div>
+  </div>
+</footer>
 
 <script>
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 
-// ── downloads: the visitor's own system becomes the main button ──
+// the main buttons download for the visitor's own system
+const files = { windows: "sonavelt-x86_64-windows.exe", linux: "sonavelt-x86_64-linux", android: "sonavelt-android.apk" };
+const label = { windows: "Download for Windows", linux: "Download for Linux", android: "Download for Android" };
 const ua = navigator.userAgent;
 const os = /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Linux|X11/.test(ua) ? "linux" : null;
-const names = { windows: "Download for Windows", linux: "Download for Linux", android: "Download for Android" };
-const dls = $$(".player .dl");
 if (os) {
-  for (const a of dls) a.classList.toggle("primary", a.dataset.os === os);
-  const mine = dls.find(a => a.dataset.os === os);
-  mine.querySelector("span").textContent = names[os];
-  mine.querySelector(".icon use").setAttribute("href", "#i-down");
-  for (const a of dls) if (a !== mine) a.querySelector(".icon use").setAttribute("href", a.dataset.os === "windows" ? "#i-monitor" : a.dataset.os === "linux" ? "#i-terminal" : "#i-phone");
-  $("#dock-get").href = mine.href;
-  $(`.setup details[data-os="${os}"]`).open = true;
-} else dls[0].querySelector("span").textContent = "Windows";
-$("#dls-end").append(...dls.map(a => a.cloneNode(true)));
+  for (const b of [$("#get"), $("#get2")]) {
+    b.href = `https://github.com/Agapenordev/sonavelt/releases/latest/download/${files[os]}`;
+    b.querySelector("span").textContent = label[os];
+    b.querySelector("small").dataset.size = files[os];
+  }
+  $(`.plat[data-os="${os}"]`).classList.add("yours");
+  $(`.help details[data-os="${os}"]`).open = true;
+}
+const pick = $(".pick");
+document.addEventListener("click", e => { if (pick.open && !pick.contains(e.target)) pick.open = false; });
 
+// version and sizes from the latest release; every link works without them
 fetch("https://api.github.com/repos/Agapenordev/sonavelt/releases/latest").then(r => r.ok ? r.json() : null).then(rel => {
   if (!rel) return;
-  const v = rel.tag_name.replace(/^v/, "");
-  for (const el of $$(".v")) el.textContent = `Version ${v}`;
-  $("#cover-ver").textContent = `Sonavelt ${v} · Free`;
-  for (const a of rel.assets) for (const el of $$(`[data-size="${a.name}"]`)) el.textContent = `${Math.max(1, Math.round(a.size / 1048576))} MB`;
+  const sizes = Object.fromEntries(rel.assets.map(a => [a.name, `${Math.max(1, Math.round(a.size / 1048576))} MB`]));
+  for (const el of $$("[data-size]")) if (sizes[el.dataset.size]) el.textContent = sizes[el.dataset.size];
+  $(".hero .fine").textContent = `Version ${rel.tag_name.replace(/^v/, "")}. Free and open source. No account, no ads.`;
 }).catch(() => {});
 
-// ── the lyrics: the line nearest the reading spot is lit ──
-const lines = $$(".line");
-const fill = $("#track i"), knob = $("#track b"), track = $("#track");
-const total = 222; // the page "plays" like a 3:42 song
-const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-let current = -1;
-function update() {
-  const max = document.documentElement.scrollHeight - innerHeight;
-  const f = max > 0 ? Math.min(1, Math.max(0, scrollY / max)) : 0;
-  fill.style.width = knob.style.left = `${f * 100}%`;
-  track.setAttribute("aria-valuenow", Math.round(f * 100));
-  $("#t-now").textContent = fmt(f * total);
-  $(".dock i").style.width = `${f * 100}%`;
-  const spot = innerHeight * 0.42;
-  let i = 0;
-  lines.forEach((l, k) => { if (l.getBoundingClientRect().top < spot) i = k; });
-  if (scrollY < 4) i = lines.indexOf($(".intro .line:last-of-type"));
-  if (f > 0.995) i = lines.length - 1;
-  if (i !== current) {
-    current = i;
-    lines.forEach((l, k) => l.classList.toggle("now", k === i));
-    $("#dock-line").textContent = lines[i].textContent;
-  }
-  $("#dock").classList.toggle("shown", $(".player").getBoundingClientRect().bottom < 0);
+// the app tilts up flat as you scroll into it
+const tilt = $("#tilt");
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+function onScroll() {
+  if (still) return;
+  const p = Math.min(1, Math.max(0, scrollY / (innerHeight * 0.55)));
+  tilt.style.setProperty("--tilt", `${(1 - p) * 20}deg`);
+  tilt.style.setProperty("--scale", `${0.94 + p * 0.06}`);
 }
-addEventListener("scroll", update, { passive: true });
-addEventListener("resize", update);
-update();
+addEventListener("scroll", () => requestAnimationFrame(onScroll), { passive: true });
+onScroll();
 
-// tap a line to jump there, like the app's lyrics
-const goTo = el => scrollTo({ top: el.getBoundingClientRect().top + scrollY - innerHeight * 0.3, behavior: "smooth" });
-lines.forEach(l => l.addEventListener("click", () => goTo(l)));
-$("#prev").onclick = () => { stop(); goTo(lines[Math.max(0, current - 1)]); };
-$("#next").onclick = () => { stop(); goTo(lines[Math.min(lines.length - 1, current + 1)]); };
-
-// drag the scrubber to move through the page
-function seek(e) {
-  const r = track.getBoundingClientRect();
-  const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-  scrollTo({ top: f * (document.documentElement.scrollHeight - innerHeight) });
-}
-track.addEventListener("pointerdown", e => { stop(); track.setPointerCapture(e.pointerId); seek(e); });
-track.addEventListener("pointermove", e => { if (track.hasPointerCapture(e.pointerId)) seek(e); });
-track.addEventListener("keydown", e => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); scrollBy({ top: (e.key === "ArrowRight" ? 1 : -1) * innerHeight * 0.5 }); } });
-
-// play: the page scrolls by itself, slowly, until you touch it
-let raf = 0, last = 0, carry = 0;
-function step(t) {
-  if (last) { carry += (t - last) * 0.05; const px = Math.floor(carry); carry -= px; scrollBy(0, px); }
-  last = t;
-  if (scrollY + innerHeight >= document.documentElement.scrollHeight - 1) return stop();
-  raf = requestAnimationFrame(step);
-}
-function stop() { cancelAnimationFrame(raf); raf = 0; last = 0; document.body.classList.remove("playing"); $("#play").setAttribute("aria-label", "Play the page"); }
-$("#play").onclick = () => {
-  if (raf) return stop();
-  document.body.classList.add("playing"); $("#play").setAttribute("aria-label", "Pause");
-  raf = requestAnimationFrame(step);
-};
-for (const ev of ["wheel", "touchstart", "keydown"]) addEventListener(ev, e => { if (raf && !(ev === "keydown" && e.target === $("#play"))) stop(); }, { passive: true });
+// sections ease in once
+const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }), { rootMargin: "0px 0px -12% 0px" });
+$$(".reveal").forEach(el => io.observe(el));
 
 for (const pre of $$("pre:not([data-nocopy])")) {
   const b = document.createElement("button");
