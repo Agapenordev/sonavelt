@@ -200,7 +200,9 @@ footer a:hover { color: var(--text); }
   .hero { padding-top: 112px; }
   .btn { width: 100%; }
   .stage { margin-top: 48px; width: calc(100% - 32px); }
-  .stage .phone { width: 30%; right: -4%; bottom: -14%; border-radius: 16px; }
+  /* on a phone, show the phone app alone and centered */
+  .stage .shot { display: none; }
+  .stage .phone { position: static; width: min(72%, 300px); margin: 0 auto; border-radius: 28px; }
   .feature .pair { grid-template-columns: minmax(0, 1fr) 28%; gap: 12px; }
   .phone { border-radius: 18px; }
   .band img { height: 56vh; object-position: 22% center; }
@@ -272,7 +274,7 @@ footer a:hover { color: var(--text); }
   <div class="stage glow" style="--g: url('img/glow-home.webp')">
     <div class="tilt" id="tilt">
       <img class="shot" src="img/home.webp" width="1600" height="856" fetchpriority="high" alt="Sonavelt on a computer: the Home page with quick tiles and shelves of picks">
-      <img class="phone" src="img/android-lyrics.webp" width="540" height="1200" alt="Sonavelt on a phone, playing a song with synced lyrics">
+      <img class="phone" src="img/android-home.webp" width="540" height="1200" alt="Sonavelt on a phone: Home with quick tiles, stations to try and recent songs">
     </div>
   </div>
 </header>
