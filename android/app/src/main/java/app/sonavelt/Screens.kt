@@ -47,6 +47,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -81,10 +85,12 @@ fun cardColumns(width: Dp, target: Dp, gap: Dp): Pair<Int, Dp> {
 
 fun LazyListScope.trackRows(app: AppState, list: List<Track>, view: View, removable: Boolean = false, suggested: Boolean = false) {
     val f = app.filter.lowercase()
-    val idx = list.indices.filter { f.isEmpty() || "${list[it].title} ${list[it].artist}".lowercase().contains(f) }
-    items(idx, key = { "$it:${list[it].src}" }) { i ->
-        val current = if (view == View.Queue) i == app.qpos && app.current != null else app.current?.src == list[i].src
-        TrackRow(app, list, i, view, current, removable, suggested)
+    val idx = sortIdx(list, list.indices.filter { f.isEmpty() || "${list[it].title} ${list[it].artist}".lowercase().contains(f) }, app.sort)
+    // sorted or filtered: the rows play in the order you see them
+    val rows = if (app.sort != null || idx.size != list.size) idx.map(list::get) else list
+    val at = if (rows === list) idx else rows.indices.toList()
+    items(at, key = { "$it:${rows[it].src}" }) { i ->
+        TrackRow(app, rows, i, view, app.current?.src == rows[i].src, removable, suggested)
     }
 }
 
@@ -108,7 +114,22 @@ fun PlayButtons(app: AppState, list: () -> List<Track>, extra: @Composable () ->
 }
 
 @Composable
-fun FilterBox(app: AppState) = Input(app.filter, "Filter", { app.filter = it }, Modifier.fillMaxWidth().padding(bottom = 12.dp), 15, ime = ImeAction.Done)
+fun FilterBox(app: AppState) {
+    Input(app.filter, "Filter", { app.filter = it }, Modifier.fillMaxWidth().padding(bottom = 12.dp), 15, ime = ImeAction.Done)
+    // a tap sorts, a second one reverses, a third goes back to the list's own order
+    Row(Modifier.padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((by, label) in listOf(Sort.Title to "Title", Sort.Artist to "Artist", Sort.Time to "Length")) {
+            val on = app.sort?.first == by
+            Chip(if (on) label + if (app.sort!!.second) " ↓" else " ↑" else label, on) {
+                app.sort = when {
+                    !on -> by to false
+                    app.sort!!.second -> null
+                    else -> by to true
+                }
+            }
+        }
+    }
+}
 
 // ---------- Home ----------
 
@@ -143,14 +164,11 @@ fun HomePage(app: AppState) {
 }
 
 @Composable
-private fun ShelfTitle(title: String, subtitle: String) = Column(Modifier.padding(top = 24.dp, bottom = 12.dp)) {
-    T(title, 28, TEXT, Serif)
-    T(subtitle, 13, TEXT2, lines = 2)
-}
+private fun ShelfTitle(title: String) = T(title, 22, TEXT, SemiBold, modifier = Modifier.padding(top = 28.dp, bottom = 12.dp))
 
 @Composable
 fun ShelfRow(app: AppState, shelf: Shelf) {
-    ShelfTitle(shelf.title, shelf.subtitle)
+    ShelfTitle(shelf.title)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         items(shelf.tracks.size) { i ->
             TrackCard(app, shelf.tracks, i, View.Home, false, Modifier.width(150.dp), why = app.home.why[shelf.tracks[i].key], suggested = true)
@@ -163,7 +181,7 @@ fun ShelfRow(app: AppState, shelf: Shelf) {
 fun MixShelf(app: AppState) {
     val mixes = app.home.mixes
     if (mixes.isEmpty()) return
-    ShelfTitle("Playlists for you", "Made from what you play. Save the ones you like")
+    ShelfTitle("Playlists for you")
     LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         items(mixes.size) { i ->
             val mix = mixes[i]
@@ -205,7 +223,7 @@ fun QuickTiles(app: AppState, width: Dp) {
                     // the play button plays; the rest of a tile opens it, like Spotify
                     val (label, play, open) = when (tile) {
                         is View.Playlist -> Triple(tile.name, { app.playList(lib.playlists[tile.name].orEmpty().toList(), 0) }, { app.go(tile) })
-                        is Track -> Triple(tile.title, { app.playNow(tile) }, { app.playNow(tile) })
+                        is Track -> Triple(shown(tile).first, { app.playNow(tile) }, { app.playNow(tile) })
                         else -> Triple("Favorites", { app.playList(lib.favorites.toList(), 0) }, { app.go(View.Favorites) })
                     }
                     Row(
@@ -231,21 +249,48 @@ fun QuickTiles(app: AppState, width: Dp) {
 // ---------- YouTube and Radio ----------
 
 @Composable
-fun YouTubePage(app: AppState) = Page { width ->
-    item { Header("YouTube") }
+fun YouTubePage(app: AppState) {
+  val focus = androidx.compose.ui.platform.LocalFocusManager.current
+  // searching puts the keyboard away, so the results show
+  fun go(q: String = app.ytQuery) { focus.clearFocus(); app.search(q) }
+  Page { width ->
+    item { Header("Search") }
     item {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Input(app.ytQuery, "What do you want to hear", { app.ytQuery = it }, Modifier.weight(1f), 17) { app.searchYouTube() }
-            if (listOf("yt", "import").any { it in app.busy }) Box(Modifier.padding(start = 12.dp)) { Spinner() }
+            Input(app.ytQuery, "Songs, stations and your files", { app.ytQuery = it }, Modifier.weight(1f), 17) { go() }
+            if (listOf("yt", "import", "stations").any { it in app.busy }) Box(Modifier.padding(start = 12.dp)) { Spinner() }
         }
         // a pasted playlist link: keep it as a Sonavelt playlist
         val url = app.ytQuery.trim()
         if (url.startsWith("http") && "list=" in url && app.yt.isNotEmpty() && "import" !in app.busy) {
             Box(Modifier.padding(top = 12.dp)) { Pill("Save as playlist", white(26), TEXT, Ic.PLAYLIST) { app.importPlaylist(url) } }
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
     }
-    cardGrid(app, app.yt, View.YouTube, true, width)
+    if (app.ytQuery.isBlank()) {
+        val recent = app.lib.searches.toList()
+        if (recent.isNotEmpty()) item {
+            Row(Modifier.padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                T("Recent searches", 17, TEXT, SemiBold, modifier = Modifier.weight(1f))
+                T("Clear", 14, TEXT2, modifier = Modifier.tap { app.clearSearches() }.padding(8.dp))
+            }
+        }
+        items(recent) { q -> NavItem(Ic.CLOCK_COUNTER_CLOCKWISE, q) { go(q) } }
+        return@Page
+    }
+    item {
+        Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((tab, label, n) in listOf(Triple(SearchTab.Songs, "Songs", app.yt.size), Triple(SearchTab.Stations, "Stations", app.stations.size), Triple(SearchTab.Library, "Your library", app.found.size))) {
+                Chip(if (n > 0) "$label  $n" else label, app.searchTab == tab) { app.searchTab = tab }
+            }
+        }
+    }
+    when (app.searchTab) {
+        SearchTab.Songs -> cardGrid(app, app.yt, View.YouTube, true, width)
+        SearchTab.Stations -> if (app.stations.isEmpty() && "stations" !in app.busy) item { Empty("No stations match") } else cardGrid(app, app.stations, View.Radio, false, width)
+        SearchTab.Library -> if (app.found.isEmpty()) item { Empty("Nothing in your library matches") } else trackRows(app, app.found, View.YouTube)
+    }
+  }
 }
 
 /** The tag as people write it: "hiphop" searches, "Hip-hop" shows. */
@@ -285,7 +330,7 @@ fun RadioPage(app: AppState) = Page { width ->
 // ---------- Library ----------
 
 @Composable
-private fun NavItem(glyph: String, label: String, count: Int? = null, dot: Color? = null, onClick: () -> Unit) {
+fun NavItem(glyph: String, label: String, count: Int? = null, dot: Color? = null, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     Row(
@@ -364,7 +409,7 @@ fun LocalPage(app: AppState) {
     LaunchedEffect(granted) { if (granted && app.local.isEmpty()) app.scan() else if (!granted) ask.launch(perm) }
     Page {
         item {
-            Header("Your files", "${app.local.size} tracks on this phone")
+            Header("Your files", "${app.local.size} songs")
             if (!granted) {
                 Pill("Allow access to your music", app.accent, INK, Ic.FOLDER_SIMPLE) { ask.launch(perm) }
                 return@item
@@ -389,19 +434,20 @@ fun ListPage(app: AppState, view: View) {
             trackRows(app, lib.favorites.toList(), view, removable = true)
         }
         View.Recent -> Page {
-            item { Header("Recently played", "Your last 50") }
+            item { Header("Recently played") }
             if (lib.recent.isEmpty()) item { Empty("Songs you play will show up here") }
             trackRows(app, lib.recent.toList(), view, removable = true)
         }
         View.Queue -> Page {
             item {
-                Header("Queue", if (app.shuffle) "${app.queue.size} tracks · shuffle on" else "${app.queue.size} tracks")
-                if (app.queue.size > app.qpos + 1) Box(Modifier.padding(bottom = 16.dp)) {
+                Header("Queue", if (app.shuffle) "${app.queue.size} songs · shuffle on" else "${app.queue.size} songs")
+                if (app.queue.size > 1) T("Hold a song and drag it to move it", 13, MUTED, modifier = Modifier.padding(bottom = 12.dp))
+            if (app.queue.size > app.qpos + 1) Box(Modifier.padding(bottom = 16.dp)) {
                     Pill("Clear upcoming", white(26), TEXT) { app.player.removeMediaItems(app.qpos + 1, app.player.mediaItemCount) }
                 }
             }
             if (app.queue.isEmpty()) item { Empty("The queue is empty") }
-            trackRows(app, app.queue, view, removable = true)
+            queueRows(app)
         }
         else -> {}
     }
@@ -417,7 +463,7 @@ fun PlaylistPage(app: AppState, name: String) {
     }
     Page {
         item {
-            Header(name, "Playlist · ${list.size} tracks")
+            Header(name, "${list.size} songs")
             PlayButtons(app, { list }) {}
             Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Pill("Add songs", white(26), TEXT, Ic.PLUS) { app.picker = name }
@@ -438,8 +484,7 @@ fun MixPage(app: AppState, i: Int) {
     if (mix == null) { LaunchedEffect(Unit) { app.back() }; return }
     Page {
         item {
-            Header(mix.title, "Made for you · ${mix.tracks.size} songs")
-            T(mix.subtitle, 13, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 12.dp))
+            Header(mix.title, "${mix.tracks.size} songs")
             PlayButtons(app, { mix.tracks })
             Box(Modifier.padding(bottom = 16.dp)) {
                 if (mix.title in app.lib.playlists) Pill("In your playlists", white(26), TEXT, Ic.CHECK) { app.go(View.Playlist(mix.title)) }
@@ -459,7 +504,7 @@ fun HeardPage(app: AppState) {
     val songs = lib.radioSongs.filter { seen.add(it.second.lowercase()) }
     Page {
         item {
-            Header("Heard on radio", "${songs.size} songs your stations played while you listened")
+            Header("Heard on radio", "${songs.size} songs")
             if ("heard" in app.busy) Box(Modifier.padding(bottom = 8.dp)) { Spinner() }
         }
         if (songs.isEmpty()) item { Empty("Play a station and its songs show up here") }
@@ -471,7 +516,7 @@ fun HeardPage(app: AppState) {
                     T(names[station]?.let { "On $it" } ?: "A station you played", 13, TEXT2)
                 }
                 IconBtn(Ic.HEART, size = 36.dp, iconSize = 17) { app.heard(song, true) }
-                IconBtn(Ic.MAGNIFYING_GLASS, size = 36.dp, iconSize = 17) { app.ytQuery = song; app.searchYouTube(); app.tab(View.YouTube) }
+                IconBtn(Ic.MAGNIFYING_GLASS, size = 36.dp, iconSize = 17) { app.searchTab = SearchTab.Songs; app.search(song) }
             }
         }
     }
@@ -480,7 +525,7 @@ fun HeardPage(app: AppState) {
 // ---------- Settings ----------
 
 @Composable
-private fun Group(title: String) = T(title, 28, TEXT, Serif, modifier = Modifier.padding(top = 28.dp, bottom = 4.dp))
+private fun Group(title: String) = T(title, 22, TEXT, SemiBold, modifier = Modifier.padding(top = 28.dp, bottom = 4.dp))
 
 /** One settings line: title and description, the control on the right, or under them when wide. */
 @Composable
@@ -533,6 +578,10 @@ fun SettingsPage(app: AppState) {
             SettingRow("Equalizer", "Shape the sound", below = true) {
                 Segmented(s.eq, listOf(Eq.Off to "Off", Eq.Bass to "Bass", Eq.Vocal to "Vocal", Eq.Bright to "Bright")) { v -> set { it.copy(eq = v) } }
             }
+            SettingRow("Skip parts without music", "Intros, skits and outros in music videos, as marked on SponsorBlock") {
+                Toggle(s.skipOfftopic) { set { it.copy(skipOfftopic = !it.skipOfftopic) } }
+            }
+            SettingRow("Playback speed", "For songs, with the pitch kept. Stations always play live", below = true) { SpeedPicker(app) }
 
             Group("Recommendations")
             val fb = app.lib.feedback
@@ -576,6 +625,43 @@ fun SettingsPage(app: AppState) {
                 Pill("Clear", white(26), TEXT) { app.clearCache() }
             }
             Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+@Composable
+fun SpeedPicker(app: AppState) =
+    Segmented(app.lib.settings.speed, SPEEDS.map { it to speedLabel(it) }) { v -> app.updateSettings { it.copy(speed = v) } }
+
+val SPEEDS = listOf(0.75f, 1f, 1.25f, 1.5f)
+fun speedLabel(v: Float) = "%s×".format(v.toString().removeSuffix(".0"))
+
+/** The queue: hold a song, then drag it to its new place. Rows are all ROW_H tall, so the place is the distance in rows. */
+fun LazyListScope.queueRows(app: AppState) {
+    items(app.queue.size, key = { "$it:${app.queue[it].src}" }) { i ->
+        val rowPx = with(androidx.compose.ui.platform.LocalDensity.current) { ROW_H.dp.toPx() }
+        val drag = app.queueDrag
+        val last = app.queue.lastIndex
+        val target = drag?.let { (from, dy) -> (from + kotlin.math.round(dy / rowPx).toInt()).coerceIn(0, last) }
+        val shift = when {
+            drag == null || target == null -> 0f
+            i == drag.first -> drag.second
+            i in (drag.first + 1)..target -> -rowPx
+            i in target until drag.first -> rowPx
+            else -> 0f
+        }
+        Box(
+            Modifier.zIndex(if (drag?.first == i) 1f else 0f).graphicsLayer { translationY = shift }
+                .pointerInput(i, last) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { app.queueDrag = i to 0f },
+                        onDragEnd = { app.queueDrag?.let { (from, dy) -> app.moveQueue(from, (from + kotlin.math.round(dy / rowPx).toInt()).coerceIn(0, last)) }; app.queueDrag = null },
+                        onDragCancel = { app.queueDrag = null },
+                        onDrag = { c, o -> c.consume(); app.queueDrag = app.queueDrag?.let { it.first to it.second + o.y } },
+                    )
+                },
+        ) {
+            TrackRow(app, app.queue, i, View.Queue, i == app.qpos && app.current != null, removable = true, longMenu = false)
         }
     }
 }

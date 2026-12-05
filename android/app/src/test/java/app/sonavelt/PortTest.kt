@@ -160,4 +160,46 @@ class PortTest {
         assertFalse(Updater.newer("0.0.9", "0.1.0"))
         assertFalse(Updater.newer("", "0.1.0"))
     }
+
+    @Test fun youtubeTitlesAreShownWithoutUploadNotes() {
+        fun s(title: String, ch: String) = shown(Track(title, ch, "y:x"))
+        assertEquals("Runaway" to "AURORA", s("AURORA - Runaway (Official Video)", "AURORAVEVO"))
+        assertEquals("Runaway" to "AURORA", s("Runaway", "AURORA - Topic"))
+        assertEquals("Top 40 Songs This Week - November 28th" to "Top Hits", s("Top 40 Songs This Week - November 28th", "Top Hits"))
+        assertEquals("Song (Remix)" to "Fan", s("Song (Remix) [Lyrics]", "Fan"))
+        assertEquals("(Official Video)" to "Band", s("(Official Video)", "Band"))
+        assertEquals("Bohemian Rhapsody" to "Queen", s("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official"))
+        assertEquals("Numb" to "Linkin Park", s("Numb (Official Music Video) [4K UPGRADE] – Linkin Park", "Linkin Park"))
+    }
+
+    @Test fun recentSearchesAreNewestFirstAndUnique() {
+        val lib = Library()
+        listOf("aurora", "daft punk", "AURORA").forEach { lib.searched(it) }
+        assertEquals(listOf("AURORA", "daft punk"), lib.searches)
+        assertFalse(lib.searched("https://youtu.be/x"))
+        (1..10).forEach { lib.searched("q$it") }
+        assertEquals(8, lib.searches.size)
+        assertEquals("q10", lib.searches.first())
+    }
+
+    @Test fun searchAndSort() {
+        val list = listOf(yt("b", "Zed", 300.0), yt("a", "Amy", 100.0), radio("Groove Salad", "ambient"))
+        assertEquals(listOf("a"), findIn(sequenceOf(list, list), "amy").map { it.title })
+        assertEquals(listOf(1, 0), sortIdx(list, listOf(0, 1), Sort.Title to false))
+        assertEquals(listOf(0, 1), sortIdx(list, listOf(0, 1), Sort.Time to true))
+        assertEquals(listOf(0, 1), sortIdx(list, listOf(0, 1), null))
+    }
+
+    @Test fun slowedVersionsStretchTheOriginalsLyrics() {
+        val lines = listOf(10.0 to "a", 100.0 to "b")
+        assertEquals(listOf(12.0 to "a", 120.0 to "b"), stretch(lines, Track("Song (slowed + reverb)", "x", "y:1", 300.0), 250.0))
+        // a music video with a long intro keeps the song's timings
+        assertEquals(lines, stretch(lines, Track("Song (Official Video)", "x", "y:1", 300.0), 250.0))
+        assertEquals(lines, stretch(lines, Track("Song slowed", "x", "y:1", null), 250.0))
+    }
+
+    @Test fun offtopicSegmentsOnlyForThisVideo() {
+        val json = org.json.JSONArray("""[{"videoID":"abc","segments":[{"segment":[0.0,12.5],"actionType":"skip"},{"segment":[30,30.5],"actionType":"skip"},{"segment":[40,60],"actionType":"mute"}]},{"videoID":"other","segments":[{"segment":[1,90],"actionType":"skip"}]}]""")
+        assertEquals(listOf(0.0 to 12.5), segmentsOf(json, "abc"))
+    }
 }

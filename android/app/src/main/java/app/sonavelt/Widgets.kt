@@ -245,12 +245,12 @@ fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Mod
 
 @Composable
 fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom = 20.dp)) {
-    T(title, 44, TEXT, Serif)
+    T(title, 34, TEXT, SemiBold)
     meta?.let { T(it, 12, TEXT2, Mono, lines = 2) }
 }
 
 @Composable
-fun Empty(msg: String) = T(msg, 22, MUTED, Serif, lines = 3, modifier = Modifier.padding(vertical = 16.dp))
+fun Empty(msg: String) = T(msg, 16, MUTED, lines = 3, modifier = Modifier.padding(vertical = 16.dp))
 
 /** A track's artwork, or its fallback cover while there is none. */
 @Composable
@@ -287,15 +287,16 @@ const val ROW_H = 56
 
 /** One song in a list: number (or the playing bars), cover, title and artist, length, heart, menu. */
 @Composable
-fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Boolean, removable: Boolean, suggested: Boolean = false) {
+fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Boolean, removable: Boolean, suggested: Boolean = false, longMenu: Boolean = true) {
     val t = list[i]
+    val (title, artist) = shown(t)
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     val fav = app.lib.isFav(t)
     val openMenu = { app.menu = TrackMenu(list, i, view, removable, suggested, null) }
     Row(
         Modifier.fillMaxWidth().height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
-            .tap(src, onLong = openMenu) { app.apply(RowAct.Play(i), list, view) },
+            .tap(src, onLong = openMenu.takeIf { longMenu }) { app.apply(RowAct.Play(i), list, view) },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterEnd) {
@@ -304,8 +305,8 @@ fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Bool
         Spacer(Modifier.width(10.dp))
         ArtImage(t, 8, Modifier.size(40.dp))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            T(t.title, 15, if (current) app.accent else TEXT, SemiBold)
-            T(t.artist, 13, TEXT2)
+            T(title, 15, if (current) app.accent else TEXT, SemiBold)
+            T(artist, 13, TEXT2)
         }
         t.duration?.let { T(fmtTime(it), 12, MUTED, Mono) }
         if (fav) Box(Modifier.size(36.dp).tap { app.apply(RowAct.Fav(i), list, view) }, contentAlignment = Alignment.Center) { Heart(true, 17) }
@@ -317,6 +318,7 @@ fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Bool
 @Composable
 fun TrackCard(app: AppState, list: List<Track>, i: Int, view: View, wide: Boolean, modifier: Modifier = Modifier, why: String? = null, suggested: Boolean = false) {
     val t = list[i]
+    val (title, artist) = shown(t)
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     val current = app.current?.src == t.src
@@ -339,8 +341,8 @@ fun TrackCard(app: AppState, list: List<Track>, i: Int, view: View, wide: Boolea
             }
         }
         Spacer(Modifier.height(10.dp))
-        T(t.title, 15, if (current) app.accent else TEXT, SemiBold)
-        T(t.artist, 13, TEXT2)
+        T(title, 15, if (current) app.accent else TEXT, SemiBold)
+        T(artist, 13, TEXT2)
     }
 }
 

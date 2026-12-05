@@ -1,4 +1,4 @@
-// Now playing: the song's lyrics when it has them, else the cover with its beat ring; then the song,
+// Now playing: the cover with its beat ring, or the song's lyrics when the mic is on with its beat ring; then the song,
 // its controls and private session. Port of main.rs's now_playing and lyrics, stacked for a phone.
 package app.sonavelt
 
@@ -45,18 +45,26 @@ import kotlin.math.round
 @Composable
 fun NowPlayingPage(app: AppState) {
     val t = app.current
+    var lyricsOn by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconBtn(Ic.CARET_DOWN) { app.back() }
             T("Now playing", 12, MUTED, Mono, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+            // speed is for songs; a station always plays live
+            if (t != null && !t.isRadio) {
+                val v = app.lib.settings.speed
+                T(speedLabel(v), 13, if (v != 1f) app.accent else TEXT2, Mono, modifier = Modifier.tap {
+                    app.updateSettings { it.copy(speed = SPEEDS[(SPEEDS.indexOf(v) + 1) % SPEEDS.size]) }
+                }.padding(horizontal = 10.dp, vertical = 10.dp))
+            }
+            if (t != null && app.lyrics[t.key] != null) IconBtn(Ic.MICROPHONE_STAGE, if (lyricsOn) app.accent else null) { lyricsOn = !lyricsOn }
             IconBtn(Ic.EYE_SLASH, if (app.private) app.accent else null) { app.togglePrivate() }
             IconBtn(Ic.QUEUE) { app.go(View.Queue) }
         }
         Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
             when {
                 t == null -> NothingPlaying(app)
-                // lyrics take the cover's place whenever the song has them
-                app.lyrics[t.key] != null -> LyricsView(app, app.lyrics[t.key]!!)
+                lyricsOn && app.lyrics[t.key] != null -> LyricsView(app, app.lyrics[t.key]!!)
                 else -> Cover(app, t)
             }
         }
@@ -67,7 +75,6 @@ fun NowPlayingPage(app: AppState) {
 @Composable
 private fun NothingPlaying(app: AppState) = Column(Modifier.fillMaxSize()) {
     T("Nothing playing", 36, TEXT, Serif)
-    T("Find something on YouTube, the radio or in your files", 15, TEXT2, lines = 2)
     Spacer(Modifier.height(24.dp))
     T("Recently played", 15, TEXT2, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     val recent = app.lib.recent.toList()
@@ -96,8 +103,8 @@ private fun ColumnScope.Controls(app: AppState, t: Track) {
     val accent = app.accent
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            T(t.title, 30, TEXT, Serif, lines = 2)
-            T(t.artist, 15, TEXT2)
+            T(shown(t).first, 30, TEXT, Serif, lines = 2)
+            T(shown(t).second, 15, TEXT2)
         }
         HeartBtn(app.lib.isFav(t), 22) { app.toggleFav(t) }
     }
@@ -106,7 +113,7 @@ private fun ColumnScope.Controls(app: AppState, t: Track) {
         T("On air", 12, MUTED, Mono)
         T(now, 17, TEXT, SemiBold, lines = 2)
         Box(Modifier.padding(top = 8.dp)) {
-            Pill("Find on YouTube", white(26), TEXT, Ic.YOUTUBE_LOGO) { app.ytQuery = now; app.searchYouTube(); app.tab(View.YouTube) }
+            Pill("Find on YouTube", white(26), TEXT, Ic.YOUTUBE_LOGO) { app.searchTab = SearchTab.Songs; app.search(now) }
         }
     }
     Spacer(Modifier.height(12.dp))

@@ -109,11 +109,11 @@ fun Root(app: AppState) {
             BackHandler(app.stack.size > 1) { app.back() }
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
-                    // each page fades in and rises a little, like the desktop's view change
+                    // each page fades in quickly, like the desktop's view change
                     key(view, app.viewSince) {
                         val a = remember { Animatable(0f) }
-                        LaunchedEffect(Unit) { a.animateTo(1f, tween(350, easing = EaseOut)) }
-                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationY = (1 - a.value) * 10.dp.toPx() }) { Screen(app, view) }
+                        LaunchedEffect(Unit) { a.animateTo(1f, tween(120, easing = EaseOut)) }
+                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value }) { Screen(app, view) }
                     }
                 }
                 if (view != View.NowPlaying) {
@@ -180,12 +180,15 @@ private fun Backdrop(app: AppState) {
 @Composable
 private fun Dock(app: AppState) {
     val t = app.current ?: return
-    Box(Modifier.padding(horizontal = 8.dp).fillMaxWidth().height(64.dp).clip(RoundedCornerShape(18.dp)).background(black(150)).border(1.dp, HAIR, RoundedCornerShape(18.dp)).tap { app.go(View.NowPlaying) }) {
+    val (title, artist) = shown(t)
+    // a full-width strip with a hairline on top, like the desktop's player
+    Box(Modifier.fillMaxWidth().height(64.dp).background(black(150)).tap { app.go(View.NowPlaying) }) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(HAIR))
         Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            ArtImage(t, 10, Modifier.size(48.dp))
+            ArtImage(t, 8, Modifier.size(48.dp))
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                T(t.title, 14, TEXT, SemiBold)
-                T(if (t.isRadio) app.radioNow ?: t.artist else t.artist, 13, TEXT2)
+                T(title, 14, TEXT, SemiBold)
+                T(if (t.isRadio) app.radioNow ?: artist else artist, 13, TEXT2)
             }
             HeartBtn(app.lib.isFav(t)) { app.toggleFav(t) }
             PlayBtn(app.playing, app.loading(), 40.dp) { app.togglePlay() }
@@ -195,7 +198,7 @@ private fun Dock(app: AppState) {
             val frac = app.duration()?.let { (pos / it).toFloat().coerceIn(0f, 1f) } ?: 0f
             val accent = app.accent
             Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)) {
-                drawRect(accent, Offset(16.dp.toPx(), 0f), Size((size.width - 32.dp.toPx()) * frac, size.height))
+                drawRect(accent, Offset.Zero, Size(size.width * frac, size.height))
             }
         }
     }
@@ -204,8 +207,8 @@ private fun Dock(app: AppState) {
 @Composable
 private fun Tabs(app: AppState) {
     val root = app.stack.first()
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for ((glyph, label, v) in listOf(Triple(Ic.HOUSE, "Home", View.Home), Triple(Ic.YOUTUBE_LOGO, "YouTube", View.YouTube), Triple(Ic.RADIO, "Radio", View.Radio), Triple(Ic.BOOKS, "Library", View.Library))) {
+    Row(Modifier.fillMaxWidth().background(black(150)).navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+        for ((glyph, label, v) in listOf(Triple(Ic.HOUSE, "Home", View.Home), Triple(Ic.MAGNIFYING_GLASS, "Search", View.YouTube), Triple(Ic.RADIO, "Radio", View.Radio), Triple(Ic.BOOKS, "Library", View.Library))) {
             val on = root == v
             Column(Modifier.weight(1f).tap { app.tab(v) }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(glyph, 22, if (on) TEXT else TEXT2)
@@ -238,8 +241,8 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
             ArtImage(t, 8, Modifier.size(48.dp))
             Column(Modifier.padding(start = 12.dp)) {
-                T(t.title, 15, TEXT, SemiBold, lines = 2)
-                T(t.artist, 13, TEXT2)
+                T(shown(t).first, 15, TEXT, SemiBold, lines = 2)
+                T(shown(t).second, 13, TEXT2)
             }
         }
         m.why?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 8.dp)) }
@@ -274,8 +277,8 @@ private fun PickerSheet(app: AppState, name: String) {
         .filter { q.isEmpty() || "${it.title} ${it.artist}".lowercase().contains(q.lowercase()) }
         .take(300)
     Sheet({ app.picker = null }) {
-        T("Add to $name", 30, TEXT, Serif)
-        T("From your favorites, history, files and YouTube", 14, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 12.dp))
+        T("Add to $name", 24, TEXT, SemiBold)
+        Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Input(q, "Filter, or search YouTube", { q = it }, Modifier.weight(1f), 15) {
                 if (q.isNotBlank()) { app.ytQuery = q; app.searchYouTube(); q = "" }

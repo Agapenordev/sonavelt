@@ -319,8 +319,16 @@ fun lyrics(t: Track): Lyrics {
     if (hits.isEmpty()) hits = search("q" to title)
     // "Artist - Song" names the artist for sure; a bare song title only has the channel
     val hit = bestLyrics(hits, artist, " - " in t.title, t.duration) ?: throw java.io.IOException("No lyrics found")
-    hit.str("syncedLyrics")?.let { return Lyrics(true, parseLrc(it)) }
+    hit.str("syncedLyrics")?.let { return Lyrics(true, stretch(parseLrc(it), t, hit.optDouble("duration", Double.NaN))) }
     return Lyrics(false, hit.str("plainLyrics").orEmpty().lines().map { 0.0 to it })
+}
+
+/** A slowed or sped-up upload only finds the original's lyrics: spread its timings over this version's length. */
+fun stretch(lines: List<Pair<Double, String>>, t: Track, theirs: Double): List<Pair<Double, String>> {
+    val variant = listOf("slowed", "sped up", "speed up", "nightcore", "reverb").any { it in t.title.lowercase() }
+    val k = t.duration?.let { it / theirs } ?: Double.NaN
+    // a music video's intro also changes the length; only scale versions that say they're remakes
+    return if (variant && k in 0.5..2.0 && kotlin.math.abs(k - 1) > 0.02) lines.map { (ts, l) -> ts * k to l } else lines
 }
 
 private fun JSONObject.str(k: String): String? = if (isNull(k)) null else optString(k)
@@ -374,3 +382,18 @@ fun parseLrc(s: String): List<Pair<Double, String>> {
     }
     return lines.sortedBy { it.first }
 }
+
+/** The parts of a music video that aren't music (intros, skits, outros), as SponsorBlock's users
+ *  marked them. Asked by a 4-character hash prefix, so SponsorBlock never learns which video plays. */
+fun offtopic(id: String): List<Pair<Double, Double>> = runCatching {
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
+    // a 404 means no video with this prefix has any
+    segmentsOf(org.json.JSONArray(getText(query("https://sponsor.ajay.app/api/skipSegments/${hash.take(4)}", "categories" to "[\"music_offtopic\"]"))), id)
+}.getOrDefault(emptyList())
+
+fun segmentsOf(list: org.json.JSONArray, id: String): List<Pair<Double, Double>> = (0 until list.length()).map { list.getJSONObject(it) }
+    .filter { it.optString("videoID") == id }
+    .flatMap { v -> v.optJSONArray("segments")?.let { s -> (0 until s.length()).map { s.getJSONObject(it) } }.orEmpty() }
+    .filter { it.optString("actionType") == "skip" }
+    .mapNotNull { s -> s.optJSONArray("segment")?.let { it.optDouble(0) to it.optDouble(1) } }
+    .filter { (a, b) -> b - a >= 1.0 }

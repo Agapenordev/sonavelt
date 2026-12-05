@@ -181,7 +181,7 @@ fun mediaItem(t: Track): MediaItem {
         .setUri(uri)
         .apply { if (t.isYouTube) setCustomCacheKey("yt:${t.ref}") }
         .setMediaMetadata(
-            MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setArtworkUri(art?.let(Uri::parse))
+            MediaMetadata.Builder().setTitle(shown(t).first).setArtist(shown(t).second).setArtworkUri(art?.let(Uri::parse))
                 .setIsPlayable(true).setMediaType(if (t.isRadio) MediaMetadata.MEDIA_TYPE_RADIO_STATION else MediaMetadata.MEDIA_TYPE_MUSIC).build(),
         )
         .build()

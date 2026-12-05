@@ -40,6 +40,10 @@ data class Settings(
     /** Even out loudness between songs. */
     val level: Boolean = true,
     val eq: Eq = Eq.Off,
+    /** Jump over the parts of music videos that aren't music, as marked on SponsorBlock. */
+    val skipOfftopic: Boolean = true,
+    /** Playback speed for songs (pitch kept); stations always play at 1. */
+    val speed: Float = 1f,
 )
 
 /** What you've told Sonavelt you don't want, so recommendations stop offering it. */
@@ -70,6 +74,10 @@ class Library(
     /** Per song: seconds to show synced lyrics later (negative: earlier). */
     /** Where the last song (`recent[0]`) was when Sonavelt went to the background, in seconds. */
     var resume: Double = 0.0,
+    /** Where you stopped in long mixes and sets, in seconds, so they pick up there. */
+    val positions: MutableMap<String, Double> = mutableMapOf(),
+    /** Your last searches, newest first. */
+    val searches: MutableList<String> = mutableListOf(),
 ) {
     fun isFav(t: Track) = favorites.any { it.src == t.src }
 
@@ -110,6 +118,16 @@ class Library(
         recent.removeAll { it.src == t.src }
         plays.remove(t.key)
         listened.remove(t.key)
+        positions.remove(t.key)
+    }
+
+    /** Remember a search, newest first, once each; links aren't searches. False when nothing changed. */
+    fun searched(q: String): Boolean {
+        if (q.startsWith("http")) return false
+        searches.removeAll { it.equals(q, ignoreCase = true) }
+        searches.add(0, q)
+        while (searches.size > 8) searches.removeAt(searches.lastIndex)
+        return true
     }
 
     /** You listened long enough for it to count, like Spotify's 30 seconds. */
@@ -186,4 +204,56 @@ fun toM3u(tracks: List<Track>): String = buildString {
         val secs = t.duration?.roundToLong() ?: -1 // -1: unknown length, per the format
         append("#EXTINF:$secs,${t.artist} - ${t.title}\n$at\n")
     }
+}
+
+/** Long enough to be a mix or a set: these pick up where you stopped. */
+const val LONG = 20 * 60.0
+
+/** Notes about the upload, not the song: "(Official Video)" goes, "(Remix)" or "(feat. X)" stays. */
+private val NOTES = setOf("official", "video", "audio", "lyrics", "lyric", "visualizer", "hd", "4k", "mv", "officiel", "clip")
+
+/** Title and artist as shown: YouTube's "Artist - Song (Official Video)" by "ArtistVEVO" becomes "Song" by "Artist". Port of main.rs's `shown`. */
+fun shown(t: Track): Pair<String, String> {
+    if (!t.isYouTube) return t.title to t.artist
+    val artist = t.artist.removeSuffix(" - Topic")
+    val title = StringBuilder()
+    var rest = t.title
+    while (true) {
+        val open = rest.indexOfAny(charArrayOf('(', '[')).takeIf { it >= 0 } ?: break
+        val close = rest.indexOfAny(charArrayOf(')', ']'), open).takeIf { it >= 0 } ?: break
+        val note = rest.substring(open + 1, close).lowercase().split(Regex("[^\\p{L}\\p{N}]+")).any { it in NOTES }
+        title.append(rest, 0, if (note) open else close + 1)
+        rest = rest.substring(close + 1)
+    }
+    title.append(rest)
+    val clean = title.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    fun same(a: String) = a.isNotBlank() && artistKey(a) == artistKey(artist)
+    // "Artist - Song", and the other way round ("Numb – Linkin Park"), with any dash
+    val parts = listOf(" - ", " – ", " — ").firstNotNullOfOrNull { d -> clean.indexOf(d).takeIf { it >= 0 }?.let { clean.substring(0, it) to clean.substring(it + d.length) } }
+    return when {
+        parts != null && same(parts.first) && parts.second.isNotBlank() -> parts.second.trim() to parts.first.trim()
+        parts != null && same(parts.second) && parts.first.isNotBlank() -> parts.first.trim() to parts.second.trim()
+        clean.isEmpty() -> t.title to artist
+        else -> clean to artist
+    }
+}
+
+/** Library songs whose title or artist contains `q`, once each. */
+fun findIn(lists: Sequence<List<Track>>, q: String): List<Track> {
+    val needle = q.lowercase()
+    val seen = HashSet<String>()
+    return lists.flatten().filter { !it.isRadio && "${it.title} ${it.artist}".lowercase().contains(needle) && seen.add(it.key) }.take(50).toList()
+}
+
+enum class Sort { Title, Artist, Time }
+
+/** Indices of `list` in the order a sort asks for; null keeps the list's own order. */
+fun sortIdx(list: List<Track>, idx: List<Int>, sort: Pair<Sort, Boolean>?): List<Int> {
+    val (by, desc) = sort ?: return idx
+    val sorted = when (by) {
+        Sort.Title -> idx.sortedBy { shown(list[it]).first.lowercase() }
+        Sort.Artist -> idx.sortedBy { shown(list[it]).second.lowercase() }
+        Sort.Time -> idx.sortedBy { list[it].duration ?: 0.0 }
+    }
+    return if (desc) sorted.reversed() else sorted
 }

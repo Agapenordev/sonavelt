@@ -53,6 +53,9 @@ sealed interface View {
 
 enum class Repeat { Off, All, One }
 
+/** What the Search page shows: songs from YouTube, stations, or what's already yours. */
+enum class SearchTab { Songs, Stations, Library }
+
 /** Long-press menu for a song: where it came from decides what the menu offers. */
 class TrackMenu(val list: List<Track>, val i: Int, val view: View, val removable: Boolean, val suggested: Boolean, val why: String?)
 
@@ -93,6 +96,12 @@ class AppState(val ctx: Context) {
     var ytQuery by mutableStateOf("")
     var radioQuery by mutableStateOf("")
     var filter by mutableStateOf("")
+    var sort by mutableStateOf<Pair<Sort, Boolean>?>(null)
+    var stations by mutableStateOf(emptyList<Track>())
+    var found by mutableStateOf(emptyList<Track>())
+    var searchTab by mutableStateOf(SearchTab.Songs)
+    /** The queue row being dragged, and how far, in pixels. */
+    var queueDrag by mutableStateOf<Pair<Int, Float>?>(null)
 
     var current by mutableStateOf<Track?>(null)
     var queue by mutableStateOf(emptyList<Track>())
@@ -125,6 +134,8 @@ class AppState(val ctx: Context) {
     private var sessionHeard = 0.0
     private var sessionCounted = false
     private val warming = HashSet<String>()
+    /** Parts of YouTube videos without music, by video id. */
+    private val offtopic = HashMap<String, List<Pair<Double, Double>>>()
 
     private val listener = Listener()
 
@@ -151,7 +162,7 @@ class AppState(val ctx: Context) {
         if (radioListsStale(ctx.cacheDir)) main.launch(Dispatchers.IO) {
             (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
         }
-        main.launch { while (true) { delay(1000); tick() } }
+        main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
         checkUpdate(quiet = true)
     }
 
@@ -176,6 +187,7 @@ class AppState(val ctx: Context) {
         stack.add(v)
         viewSince = System.nanoTime()
         filter = ""
+        sort = null
     }
 
     /** A bottom tab: its page on its own, like the desktop sidebar. */
@@ -185,6 +197,7 @@ class AppState(val ctx: Context) {
         stack.clear(); stack.add(v)
         viewSince = System.nanoTime()
         filter = ""
+        sort = null
     }
 
     fun back(): Boolean {
@@ -214,6 +227,21 @@ class AppState(val ctx: Context) {
             io { YouTube.search(q, 24) }.onSuccess { yt = it; warmUp(it.take(6)) }.onFailure { toast("YouTube: ${it.message ?: "search failed"}") }
         }
     }
+
+    /** One search for YouTube, stations and your own songs. */
+    fun search(q: String = ytQuery) {
+        val query = q.trim()
+        ytQuery = query
+        if (query.isEmpty()) return
+        if (view != View.YouTube) tab(View.YouTube)
+        searchYouTube()
+        found = findIn(sequenceOf<List<Track>>(raw.favorites, raw.recent, local) + raw.playlists.values.asSequence(), query)
+        stations = emptyList()
+        if (!query.startsWith("http")) task("stations") { io { radioSearch(ctx.cacheDir, query, false) }.onSuccess { if (ytQuery == query) stations = it } }
+        if (!private && raw.searched(query)) changed()
+    }
+
+    fun clearSearches() { raw.searches.clear(); changed() }
 
     fun importPlaylist(url: String) = task("import") {
         io { YouTube.playlist(url) }.onSuccess { (title, tracks) ->
@@ -321,6 +349,26 @@ class AppState(val ctx: Context) {
         start()
     }
 
+    /** Songs at your speed, stations at 1 (a live stream can't run ahead). */
+    private fun applySpeed() = player.setPlaybackSpeed(if (current?.isRadio == false) raw.settings.speed else 1f)
+
+    /** Keep the spot in a long mix or set, to pick up there next time. */
+    private fun rememberPosition(t: Track, at: Double) {
+        val d = t.duration ?: return
+        if (private || t.isRadio || d < LONG) return
+        if (at > 60 && at < d - 60) raw.positions[t.key] = at else raw.positions.remove(t.key)
+        dirty = true
+    }
+
+    /** Jump over a part of a music video without music. */
+    private fun skipTick() {
+        val t = current?.takeIf { it.isYouTube && raw.settings.skipOfftopic && player.isPlaying } ?: return
+        val pos = position()
+        val part = offtopic[t.ref]?.firstOrNull { (a, b) -> pos >= a && pos < b - 1 } ?: return
+        toast("Skipped a part without music")
+        if (duration()?.let { part.second >= it - 1 } == true) next() else seek(part.second)
+    }
+
     private fun start() {
         fallbackTried = false
         player.prepare()
@@ -383,6 +431,7 @@ class AppState(val ctx: Context) {
     /** On going to the background: remember how far into the last song you were. */
     fun savePosition() {
         val c = current
+        c?.let { rememberPosition(it, position()) }
         val at = if (c != null && !c.isRadio && raw.recent.firstOrNull()?.src == c.src) position() else 0.0
         // a song that was ending starts over next time instead of finishing at once
         raw.resume = if (duration()?.let { at > it - 5 } == true) 0.0 else at
@@ -419,7 +468,8 @@ class AppState(val ctx: Context) {
             }
             is RowAct.Remove -> when (from) {
                 View.Queue -> player.removeMediaItem(act.i)
-                is View.Playlist -> { raw.playlists[from.name]?.removeAt(act.i); changed() }
+                // by song, not place: the list on screen may be sorted or filtered
+                is View.Playlist -> { raw.playlists[from.name]?.let { pl -> pl.indexOfFirst { it.src == list[act.i].src }.takeIf { it >= 0 }?.let(pl::removeAt) }; changed() }
                 View.Favorites -> toggleFav(list[act.i])
                 View.Recent -> { raw.forget(list[act.i]); changed() }
                 else -> {}
@@ -443,6 +493,7 @@ class AppState(val ctx: Context) {
         val before = raw.settings
         raw.settings = f(before)
         if (raw.settings.eq != before.eq || raw.settings.level != before.level) playback.applySound(raw.settings)
+        if (raw.settings.speed != before.speed) applySpeed()
         changed()
     }
 
@@ -501,6 +552,8 @@ class AppState(val ctx: Context) {
         changed()
         toast("Saved $title to your playlists")
     }
+
+    fun moveQueue(from: Int, to: Int) { if (from != to) player.moveMediaItem(from, to) }
 
     fun addToPlaylist(name: String, t: Track) {
         raw.playlists.getOrPut(name) { mutableListOf() }.add(t)
@@ -566,8 +619,18 @@ class AppState(val ctx: Context) {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && before != null && !private && !before.isRadio && playing && lastPos < 30 &&
                 queue.indexOfFirst { it.src == before.src } < player.currentMediaItemIndex
             ) { raw.skipped(before); changed() }
+            if (before != null && before.src != item?.mediaId) rememberPosition(before, lastPos)
             syncQueue()
             current = item?.let { registry[it.mediaId] }
+            applySpeed()
+            current?.let { t ->
+                // a long mix picks up where you stopped, unless something already chose where to start
+                raw.positions[t.key]?.takeIf { player.currentPosition < 5000 && t.src != before?.src }?.let { at ->
+                    player.seekTo((at * 1000).toLong())
+                    toast("Picking up at ${fmtTime(at)}")
+                }
+                if (t.isYouTube && raw.settings.skipOfftopic && t.ref !in offtopic) main.launch { offtopic[t.ref] = io { offtopic(t.ref) }.getOrDefault(emptyList()) }
+            }
             radioNow = null
             lastPos = 0.0
             fallbackTried = false
