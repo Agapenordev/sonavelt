@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "sonavelt"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "cpal",
  "dirs",
