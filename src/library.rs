@@ -99,11 +99,17 @@ pub struct Settings {
     /// Even out loudness between songs.
     pub level: bool,
     pub eq: Eq,
+    /// Skip the parts of music videos that aren't music (SponsorBlock).
+    pub skip_offtopic: bool,
+    /// Playback speed, pitch kept (1.0 is normal).
+    pub speed: f32,
+    /// Seconds the end of a song overlaps the start of the next; 0 is off.
+    pub crossfade: f32,
 }
 
 impl Settings {
-    /// The ffmpeg audio filter for the sound settings, if any.
-    pub fn audio_filter(&self) -> Option<String> {
+    /// The ffmpeg audio filter for the sound settings, if any; `speed` off for live streams, which can't run fast.
+    pub fn audio_filter(&self, speed: bool) -> Option<String> {
         let eq = match self.eq {
             Eq::Off => None,
             Eq::Bass => Some("bass=g=6:f=110"),
@@ -111,8 +117,10 @@ impl Settings {
             Eq::Bright => Some("treble=g=5:f=6000"),
         };
         // dynaudnorm adapts as it plays, so it works on live streams too, unlike two-pass loudnorm
-        let level = self.level.then_some("dynaudnorm=f=200:g=15");
-        let chain: Vec<&str> = [eq, level].into_iter().flatten().collect();
+        let level = self.level.then_some("dynaudnorm=f=200:g=15".to_string());
+        // atempo keeps the pitch
+        let tempo = (speed && self.speed != 1.0).then(|| format!("atempo={}", self.speed.clamp(0.5, 2.0)));
+        let chain: Vec<String> = [eq.map(String::from), level, tempo].into_iter().flatten().collect();
         (!chain.is_empty()).then(|| chain.join(","))
     }
 }
@@ -130,6 +138,9 @@ impl Default for Settings {
             discord: false,
             level: true,
             eq: Eq::Off,
+            skip_offtopic: true,
+            speed: 1.0,
+            crossfade: 0.0,
         }
     }
 }
@@ -153,6 +164,10 @@ pub struct Library {
     pub lyric_offsets: HashMap<String, f64>,
     /// Where the last song (`recent[0]`) was when Sonavelt quit, in seconds.
     pub resume: f64,
+    /// Where you stopped in long mixes and sets, per track key, to pick up there next time.
+    pub positions: HashMap<String, f64>,
+    /// What you searched for lately, newest first.
+    pub searches: Vec<String>,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -204,6 +219,8 @@ impl Default for Library {
             radio_songs: vec![],
             lyric_offsets: HashMap::new(),
             resume: 0.0,
+            positions: HashMap::new(),
+            searches: vec![],
         }
     }
 }
@@ -302,7 +319,14 @@ impl Library {
         self.recent.retain(|r| r.source != t.source);
         self.plays.remove(&t.key());
         self.listened.remove(&t.key());
+        self.positions.remove(&t.key());
         self.save();
+    }
+
+    pub fn searched(&mut self, q: &str) {
+        if remember_search(&mut self.searches, q) {
+            self.save();
+        }
     }
 
     /// You listened long enough for it to count, like Spotify's 30 seconds.
@@ -310,6 +334,17 @@ impl Library {
         *self.plays.entry(t.key()).or_default() += 1;
         self.save();
     }
+}
+
+/// Put a search first in the list, each once, at most 8; links aren't worth keeping. True if the list changed.
+fn remember_search(list: &mut Vec<String>, q: &str) -> bool {
+    if q.starts_with("http") {
+        return false;
+    }
+    list.retain(|s| !s.eq_ignore_ascii_case(q));
+    list.insert(0, q.to_string());
+    list.truncate(8);
+    true
 }
 
 /// Is `t` by the artist with key `a`? Checks the channel and the "Artist - Song" title, since
@@ -366,10 +401,13 @@ mod tests {
     #[test]
     fn sound_settings_become_one_filter_chain() {
         let mut s = Settings { level: false, ..Default::default() };
-        assert_eq!(s.audio_filter(), None);
+        assert_eq!(s.audio_filter(true), None);
         s.eq = Eq::Bass;
         s.level = true;
-        assert_eq!(s.audio_filter().as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15"));
+        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15"));
+        s.speed = 1.25;
+        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15,atempo=1.25"));
+        assert_eq!(s.audio_filter(false).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15"), "radio plays at normal speed");
     }
 
     #[test]
@@ -384,6 +422,19 @@ mod tests {
         let mut lib = Library::default();
         lib.feedback.hidden_genres.push("phonk".into());
         assert!(lib.dismissed(&song("Sahara (Phonk)", "x")) && !lib.dismissed(&song("Runaway", "AURORA")));
+    }
+
+    #[test]
+    fn recent_searches_are_newest_first_and_unique() {
+        let mut list = vec![];
+        for q in ["aurora", "lofi", "Aurora", "https://youtu.be/x"] {
+            remember_search(&mut list, q);
+        }
+        assert_eq!(list, ["Aurora", "lofi"]);
+        for n in 0..10 {
+            remember_search(&mut list, &n.to_string());
+        }
+        assert_eq!(list.len(), 8);
     }
 
     #[test]

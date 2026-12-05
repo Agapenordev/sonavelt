@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 pub const NEEDED: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
 
 /// Where downloaded tools live.
-fn bin_dir() -> PathBuf {
+pub(crate) fn bin_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_default().join("sonavelt").join("bin")
 }
 
@@ -212,7 +212,7 @@ fn unzip_one(zip: &Path, suffix: &str) -> Result<Vec<u8>, String> {
 }
 
 /// SHA-256 (FIPS 180-4), to check downloads against the checksums their projects publish.
-struct Sha256 {
+pub(crate) struct Sha256 {
     h: [u32; 8],
     block: Vec<u8>,
     len: u64,
@@ -227,11 +227,11 @@ const K: [u32; 64] = [
 ];
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], block: Vec::with_capacity(64), len: 0 }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.len += data.len() as u64;
         while !data.is_empty() {
             let take = (64 - self.block.len()).min(data.len());
@@ -270,7 +270,7 @@ impl Sha256 {
         }
     }
 
-    fn hex(mut self) -> String {
+    pub(crate) fn hex(mut self) -> String {
         let bits = self.len * 8;
         self.update(&[0x80]);
         while self.block.len() != 56 {

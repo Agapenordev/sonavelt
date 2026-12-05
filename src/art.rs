@@ -27,13 +27,14 @@ enum Slot {
 }
 
 type Job = (String, Track, u32);
-type Done = (String, Option<image::RgbaImage>);
+/// A loaded image, with its 12×12 blur source and 4×4 color grid already made off the UI thread.
+type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16])>);
 
 const THUMB: u32 = 256;
 const HI: u32 = 640;
 const MAX_TEXTURES: usize = 160;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
-const ART_DIR: &str = "art-v6";
+const ART_DIR: &str = "art-v8";
 
 pub struct ArtCache {
     map: HashMap<String, Slot>,
@@ -47,7 +48,7 @@ impl ArtCache {
         let (jobs, job_rx) = channel::<Job>();
         let (done_tx, done) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5"] {
+        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
@@ -58,7 +59,16 @@ impl ArtCache {
                 .spawn(move || {
                     loop {
                         let Ok((key, track, size)) = rx.lock().unwrap().recv() else { return };
-                        let _ = tx.send((key.clone(), load(&key, &track, size)));
+                        let done = load(&key, &track, size).map(|img| {
+                            let tiny = image::imageops::resize(&img, 12, 12, image::imageops::FilterType::Triangle);
+                            let small = image::imageops::resize(&img, 4, 4, image::imageops::FilterType::Triangle);
+                            let grid = std::array::from_fn(|i| {
+                                let p = small.get_pixel((i % 4) as u32, (i / 4) as u32);
+                                Color32::from_rgb(p[0], p[1], p[2])
+                            });
+                            (img, tiny, grid)
+                        });
+                        let _ = tx.send((key.clone(), done));
                         ctx.request_repaint();
                     }
                 })
@@ -111,24 +121,26 @@ impl ArtCache {
                 self.map.remove(&k);
             }
         }
-        while let Ok((key, img)) = self.done.try_recv() {
-            let slot = match img {
-                Some(img) => {
+        // a few uploads per frame: a page full of new covers fills in over a few frames instead of freezing one
+        for n in 0.. {
+            let Ok((key, done)) = self.done.try_recv() else { break };
+            if n == 5 {
+                ctx.request_repaint(); // the rest next frame
+            }
+            let slot = match done {
+                Some((img, tiny, grid)) => {
                     let size = [img.width() as usize, img.height() as usize];
                     let tex = ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, &img), egui::TextureOptions::LINEAR);
-                    let tiny = image::imageops::resize(&img, 12, 12, image::imageops::FilterType::Triangle);
                     let blur = ctx.load_texture(format!("{key}#blur"), egui::ColorImage::from_rgba_unmultiplied([12, 12], &tiny), egui::TextureOptions::LINEAR);
-                    let small = image::imageops::resize(&img, 4, 4, image::imageops::FilterType::Triangle);
-                    let grid: [Color32; 16] = std::array::from_fn(|i| {
-                        let p = small.get_pixel((i % 4) as u32, (i / 4) as u32);
-                        Color32::from_rgb(p[0], p[1], p[2])
-                    });
                     let small = size[0].max(size[1]) < 120;
                     Slot::Ready(Art { tex, small, blur, aspect: size[0] as f32 / size[1] as f32, accent: accent_of(&grid), grid }, self.frame)
                 }
                 None => Slot::Failed,
             };
             self.map.insert(key, slot);
+            if n == 5 {
+                break;
+            }
         }
     }
 }
@@ -385,20 +397,23 @@ fn page_icons(html: &str, base: &str) -> Vec<String> {
     urls
 }
 
-/// YouTube's hqdefault pads 16:9 frames with black bars; cut them off.
+/// Cut black bars off the top and bottom of video thumbnails: YouTube's hqdefault pads 16:9 frames
+/// to 4:3, and widescreen videos carry bars inside their own 16:9 frame.
 fn crop_letterbox(i: image::DynamicImage) -> image::DynamicImage {
     let (w, h) = (i.width(), i.height());
-    if w * 3 == h * 4 {
-        let rgb = i.to_rgb8();
-        let bar = (h - w * 9 / 16) / 2;
-        // JPEG noise keeps the bars from being pure black: judge the average of a top and a bottom row
-        let row = |y: u32| (0..w).map(|x| rgb.get_pixel(x, y).0.iter().map(|&c| c as u32).sum::<u32>()).sum::<u32>() / (w * 3);
-        let dark = row(bar / 2) < 24 && row(h - 1 - bar / 2) < 24;
-        if dark && bar > 0 {
-            return i.crop_imm(0, bar, w, h - 2 * bar);
-        }
+    // square art is an album cover: a dark one must keep its black edges
+    if w * 10 < h * 11 || h < 32 {
+        return i;
     }
-    i
+    let rgb = i.to_rgb8();
+    // a bar row is nearly all near-black: JPEG noise isn't pure black, and a channel's logo ("vevo") can sit in the bar
+    let dark = |y: u32| (0..w).filter(|&x| rgb.get_pixel(x, y).0.iter().map(|&c| c as u32).sum::<u32>() < 90).count() as u32 * 10 >= w * 9;
+    let most = h * 3 / 10;
+    let top = (0..most).take_while(|&y| dark(y)).count() as u32;
+    let bottom = (0..most).take_while(|&y| dark(h - 1 - y)).count() as u32;
+    // bars come in pairs; a dark sky or floor alone is part of the picture
+    let bar = top.min(bottom);
+    if bar >= h / 20 { i.crop_imm(0, bar, w, h - 2 * bar) } else { i }
 }
 
 /// The most colorful cell of the grid, brightened so it reads on dark backgrounds.
@@ -456,6 +471,25 @@ mod tests {
         }
         let out = crop_letterbox(image::DynamicImage::ImageRgb8(img));
         assert_eq!((out.width(), out.height()), (480, 270));
+
+        // a widescreen video inside a 16:9 frame
+        let mut img = image::RgbImage::from_pixel(1280, 720, image::Rgb([200, 120, 60]));
+        for y in (0..90).chain(630..720) {
+            for x in 0..1280 {
+                img.put_pixel(x, y, image::Rgb([3, 3, 3]));
+            }
+        }
+        for y in 660..690 {
+            for x in 40..120 {
+                img.put_pixel(x, y, image::Rgb([255, 255, 255])); // a channel logo inside the bar
+            }
+        }
+        let out = crop_letterbox(image::DynamicImage::ImageRgb8(img));
+        assert_eq!((out.width(), out.height()), (1280, 540));
+
+        // a dark square album cover keeps its edges
+        let img = image::RgbImage::from_pixel(500, 500, image::Rgb([2, 2, 2]));
+        assert_eq!(crop_letterbox(image::DynamicImage::ImageRgb8(img)).height(), 500);
     }
 
     #[test]

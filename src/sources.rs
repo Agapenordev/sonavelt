@@ -15,6 +15,11 @@ pub fn tool(program: &str) -> Command {
     // wherever it's installed, even after Sonavelt started; yt-dlp finds deno and ffmpeg the same way
     let mut cmd = Command::new(crate::tools::find(program).unwrap_or_else(|| program.into()));
     cmd.env("PATH", crate::tools::child_path());
+    // the downloaded static ffmpeg has its own OpenSSL, which rejects distro configs it doesn't know (every https input fails)
+    #[cfg(unix)]
+    if crate::tools::bin_dir().join("ffmpeg").is_file() {
+        cmd.env("OPENSSL_CONF", "/dev/null");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -514,8 +519,31 @@ pub fn clean_title(t: &Track) -> (String, String) {
     match s.split_once(" - ") {
         Some((a, b)) => (a.trim().into(), b.trim().into()),
         // an artist's own upload is often just "SONG", with the artist as the channel
-        None => (t.artist.clone(), s.trim().into()),
+        None => (t.artist.trim_end_matches(" - Topic").into(), s.trim().into()),
     }
+}
+
+/// The parts of a music video that aren't music (intros, skits, outros), as SponsorBlock's users
+/// marked them. Asked by a 4-character hash prefix, so SponsorBlock never learns which video plays.
+pub fn offtopic(id: &str) -> Vec<(f64, f64)> {
+    let mut h = crate::tools::Sha256::new();
+    h.update(id.as_bytes());
+    let url = format!("https://sponsor.ajay.app/api/skipSegments/{}", &h.hex()[..4]);
+    // a 404 means no video with this prefix has any
+    let list = ureq::get(&url).set("User-Agent", UA).query("categories", r#"["music_offtopic"]"#).timeout(std::time::Duration::from_secs(5)).call();
+    list.ok().and_then(|r| r.into_json::<Value>().ok()).map_or(vec![], |v| segments_of(&v, id))
+}
+
+fn segments_of(list: &Value, id: &str) -> Vec<(f64, f64)> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["videoID"] == id)
+        .flat_map(|v| v["segments"].as_array().into_iter().flatten())
+        .filter(|s| s["actionType"] == "skip")
+        .filter_map(|s| Some((s["segment"][0].as_f64()?, s["segment"][1].as_f64()?)))
+        .filter(|(a, b)| b - a >= 1.0)
+        .collect()
 }
 
 fn parse_lrc(s: &str) -> Vec<(f64, String)> {
@@ -611,6 +639,30 @@ mod tests {
             art: None,
         };
         assert_eq!(clean_title(&t), ("Daft Punk".into(), "One More Time".into()));
+        let t = Track { title: "Runaway".into(), artist: "AURORA - Topic".into(), ..t };
+        assert_eq!(clean_title(&t), ("AURORA".into(), "Runaway".into()));
+    }
+
+    #[test]
+    fn offtopic_segments_only_for_this_video() {
+        let list = serde_json::json!([
+            { "videoID": "abc", "segments": [
+                { "segment": [0.0, 14.5], "actionType": "skip" },
+                { "segment": [200.0, 200.4], "actionType": "skip" },
+                { "segment": [210.0, 230.0], "actionType": "mute" },
+            ]},
+            { "videoID": "abd", "segments": [{ "segment": [5.0, 9.0], "actionType": "skip" }] },
+        ]);
+        assert_eq!(segments_of(&list, "abc"), [(0.0, 14.5)]);
+        assert!(segments_of(&list, "zzz").is_empty());
+    }
+
+    #[test]
+    #[ignore] // network: cargo test -- --ignored offtopic_live
+    fn offtopic_live() {
+        // a music video with a non-music intro marked on SponsorBlock
+        let parts = super::offtopic("W5qVWHwcf20");
+        assert!(parts.iter().any(|(a, _)| *a < 1.0), "{parts:?}");
     }
 
     #[test]

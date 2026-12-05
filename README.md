@@ -18,7 +18,7 @@ On Windows, Linux and Android. Free, no account, no ads.
 [![License: MIT](https://img.shields.io/badge/license-MIT-f8ead6)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-5c0f2a)
 
-<img src="docs/home.png" alt="Sonavelt's Home page on a computer: quick tiles for favorites and playlists, then shelves of picks with album art">
+<img src="docs/home.png" alt="Sonavelt on a computer: the sidebar with your library, Home with quick tiles and shelves of picks, and the queue panel on the right">
 
 </div>
 
@@ -30,6 +30,7 @@ On Windows, Linux and Android. Free, no account, no ads.
 | **Synced lyrics** | Lyrics scroll with the song and light up the line you're on. Tap a line to jump there. |
 | **Picks for you** | A Home page that learns from real listening, says why it picked each song, and never plays genres you blocked. |
 | **Heard on radio** | Every song your stations played while you listened, kept in one list to play or heart. |
+| **Just the music** | On the computer, the talking intros and skits in music videos are skipped, and long mixes pick up where you stopped. |
 | **Looks like the music** | The whole app takes its colors from the cover of what's playing. |
 | **On your phone too** | The Android app has the same sources, lyrics and picks, with lock screen and headphone controls. |
 | **Light** | About 130 MB of RAM on the computer, a 6 MB app on the phone. Likely next songs start in about half a second. |
@@ -45,7 +46,7 @@ On Windows, Linux and Android. Free, no account, no ads.
 <td><img src="site/img/android-radio.webp" alt="Radio page on a phone: genre chips and station logos"></td>
 </tr>
 <tr>
-<td><img src="docs/now-playing.png" alt="A radio station playing, with the song on air in large letters"></td>
+<td><img src="docs/now-playing.png" alt="A radio station playing, with the song on air and a live spectrum of the music"></td>
 <td><img src="site/img/android-home.webp" alt="Home on a phone: quick tiles, stations to try and recently played songs"></td>
 </tr>
 </table>
@@ -119,9 +120,17 @@ On both the computer and the phone:
 - Even out loudness, and Bass, Vocal and Bright equalizer presets.
 - In-app updates from GitHub releases.
 
-On the computer: lyrics timing nudge; aura, blurred cover or solid backgrounds; color moods;
-interface size; sleep timer; keyboard shortcuts; system tray and close to tray; Discord status;
-on Linux, media keys, lock screen controls and desktop widgets (MPRIS).
+On the computer:
+
+- One search for YouTube, radio stations and your own songs, with your recent searches.
+- A queue panel next to every page: drag to reorder, remove, clear.
+- Sort any song list by title, artist or length, and add what you see to a playlist.
+- Skips the parts of music videos that aren't music (intros, skits, outros), as marked on
+  [SponsorBlock](https://sponsor.ajay.app).
+- Crossfade and playback speed (pitch kept).
+- Picks up long mixes and sets where you left off; lyrics timing nudge; aura,
+  blurred cover or solid backgrounds; color moods; interface size; sleep timer; keyboard
+  shortcuts; system tray and close to tray; Discord status; on Linux, media keys, lock screen controls and desktop widgets (MPRIS).
 
 On the phone: notification, lock screen and headphone controls; lyrics take the cover's place
 on their own.
@@ -137,8 +146,12 @@ on their own.
 | <kbd>←</kbd> <kbd>→</kbd> | Back or forward 5 seconds |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Volume |
 | <kbd>N</kbd> / <kbd>P</kbd> | Next / previous |
-| <kbd>L</kbd> | Lyrics |
 | <kbd>F</kbd> | Favorite the current song |
+| <kbd>L</kbd> | Lyrics |
+| <kbd>Q</kbd> | Queue |
+| <kbd>Ctrl</kbd> <kbd>K</kbd> or <kbd>/</kbd> | Search |
+| <kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd> | Back or forward a page (mouse side buttons too) |
+| <kbd>?</kbd> | All shortcuts |
 
 </details>
 

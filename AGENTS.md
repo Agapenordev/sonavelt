@@ -107,8 +107,13 @@ The look is deliberate. Keep it.
   hard-code a second accent.
 - Icons are Phosphor (`egui_phosphor::regular`), 16 to 19 px, colored with a text color. No emoji
   anywhere in the interface.
-- Fonts: Instrument Serif (`serif()`) for big titles and lyrics, Bricolage Grotesque for the
-  interface (`semibold()` for emphasis), DM Mono (`FontId::monospace`) for times and counts.
+- Fonts: Bricolage Grotesque for the interface, with `semibold()` for page and section titles;
+  Instrument Serif (`serif()`) only for the logo, the Now playing title and lyrics; DM Mono
+  (`FontId::monospace`) for times and counts.
+- Layout: sidebar (places, then Your library), the page with its top bar (back, forward, search,
+  Settings), and the queue panel, in one flat window: the sidebar and queue are a darker tint
+  with a hairline edge, the player is a full-width strip. No floating boxes around regions.
+  Collection pages open with `cover_header`; song lists get the sortable `column_header`.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
 - Copy is plain and short: sentence case, no exclamation marks, no trailing period on labels,
   buttons and headings. Say what happens ("Pausing in 30 min"), not how great it is.

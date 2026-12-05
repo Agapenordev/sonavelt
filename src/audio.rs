@@ -38,8 +38,10 @@ pub struct Engine {
     input: Option<String>,
     active: bool,
     offset: f64,
-    /// ffmpeg audio filter (EQ, loudness), applied from the next play or seek.
+    /// ffmpeg audio filter (EQ, loudness, speed), applied from the next play or seek.
     pub filter: Option<String>,
+    /// The speed `filter` plays at: one second of output is this many seconds of the song.
+    pub speed: f64,
 }
 
 impl Engine {
@@ -59,7 +61,17 @@ impl Engine {
             _ => build::<f32>(&device, &config, shared.clone()),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { shared, _stream: stream, rate: config.sample_rate, channels: config.channels, input: None, active: false, offset: 0.0, filter: None })
+        Ok(Self {
+            shared,
+            _stream: stream,
+            rate: config.sample_rate,
+            channels: config.channels,
+            input: None,
+            active: false,
+            offset: 0.0,
+            filter: None,
+            speed: 1.0,
+        })
     }
 
     /// Start playing `input` (path or URL) from `seek` seconds.
@@ -99,9 +111,12 @@ impl Engine {
         self.active = false;
     }
 
+    /// Restart at `t`, still paused if it was.
     pub fn seek(&mut self, t: f64) {
         if let Some(input) = self.input.clone() {
+            let paused = self.paused();
             self.play(&input, t.max(0.0));
+            self.set_paused(paused);
         }
     }
 
@@ -121,7 +136,7 @@ impl Engine {
         self.input.is_some()
     }
     pub fn position(&self) -> f64 {
-        self.offset + self.shared.frames_played.load(Relaxed) as f64 / self.rate as f64
+        self.offset + self.shared.frames_played.load(Relaxed) as f64 / self.rate as f64 * self.speed
     }
     pub fn duration(&self) -> Option<f64> {
         let ms = self.shared.duration_ms.load(Relaxed);
