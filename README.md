@@ -38,16 +38,16 @@ On Windows, Linux and Android. Free, no account, no ads.
 
 <table>
 <tr>
-<td width="70%"><img src="docs/lyrics.png" alt="Now playing on a computer with time-synced lyrics next to the cover"></td>
-<td><img src="site/img/android-lyrics.webp" alt="Now playing on a phone, with synced lyrics above the controls"></td>
+<td width="50%"><img src="docs/lyrics.png" alt="Now playing with time-synced lyrics next to the cover, the current line lit"></td>
+<td width="50%"><img src="docs/now-playing.png" alt="A radio station playing, the window in the station's green, with the song on air and a live spectrum"></td>
 </tr>
 <tr>
-<td><img src="docs/radio.png" alt="Radio page on a computer: Our picks, Most loved and a genres menu above a grid of station logos"></td>
-<td><img src="site/img/android-radio.webp" alt="Radio page on a phone: genre chips and station logos"></td>
+<td><img src="docs/playlist.png" alt="A playlist in its cover's colors: a collage of four covers, the name in large type, round Play, Shuffle, Download and Add buttons above the songs"></td>
+<td><img src="docs/radio.png" alt="Radio's Our picks: station logos, the ones like the stations you play tagged For you"></td>
 </tr>
 <tr>
-<td><img src="docs/now-playing.png" alt="A radio station playing, with the song on air and a live spectrum of the music"></td>
-<td><img src="site/img/android-home.webp" alt="Home on a phone: quick tiles, stations to try and recently played songs"></td>
+<td><img src="docs/search.png" alt="Search: recent searches beside the songs you played last"></td>
+<td><img src="docs/genres.png" alt="Radio's genres menu: fourteen genres in two columns split by a line"></td>
 </tr>
 </table>
 
