@@ -1,4 +1,4 @@
-//! Audio engine: ffmpeg decodes any input (file, radio stream, piped YouTube download) to raw f32 PCM,
+//! Audio engine: ffmpeg decodes any input (file, radio stream, YouTube stream) to raw f32 PCM,
 //! a reader thread buffers it, and a cpal callback plays it and reports per-channel levels for the meters.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -22,26 +22,48 @@ struct Shared {
     volume: AtomicU32,
     frames_played: AtomicU64,
     reader_done: AtomicBool,
-    generation: AtomicU64,
+    cancelled: AtomicBool,
     duration_ms: AtomicU64,
     error: Mutex<Option<String>>,
     /// The last `SCOPE` samples played, mixed to mono.
     scope: Mutex<VecDeque<f32>>,
 }
 
+#[derive(Clone)]
+pub enum Input {
+    FileOrUrl(String),
+    YouTube(String, crate::sources::Address),
+}
+
+struct Prepared {
+    id: String,
+    at: f64,
+    filter: Option<String>,
+    shared: Arc<Shared>,
+    since: std::time::Instant,
+}
+
 pub struct Engine {
     shared: Arc<Shared>,
+    output: Arc<Mutex<Arc<Shared>>>,
+    prepared: Option<Prepared>,
     _stream: cpal::Stream,
     rate: u32,
     channels: u16,
-    /// Seekable source (file or URL); `None` for piped streams.
-    input: Option<String>,
+    input: Option<Input>,
     active: bool,
     offset: f64,
     /// ffmpeg audio filter (EQ, loudness, speed), applied from the next play or seek.
     pub filter: Option<String>,
     /// The speed `filter` plays at: one second of output is this many seconds of the song.
     pub speed: f64,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+        self.cancel_prepared();
+    }
 }
 
 impl Engine {
@@ -54,15 +76,18 @@ impl Engine {
         shared.volume.store(0.7f32.to_bits(), Relaxed);
         // reserved up front so the audio callback never allocates
         shared.scope.lock().unwrap().reserve(SCOPE + 1);
+        let output = Arc::new(Mutex::new(shared.clone()));
         let stream = match format {
-            cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &config, shared.clone()),
-            _ => build::<f32>(&device, &config, shared.clone()),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &config, output.clone()),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &config, output.clone()),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &config, output.clone()),
+            _ => build::<f32>(&device, &config, output.clone()),
         }?;
         stream.play().map_err(|e| e.to_string())?;
         Ok(Self {
             shared,
+            output,
+            prepared: None,
             _stream: stream,
             rate: config.sample_rate,
             channels: config.channels,
@@ -76,47 +101,131 @@ impl Engine {
 
     /// Start playing `input` (path or URL) from `seek` seconds.
     pub fn play(&mut self, input: &str, seek: f64) {
-        self.input = Some(input.to_string());
-        self.start(Some(input.to_string()), None, seek);
+        self.start(Input::FileOrUrl(input.to_string()), seek);
     }
 
-    /// Play from a byte stream (not seekable); ffmpeg reads it on stdin.
-    pub fn play_reader(&mut self, pipe: Box<dyn Read + Send>) {
-        self.input = None;
-        self.start(None, Some(pipe), 0.0);
+    /// Keep at most one decoder ahead. Its two-second buffer has no audio device attached.
+    pub fn prepare(&mut self, id: &str, address: crate::sources::Address) {
+        self.prepare_at(id, address, 0.0);
     }
 
-    fn start(&mut self, input: Option<String>, pipe: Option<Box<dyn Read + Send>>, seek: f64) {
-        let sh = &self.shared;
-        let generation = sh.generation.fetch_add(1, Relaxed) + 1;
-        sh.buf.lock().unwrap().clear();
-        sh.reader_done.store(false, Relaxed);
-        sh.frames_played.store(0, Relaxed);
-        sh.paused.store(false, Relaxed);
-        *sh.error.lock().unwrap() = None;
-        if seek == 0.0 {
-            sh.duration_ms.store(0, Relaxed);
+    pub fn prepare_seek(&mut self, at: f64) {
+        if let Some(Input::YouTube(id, address)) = self.input.clone()
+            && !address.resolving()
+            && !address.failed()
+            && (at - self.position()).abs() > 1.0
+        {
+            self.prepare_at(&id, address, at);
         }
+    }
+
+    fn prepare_at(&mut self, id: &str, address: crate::sources::Address, at: f64) {
+        if self.prepared.as_ref().is_some_and(|p| p.id == id && p.at == at && p.filter == self.filter) {
+            return;
+        }
+        self.cancel_prepared();
+        let shared = self.decode(Input::YouTube(id.to_owned(), address), at);
+        self.prepared = Some(Prepared { id: id.into(), at, filter: self.filter.clone(), shared, since: std::time::Instant::now() });
+    }
+
+    /// Crossfading opens a second device stream for the incoming song.
+    pub fn take_prepared(&mut self, old: &mut Self) {
+        if (self.rate, self.channels) == (old.rate, old.channels) {
+            self.prepared = old.prepared.take();
+        }
+    }
+
+    fn cancel_prepared(&mut self) {
+        if let Some(p) = self.prepared.take() {
+            p.shared.cancelled.store(true, Relaxed);
+        }
+    }
+
+    pub fn expire_prepared(&mut self) {
+        if self.prepared.as_ref().is_some_and(|p| p.since.elapsed().as_secs() > 45) {
+            self.cancel_prepared();
+        }
+    }
+
+    pub fn start(&mut self, input: Input, seek: f64) {
+        self.start_at(input, seek, false);
+    }
+
+    fn start_at(&mut self, input: Input, seek: f64, paused: bool) {
+        let ready = self.prepared.take_if(|p| {
+            seek == p.at && p.filter == self.filter && matches!(&input, Input::YouTube(id, _) if *id == p.id) && p.shared.error.lock().unwrap().is_none()
+        });
+        self.cancel_prepared();
+        let next = ready.map_or_else(|| self.decode(input.clone(), seek), |p| p.shared);
+        next.paused.store(paused, Relaxed);
+        next.volume.store(self.shared.volume.load(Relaxed), Relaxed);
+        self.shared.cancelled.store(true, Relaxed);
+        self.shared = next;
+        *self.output.lock().unwrap() = self.shared.clone();
+        self.input = Some(input);
         self.active = true;
         self.offset = seek;
-        let (sh, rate, ch) = (sh.clone(), self.rate, self.channels);
+    }
+
+    fn decode(&self, input: Input, seek: f64) -> Arc<Shared> {
+        let shared = Arc::new(Shared::default());
+        shared.scope.lock().unwrap().reserve(SCOPE + 1);
+        let (sh, rate, ch) = (shared.clone(), self.rate, self.channels);
         let filter = self.filter.clone();
-        thread::spawn(move || reader(sh, generation, input, pipe, seek, rate, ch, filter));
+        thread::spawn(move || {
+            let play = |path: &str, pipe| reader(&sh, path, pipe, seek, rate, ch, filter.as_deref());
+            let result = match input {
+                Input::FileOrUrl(path) => play(&path, None),
+                Input::YouTube(id, address) => {
+                    if crate::sources::play_stream(&id, &address, |url| play(url, None).is_ok(), || sh.cancelled.load(Relaxed)) {
+                        Ok(())
+                    } else if !sh.cancelled.load(Relaxed) {
+                        crate::sources::youtube_pipe(&id).and_then(|mut child| {
+                            let result = play("pipe:0", child.stdout.take());
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            result
+                        })
+                    } else {
+                        return;
+                    }
+                }
+            };
+            if let Err(e) = result {
+                *sh.error.lock().unwrap() = Some(e);
+            }
+            sh.reader_done.store(true, Relaxed);
+        });
+        shared
     }
 
     pub fn stop(&mut self) {
-        self.shared.generation.fetch_add(1, Relaxed);
+        self.shared.cancelled.store(true, Relaxed);
         self.shared.buf.lock().unwrap().clear();
         self.input = None;
         self.active = false;
     }
 
-    /// Restart at `t`, still paused if it was.
     pub fn seek(&mut self, t: f64) {
+        // Discard already decoded samples without counting them as listening time.
+        let mut buf = self.shared.buf.lock().unwrap();
+        let delta = t - self.position();
+        if let Some(samples) = buffered_skip(delta, self.speed, self.rate, self.channels, buf.len()) {
+            buf.drain(..samples);
+            self.offset += delta;
+            return;
+        }
+        drop(buf);
+        self.restart(t);
+    }
+
+    /// Sound changes must always restart the decoder, even inside the buffer.
+    pub fn restart(&mut self, t: f64) {
         if let Some(input) = self.input.clone() {
             let paused = self.paused();
-            self.play(&input, t.max(0.0));
-            self.set_paused(paused);
+            let duration = self.shared.duration_ms.load(Relaxed);
+            self.start_at(input, t.max(0.0), paused);
+            let _ = self.shared.duration_ms.compare_exchange(0, duration, Relaxed, Relaxed);
         }
     }
 
@@ -132,11 +241,11 @@ impl Engine {
     pub fn active(&self) -> bool {
         self.active
     }
-    pub fn seekable(&self) -> bool {
-        self.input.is_some()
+    pub fn elapsed_audio(&self) -> f64 {
+        self.shared.frames_played.load(Relaxed) as f64 / self.rate as f64
     }
     pub fn position(&self) -> f64 {
-        self.offset + self.shared.frames_played.load(Relaxed) as f64 / self.rate as f64 * self.speed
+        self.offset + self.elapsed_audio() * self.speed
     }
     pub fn duration(&self) -> Option<f64> {
         let ms = self.shared.duration_ms.load(Relaxed);
@@ -159,13 +268,24 @@ impl Engine {
     }
 }
 
-fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, sh: Arc<Shared>) -> Result<cpal::Stream, String> {
+fn buffered_skip(delta: f64, speed: f64, rate: u32, channels: u16, available: usize) -> Option<usize> {
+    let frames = (delta * rate as f64 / speed).round() as usize;
+    let count = frames.saturating_mul(channels as usize);
+    (frames > 0 && count < available).then_some(count)
+}
+
+fn build<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    output: Arc<Mutex<Arc<Shared>>>,
+) -> Result<cpal::Stream, String> {
     let ch = config.channels as usize;
     device
         .build_output_stream::<T, _, _>(
             *config,
             move |out: &mut [T], _| {
-                let paused = sh.paused.load(Relaxed);
+                let sh = output.lock().unwrap();
+                let paused = sh.paused.load(Relaxed) || sh.cancelled.load(Relaxed);
                 let vol = f32::from_bits(sh.volume.load(Relaxed));
                 let mut buf = sh.buf.lock().unwrap();
                 let mut frames = 0;
@@ -200,38 +320,35 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal:
         .map_err(|e| e.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reader(sh: Arc<Shared>, generation: u64, input: Option<String>, pipe: Option<Box<dyn Read + Send>>, seek: f64, rate: u32, ch: u16, filter: Option<String>) {
-    let input = input.unwrap_or_else(|| "pipe:0".into());
+fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>, seek: f64, rate: u32, ch: u16, filter: Option<&str>) -> Result<(), String> {
     let mut cmd = crate::sources::tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "info"]);
     if input.starts_with("http") {
         // some stations and CDNs refuse ffmpeg's default "Lavf" agent with 403
         cmd.args(["-user_agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1"]);
-        cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+        if input.contains(".googlevideo.com/") {
+            cmd.args(["-rw_timeout", "4000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
+        } else {
+            cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+        }
     }
-    if seek > 0.0 {
+    if pipe.is_some() || input.contains(".googlevideo.com/") {
+        cmd.args(["-probesize", "32768", "-analyzeduration", "100000"]);
+    }
+    if seek > 0.0 && pipe.is_none() {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     }
-    cmd.args(["-i", &input, "-vn"]);
-    if let Some(f) = &filter {
+    cmd.args(["-i", input, "-vn"]);
+    // A pipe can only seek by decoding up to the requested point.
+    if seek > 0.0 && pipe.is_some() {
+        cmd.args(["-ss", &format!("{seek:.2}")]);
+    }
+    if let Some(f) = filter {
         cmd.args(["-af", f]);
     }
     cmd.args(["-f", "f32le", "-ac", &ch.to_string(), "-ar", &rate.to_string(), "pipe:1"]);
-    let stdin = if pipe.is_some() { Stdio::piped() } else { Stdio::null() };
-    let mut child = match cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            *sh.error.lock().unwrap() = Some(format!("can't start ffmpeg: {e}"));
-            sh.reader_done.store(true, Relaxed);
-            return;
-        }
-    };
-
-    if let (Some(mut pipe), Some(mut stdin)) = (pipe, child.stdin.take()) {
-        // ends by itself when ffmpeg is killed (broken pipe), which drops and stops the source
-        thread::spawn(move || std::io::copy(&mut pipe, &mut stdin));
-    }
+    let stdin = pipe.map_or_else(Stdio::null, Stdio::from);
+    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("can't start ffmpeg: {e}"))?;
 
     // ffmpeg's stderr carries the duration ("Duration: 00:03:21.05") and the last error line.
     let last_err = Arc::new(Mutex::new(String::new()));
@@ -240,7 +357,6 @@ fn reader(sh: Arc<Shared>, generation: u64, input: Option<String>, pipe: Option<
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
                 && let Some(secs) = parse_hms(d)
-                && sh2.generation.load(Relaxed) == generation
             {
                 sh2.duration_ms.store((secs * 1000.0) as u64, Relaxed);
             }
@@ -252,14 +368,16 @@ fn reader(sh: Arc<Shared>, generation: u64, input: Option<String>, pipe: Option<
     let mut bytes = [0u8; 16384];
     let mut carry = Vec::new();
     let mut total = 0usize;
-    let high_water = rate as usize * ch as usize * 2; // buffer ~2s ahead
+    let samples_per_second = rate as usize * ch as usize;
     loop {
-        if sh.generation.load(Relaxed) != generation {
+        if sh.cancelled.load(Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            return;
+            return Ok(());
         }
-        if sh.buf.lock().unwrap().len() > high_water {
+        // Keep speculative playback small. Once playing, allow a five-second skip locally.
+        let ahead = if sh.frames_played.load(Relaxed) == 0 { 2 } else { 8 };
+        if sh.buf.lock().unwrap().len() > samples_per_second * ahead {
             thread::sleep(Duration::from_millis(20));
             continue;
         }
@@ -271,19 +389,15 @@ fn reader(sh: Arc<Shared>, generation: u64, input: Option<String>, pipe: Option<
         carry.extend_from_slice(&bytes[..n]);
         let whole = carry.len() / 4 * 4;
         let samples = carry[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        if sh.generation.load(Relaxed) == generation {
-            sh.buf.lock().unwrap().extend(samples);
-        }
+        sh.buf.lock().unwrap().extend(samples);
         carry.drain(..whole);
     }
     let _ = child.wait();
-    if sh.generation.load(Relaxed) == generation {
-        if total == 0 {
-            let msg = last_err.lock().unwrap().clone();
-            *sh.error.lock().unwrap() = Some(if msg.is_empty() { "playback failed".into() } else { msg });
-        }
-        sh.reader_done.store(true, Relaxed);
+    if total == 0 {
+        let msg = last_err.lock().unwrap().clone();
+        return Err(if msg.is_empty() { "playback failed".into() } else { msg });
     }
+    Ok(())
 }
 
 fn parse_hms(s: &str) -> Option<f64> {
@@ -295,26 +409,49 @@ fn parse_hms(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn buffered_seeks_skip_only_complete_available_frames() {
+        assert_eq!(super::buffered_skip(5.0, 1.0, 48000, 2, 600000), Some(480000));
+        assert_eq!(super::buffered_skip(5.0, 1.25, 48000, 2, 600000), Some(384000));
+        assert_eq!(super::buffered_skip(5.0, 1.0, 48000, 2, 480000), None);
+        assert_eq!(super::buffered_skip(-5.0, 1.0, 48000, 2, 600000), None);
+    }
+
+    #[test]
     fn parses_ffmpeg_duration() {
         assert_eq!(super::parse_hms("00:03:21.50"), Some(201.5));
         assert_eq!(super::parse_hms("N/A"), None);
     }
 
-    // Needs a sound device and a cached YouTube file; run with `cargo test -- --ignored`.
+    // Sound device + ffmpeg; run with `cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn engine_plays_and_seeks() {
-        let dir = dirs::cache_dir().unwrap().join("sonavelt/youtube");
-        let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        let file = std::env::temp_dir().join(format!("sonavelt-{}.wav", std::process::id()));
+        assert!(crate::sources::tool("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=110", "-y"]).arg(&file).status().unwrap().success());
         let mut e = super::Engine::new().unwrap();
         e.set_volume(0.0);
+        let start = std::time::Instant::now();
         e.play(file.to_str().unwrap(), 0.0);
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        while e.position() < 0.05 {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        eprintln!("first local audio after {:?}", start.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(700));
         assert!(e.position() > 0.5, "position {}", e.position());
         assert!(e.duration().is_some_and(|d| d > 60.0));
         assert!(e.levels()[0] > 0.0);
+        e.set_paused(true);
+        let heard = e.elapsed_audio();
+        e.seek(e.position() + 5.0);
+        assert!(e.paused());
+        assert_eq!(e.elapsed_audio(), heard);
         e.seek(100.0);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(e.position(), 100.0);
+        e.set_paused(false);
         std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = std::fs::remove_file(file);
         assert!(e.position() > 100.2 && !e.ended(), "position {}", e.position());
     }
 }
@@ -324,44 +461,59 @@ mod stream_tests {
     // Network + sound device; run with `cargo test -- --ignored stream`.
     #[test]
     #[ignore]
-    fn youtube_stream_starts_fast_and_lands_in_cache() {
-        let id = "kJQP7kiw5Fk";
-        let cache = dirs::cache_dir().unwrap().join("sonavelt/youtube");
-        for f in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            if f.file_name().to_string_lossy().starts_with(id) {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
-        let mut e = super::Engine::new().unwrap();
-        e.set_volume(0.0);
-        let t0 = std::time::Instant::now();
-        e.play_reader(crate::sources::youtube_stream(id).unwrap());
-        while e.position() < 0.05 {
-            assert!(t0.elapsed().as_secs() < 20, "no audio after 20s");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        eprintln!("first audio after {:?}", t0.elapsed());
-        while crate::sources::youtube_cached(id).is_none() {
-            assert!(t0.elapsed().as_secs() < 90, "download never finished");
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        eprintln!("cached after {:?}", t0.elapsed());
+    fn youtube_stream_starts_without_saving_audio() {
+        check_stream(false);
     }
 
     #[test]
     #[ignore]
-    fn youtube_stream_from_a_looked_up_address_starts_at_once() {
-        let (_, url) = crate::sources::youtube_urls(&["kJQP7kiw5Fk".into()]).pop().expect("no address");
+    fn youtube_stream_from_prepared_audio_starts_at_once() {
+        check_stream(true);
+    }
+
+    fn check_stream(warm: bool) {
+        let id = "kJQP7kiw5Fk";
+        let address = crate::sources::Address::default();
         let mut e = super::Engine::new().unwrap();
         e.set_volume(0.0);
-        let t0 = std::time::Instant::now();
-        e.play(&url, 0.0);
-        while e.position() < 0.05 {
-            assert!(t0.elapsed().as_secs() < 20, "no audio after 20s");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        e.filter = crate::library::Settings::default().audio_filter(true);
+        if warm {
+            let start = std::time::Instant::now();
+            e.prepare(id, address.clone());
+            let prepared = &e.prepared.as_ref().unwrap().shared;
+            while prepared.buf.lock().unwrap().is_empty() {
+                assert!(start.elapsed().as_secs() < 35 && prepared.error.lock().unwrap().is_none(), "preparation failed");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            eprintln!("prepared after {:?}", start.elapsed());
+            assert!(!e.active());
         }
-        eprintln!("first audio after {:?} from a looked-up address", t0.elapsed());
-        assert!(t0.elapsed().as_secs_f64() < 1.5);
-        assert!(e.seekable());
+        let t0 = std::time::Instant::now();
+        e.start(super::Input::YouTube(id.into(), address.clone()), 0.0);
+        while e.position() < 0.05 {
+            assert!(e.take_error().is_none(), "stream could not start");
+            assert!(t0.elapsed().as_secs() < 20, "no audio after 20s");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        eprintln!("first audio after {:?}, warm={warm}", t0.elapsed());
+        if warm {
+            assert!(t0.elapsed().as_secs_f64() < 0.5);
+        }
+        eprintln!("direct audio formats: {}", crate::sources::youtube_urls(id, &address).len());
+        for target in [110.0, 32.0, 150.0] {
+            if target == 150.0 {
+                e.prepare_seek(target);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            let start = std::time::Instant::now();
+            e.seek(target);
+            while e.elapsed_audio() < 0.05 {
+                assert!(e.take_error().is_none(), "seek failed");
+                assert!(start.elapsed().as_secs() < 20, "no audio after seek");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(e.position() >= target + 0.05);
+            eprintln!("audio after seek to {target}s: {:?}", start.elapsed());
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Tracks and the persisted user library (favorites, playlists, play counts).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -58,8 +58,8 @@ impl Track {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub enum Background {
-    #[default]
     Aura,
+    #[default]
     BlurredCover,
     Solid,
 }
@@ -82,6 +82,278 @@ pub enum Eq {
     Bass,
     Vocal,
     Bright,
+    Custom,
+}
+
+pub const EQ_FREQS: [(f32, &str); 5] = [(60.0, "60 Hz"), (230.0, "230 Hz"), (910.0, "910 Hz"), (3600.0, "3.6 kHz"), (14000.0, "14 kHz")];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Binding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl Binding {
+    pub fn plain(key: &str) -> Self {
+        Self { ctrl: false, alt: false, shift: false, key: key.to_owned() }
+    }
+
+    pub fn with_ctrl(key: &str) -> Self {
+        Self { ctrl: true, alt: false, shift: false, key: key.to_owned() }
+    }
+
+    pub fn with_alt(key: &str) -> Self {
+        Self { ctrl: false, alt: true, shift: false, key: key.to_owned() }
+    }
+
+    pub fn has_mods(&self) -> bool {
+        self.ctrl || self.alt
+    }
+
+    pub fn matches_mods(&self, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.ctrl == ctrl && self.alt == alt && (self.key == "Questionmark" || self.shift == shift)
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.key == other.key && self.matches_mods(other.ctrl, other.alt, other.shift)
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift && self.key != "Questionmark" {
+            parts.push("Shift");
+        }
+        let key = match self.key.as_str() {
+            "Left" | "ArrowLeft" => "←",
+            "Right" | "ArrowRight" => "→",
+            "Up" | "ArrowUp" => "↑",
+            "Down" | "ArrowDown" => "↓",
+            "Questionmark" => "?",
+            "Exclamationmark" => "!",
+            "Slash" => "/",
+            "Backslash" => "\\",
+            "Comma" => ",",
+            "Period" => ".",
+            "Minus" => "-",
+            "Equals" => "=",
+            "Plus" => "+",
+            "Colon" => ":",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "Backtick" => "`",
+            "OpenBracket" => "[",
+            "CloseBracket" => "]",
+            "OpenCurlyBracket" => "{",
+            "CloseCurlyBracket" => "}",
+            "Pipe" => "|",
+            other => other,
+        };
+        parts.push(key);
+        parts.join(" ")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    PlayPause,
+    SeekBack,
+    SeekForward,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Next,
+    Prev,
+    Favorite,
+    Lyrics,
+    Queue,
+    Search,
+    PageBack,
+    PageForward,
+    Help,
+}
+
+impl Action {
+    pub const ALL: [Self; 15] = [
+        Self::PlayPause,
+        Self::SeekBack,
+        Self::SeekForward,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::Mute,
+        Self::Next,
+        Self::Prev,
+        Self::Favorite,
+        Self::Lyrics,
+        Self::Queue,
+        Self::Search,
+        Self::PageBack,
+        Self::PageForward,
+        Self::Help,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlayPause => "Play or pause",
+            Self::SeekBack => "Back 5 seconds",
+            Self::SeekForward => "Forward 5 seconds",
+            Self::VolumeUp => "Volume up",
+            Self::VolumeDown => "Volume down",
+            Self::Mute => "Mute or restore volume",
+            Self::Next => "Next",
+            Self::Prev => "Previous",
+            Self::Favorite => "Favorite the current song",
+            Self::Lyrics => "Lyrics",
+            Self::Queue => "Queue",
+            Self::Search => "Search",
+            Self::PageBack => "Back a page",
+            Self::PageForward => "Forward a page",
+            Self::Help => "These shortcuts",
+        }
+    }
+
+    pub fn default_binding(self) -> Binding {
+        match self {
+            Self::PlayPause => Binding::plain("Space"),
+            Self::SeekBack => Binding::plain("Left"),
+            Self::SeekForward => Binding::plain("Right"),
+            Self::VolumeUp => Binding::plain("Up"),
+            Self::VolumeDown => Binding::plain("Down"),
+            Self::Mute => Binding::plain("M"),
+            Self::Next => Binding::plain("N"),
+            Self::Prev => Binding::plain("P"),
+            Self::Favorite => Binding::plain("F"),
+            Self::Lyrics => Binding::plain("L"),
+            Self::Queue => Binding::plain("Q"),
+            Self::Search => Binding::with_ctrl("K"),
+            Self::PageBack => Binding::with_alt("Left"),
+            Self::PageForward => Binding::with_alt("Right"),
+            Self::Help => Binding::plain("Questionmark"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Shortcuts {
+    pub play_pause: Option<Binding>,
+    pub seek_back: Option<Binding>,
+    pub seek_forward: Option<Binding>,
+    pub volume_up: Option<Binding>,
+    pub volume_down: Option<Binding>,
+    pub mute: Option<Binding>,
+    pub next: Option<Binding>,
+    pub prev: Option<Binding>,
+    pub favorite: Option<Binding>,
+    pub lyrics: Option<Binding>,
+    pub queue: Option<Binding>,
+    pub search: Option<Binding>,
+    pub page_back: Option<Binding>,
+    pub page_forward: Option<Binding>,
+    pub help: Option<Binding>,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            play_pause: Some(Action::PlayPause.default_binding()),
+            seek_back: Some(Action::SeekBack.default_binding()),
+            seek_forward: Some(Action::SeekForward.default_binding()),
+            volume_up: Some(Action::VolumeUp.default_binding()),
+            volume_down: Some(Action::VolumeDown.default_binding()),
+            mute: Some(Action::Mute.default_binding()),
+            next: Some(Action::Next.default_binding()),
+            prev: Some(Action::Prev.default_binding()),
+            favorite: Some(Action::Favorite.default_binding()),
+            lyrics: Some(Action::Lyrics.default_binding()),
+            queue: Some(Action::Queue.default_binding()),
+            search: Some(Action::Search.default_binding()),
+            page_back: Some(Action::PageBack.default_binding()),
+            page_forward: Some(Action::PageForward.default_binding()),
+            help: Some(Action::Help.default_binding()),
+        }
+    }
+}
+
+impl Shortcuts {
+    pub fn get(&self, action: Action) -> Option<&Binding> {
+        match action {
+            Action::PlayPause => self.play_pause.as_ref(),
+            Action::SeekBack => self.seek_back.as_ref(),
+            Action::SeekForward => self.seek_forward.as_ref(),
+            Action::VolumeUp => self.volume_up.as_ref(),
+            Action::VolumeDown => self.volume_down.as_ref(),
+            Action::Mute => self.mute.as_ref(),
+            Action::Next => self.next.as_ref(),
+            Action::Prev => self.prev.as_ref(),
+            Action::Favorite => self.favorite.as_ref(),
+            Action::Lyrics => self.lyrics.as_ref(),
+            Action::Queue => self.queue.as_ref(),
+            Action::Search => self.search.as_ref(),
+            Action::PageBack => self.page_back.as_ref(),
+            Action::PageForward => self.page_forward.as_ref(),
+            Action::Help => self.help.as_ref(),
+        }
+    }
+
+    pub fn get_mut(&mut self, action: Action) -> &mut Option<Binding> {
+        match action {
+            Action::PlayPause => &mut self.play_pause,
+            Action::SeekBack => &mut self.seek_back,
+            Action::SeekForward => &mut self.seek_forward,
+            Action::VolumeUp => &mut self.volume_up,
+            Action::VolumeDown => &mut self.volume_down,
+            Action::Mute => &mut self.mute,
+            Action::Next => &mut self.next,
+            Action::Prev => &mut self.prev,
+            Action::Favorite => &mut self.favorite,
+            Action::Lyrics => &mut self.lyrics,
+            Action::Queue => &mut self.queue,
+            Action::Search => &mut self.search,
+            Action::PageBack => &mut self.page_back,
+            Action::PageForward => &mut self.page_forward,
+            Action::Help => &mut self.help,
+        }
+    }
+
+    /// Assign a binding and clear any other action that already used it.
+    pub fn set(&mut self, action: Action, binding: Option<Binding>) -> Option<Action> {
+        let mut cleared = None;
+        if let Some(new_b) = &binding {
+            for other in Action::ALL {
+                if other != action && self.get(other).is_some_and(|b| b.is_same(new_b)) {
+                    *self.get_mut(other) = None;
+                    cleared = Some(other);
+                }
+            }
+        }
+        *self.get_mut(action) = binding;
+        cleared
+    }
+
+    pub fn reset(&mut self, action: Action) -> Option<Action> {
+        self.set(action, Some(action.default_binding()))
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn label(&self, action: Action) -> String {
+        self.get(action).map(Binding::label).unwrap_or_default()
+    }
+
+    pub fn uses_plain_key(&self, key: &str) -> bool {
+        Action::ALL.into_iter().any(|a| self.get(a).is_some_and(|b| !b.has_mods() && !b.shift && b.key == key))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -91,6 +363,9 @@ pub struct Settings {
     pub palette: Palette,
     pub brightness: f32,
     pub motion: bool,
+    pub search_motion: bool,
+    /// Random per install: the Radio page's picks differ from one person to the next. 0 until first used.
+    pub picks_seed: u64,
     pub beat: bool,
     pub ui_scale: f32,
     pub close_to_tray: bool,
@@ -99,12 +374,18 @@ pub struct Settings {
     /// Even out loudness between songs.
     pub level: bool,
     pub eq: Eq,
+    /// Five-band custom equalizer gains in dB (`-12..=12`), used when `eq == Eq::Custom`.
+    pub eq_bands: [f32; 5],
     /// Skip the parts of music videos that aren't music (SponsorBlock).
     pub skip_offtopic: bool,
     /// Playback speed, pitch kept (1.0 is normal).
     pub speed: f32,
     /// Seconds the end of a song overlaps the start of the next; 0 is off.
     pub crossfade: f32,
+    /// Custom keyboard shortcuts.
+    pub shortcuts: Shortcuts,
+    /// Minutes between new sets of songs suggested under a playlist; 0 keeps the first set.
+    pub suggest_every: f32,
 }
 
 impl Settings {
@@ -112,15 +393,25 @@ impl Settings {
     pub fn audio_filter(&self, speed: bool) -> Option<String> {
         let eq = match self.eq {
             Eq::Off => None,
-            Eq::Bass => Some("bass=g=6:f=110"),
-            Eq::Vocal => Some("equalizer=f=250:t=q:w=1:g=-3,equalizer=f=3000:t=q:w=1:g=4"),
-            Eq::Bright => Some("treble=g=5:f=6000"),
+            Eq::Bass => Some("bass=g=6:f=110".to_string()),
+            Eq::Vocal => Some("equalizer=f=250:t=q:w=1:g=-3,equalizer=f=3000:t=q:w=1:g=4".to_string()),
+            Eq::Bright => Some("treble=g=5:f=6000".to_string()),
+            Eq::Custom => {
+                let filters: Vec<String> = self
+                    .eq_bands
+                    .iter()
+                    .zip(EQ_FREQS)
+                    .filter(|(g, _)| g.abs() >= 0.1)
+                    .map(|(g, (f, _))| format!("equalizer=f={f:.0}:t=q:w=1.4:g={:.1}", g.clamp(-12.0, 12.0)))
+                    .collect();
+                (!filters.is_empty()).then(|| filters.join(","))
+            }
         };
         // dynaudnorm adapts as it plays, so it works on live streams too, unlike two-pass loudnorm
-        let level = self.level.then_some("dynaudnorm=f=200:g=15".to_string());
+        let level = self.level.then_some("dynaudnorm=f=100:g=5".to_string());
         // atempo keeps the pitch
         let tempo = (speed && self.speed != 1.0).then(|| format!("atempo={}", self.speed.clamp(0.5, 2.0)));
-        let chain: Vec<String> = [eq.map(String::from), level, tempo].into_iter().flatten().collect();
+        let chain: Vec<String> = [eq, level, tempo].into_iter().flatten().collect();
         (!chain.is_empty()).then(|| chain.join(","))
     }
 }
@@ -128,19 +419,24 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            background: Background::Aura,
+            background: Background::default(),
             palette: Palette::Artwork,
             brightness: 0.55,
             motion: true,
-            beat: true,
+            search_motion: true,
+            picks_seed: 0,
+            beat: false,
             ui_scale: 1.0,
             close_to_tray: true,
             discord: false,
             level: true,
             eq: Eq::Off,
+            eq_bands: [0.0; 5],
             skip_offtopic: true,
             speed: 1.0,
             crossfade: 0.0,
+            shortcuts: Shortcuts::default(),
+            suggest_every: 15.0,
         }
     }
 }
@@ -148,19 +444,23 @@ impl Default for Settings {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
+    pub setup_pending: bool,
     pub settings: Settings,
     pub music_dir: String,
     pub favorites: Vec<Track>,
+    pub downloads: Vec<Track>,
     pub playlists: BTreeMap<String, Vec<Track>>,
+    pub pinned: BTreeSet<String>,
     pub plays: HashMap<String, u32>,
     pub recent: Vec<Track>,
     pub volume: f32,
+    pub unmuted_volume: f32,
     pub feedback: Feedback,
     /// Seconds actually listened, per song or station: the strongest taste signal.
     pub listened: HashMap<String, f64>,
     /// Songs your stations played while you listened, newest first: (station key, "Artist - Song").
     pub radio_songs: Vec<(String, String)>,
-    /// Per song: seconds to show synced lyrics later (negative: earlier).
+    /// Retained for libraries from versions with manual lyric adjustments.
     pub lyric_offsets: HashMap<String, f64>,
     /// Where the last song (`recent[0]`) was when Sonavelt quit, in seconds.
     pub resume: f64,
@@ -168,6 +468,9 @@ pub struct Library {
     pub positions: HashMap<String, f64>,
     /// What you searched for lately, newest first.
     pub searches: Vec<String>,
+    /// Queue preserved across restarts, with `qpos` pointing at the current entry.
+    pub queue: Vec<Track>,
+    pub qpos: usize,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -210,17 +513,23 @@ impl Default for Library {
             settings: Settings::default(),
             music_dir,
             favorites: vec![],
+            downloads: vec![],
             playlists: BTreeMap::new(),
+            pinned: BTreeSet::new(),
             plays: HashMap::new(),
             recent: vec![],
             volume: 0.7,
+            unmuted_volume: 0.7,
             feedback: Feedback::default(),
             listened: HashMap::new(),
             radio_songs: vec![],
             lyric_offsets: HashMap::new(),
             resume: 0.0,
             positions: HashMap::new(),
+            setup_pending: false,
             searches: vec![],
+            queue: vec![],
+            qpos: 0,
         }
     }
 }
@@ -241,7 +550,11 @@ pub fn migrate_from_rustwave() {
 
 impl Library {
     pub fn load() -> Self {
-        let mut lib: Self = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let file = path();
+        if matches!(file.try_exists(), Ok(false)) {
+            return Self { setup_pending: true, ..Self::default() };
+        }
+        let mut lib: Self = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
         for t in lists.flatten() {
             t.title = plain_text(&t.title);
@@ -257,6 +570,64 @@ impl Library {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap()).is_ok() {
             let _ = std::fs::rename(tmp, p);
+        }
+    }
+
+    pub fn playlist_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.playlists.keys().cloned().collect();
+        names.sort_by_key(|name| !self.pinned.contains(name));
+        names
+    }
+
+    pub fn backup_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, data).map_err(|e| e.to_string())
+    }
+
+    pub fn restore_from(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut lib: Self = serde_json::from_str(&text).map_err(|e| format!("Invalid backup file: {e}"))?;
+        let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
+        for t in lists.flatten() {
+            t.title = plain_text(&t.title);
+            t.artist = plain_text(t.artist.trim_start_matches("· "));
+        }
+        Ok(lib)
+    }
+
+    pub fn rename_playlist(&mut self, from: &str, to: &str) -> Option<String> {
+        let name = to.trim();
+        if name.is_empty() || name == from || self.playlists.contains_key(name) {
+            return None;
+        }
+        let tracks = self.playlists.remove(from)?;
+        self.playlists.insert(name.to_owned(), tracks);
+        if self.pinned.remove(from) {
+            self.pinned.insert(name.to_owned());
+        }
+        Some(name.to_owned())
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.volume > 0.0 {
+            self.unmuted_volume = self.volume;
+            self.volume = 0.0;
+        } else {
+            self.volume = self.unmuted_volume;
+        }
+    }
+
+    pub fn download_path(&self, t: &Track) -> Option<PathBuf> {
+        let Source::YouTube(id) = &t.source else { return None };
+        self.downloads.iter().any(|d| d.source == t.source).then(|| crate::sources::offline_path(id))?
+    }
+
+    /// Whether a song plays without a connection: your files and downloaded songs.
+    pub fn offline_ok(&self, t: &Track) -> bool {
+        match &t.source {
+            Source::Local(_) => true,
+            Source::YouTube(_) => self.downloads.iter().any(|d| d.source == t.source),
+            Source::Radio(_) => false,
         }
     }
 
@@ -336,14 +707,14 @@ impl Library {
     }
 }
 
-/// Put a search first in the list, each once, at most 8; links aren't worth keeping. True if the list changed.
+/// Keep distinct searches newest first, excluding pasted links.
 fn remember_search(list: &mut Vec<String>, q: &str) -> bool {
-    if q.starts_with("http") {
+    let q = q.trim();
+    if q.is_empty() || q.starts_with("http") || list.first().is_some_and(|first| first == q) {
         return false;
     }
     list.retain(|s| !s.eq_ignore_ascii_case(q));
     list.insert(0, q.to_string());
-    list.truncate(8);
     true
 }
 
@@ -388,9 +759,115 @@ pub fn to_m3u(tracks: &[Track]) -> String {
     out
 }
 
+/// Parse an M3U/M3U8 playlist into tracks (local paths, YouTube links, or radio streams).
+pub fn from_m3u(text: &str) -> Vec<Track> {
+    let mut out = Vec::new();
+    let mut pending: Option<(String, String, Option<f64>)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(info) = line.strip_prefix("#EXTINF:") {
+            let (dur_s, rest) = info.split_once(',').unwrap_or((info, ""));
+            let dur = dur_s.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
+            let (artist, title) =
+                rest.split_once(" - ").map(|(a, t)| (a.trim().to_owned(), t.trim().to_owned())).unwrap_or_else(|| (String::new(), rest.trim().to_owned()));
+            pending = Some((title, artist, dur));
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let source = if let Some(id) = youtube_id_from_url(line) {
+            Source::YouTube(id.to_owned())
+        } else if line.starts_with("http://") || line.starts_with("https://") {
+            Source::Radio(line.to_owned())
+        } else {
+            Source::Local(PathBuf::from(line))
+        };
+        let fallback_title = match &source {
+            Source::Local(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| line.to_owned()),
+            _ => line.to_owned(),
+        };
+        let (title, artist, duration) = pending.take().unwrap_or((fallback_title, String::new(), None));
+        let title = if title.is_empty() { line.to_owned() } else { title };
+        out.push(Track { title, artist, source, duration, art: None });
+    }
+    out
+}
+
+fn youtube_id_from_url(url: &str) -> Option<&str> {
+    let id =
+        url.split_once("youtu.be/").map(|(_, s)| s).or_else(|| url.split_once("v=").map(|(_, s)| s)).or_else(|| url.split_once("/shorts/").map(|(_, s)| s))?;
+    let id = id.split(['&', '?', '#', '/']).next()?;
+    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).then_some(id)
+}
+
+/// Parse a single CSV line handling quoted fields and escaped quotes (`""`).
+fn parse_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Parse a Spotify-style CSV export into `(title, artist, duration_secs)`.
+pub fn from_spotify_csv(text: &str) -> Vec<(String, String, Option<f64>)> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else { return vec![] };
+    let cols: Vec<String> = parse_csv_row(header.trim_start_matches('\u{feff}')).into_iter().map(|c| c.to_lowercase()).collect();
+    let col = |names: &[&str]| cols.iter().position(|c| names.iter().any(|n| c.contains(n)));
+    let Some(title_i) = col(&["track name", "title", "song"]) else { return vec![] };
+    let artist_i = col(&["artist name", "artist"]);
+    let dur_i = col(&["duration (ms)", "duration_ms"]);
+    lines
+        .filter_map(|line| {
+            let row = parse_csv_row(line);
+            let title = row.get(title_i)?.trim().to_owned();
+            if title.is_empty() {
+                return None;
+            }
+            let artist = artist_i.and_then(|i| row.get(i)).map(|s| s.replace(';', ", ").trim().to_owned()).unwrap_or_default();
+            let dur = dur_i.and_then(|i| row.get(i)).and_then(|s| s.trim().parse::<f64>().ok()).filter(|&ms| ms > 0.0).map(|ms| ms / 1000.0);
+            Some((title, artist, dur))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_libraries_keep_their_background_and_start_without_downloads() {
+        let lib: Library = serde_json::from_str(r#"{"settings":{"background":"Aura"}}"#).unwrap();
+        assert_eq!(lib.settings.background, Background::Aura);
+        assert!(lib.downloads.is_empty());
+        assert_eq!(Library::default().settings.background, Background::BlurredCover);
+    }
 
     #[test]
     fn m3u_export() {
@@ -404,10 +881,10 @@ mod tests {
         assert_eq!(s.audio_filter(true), None);
         s.eq = Eq::Bass;
         s.level = true;
-        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15"));
+        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5"));
         s.speed = 1.25;
-        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15,atempo=1.25"));
-        assert_eq!(s.audio_filter(false).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=200:g=15"), "radio plays at normal speed");
+        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5,atempo=1.25"));
+        assert_eq!(s.audio_filter(false).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5"), "radio plays at normal speed");
     }
 
     #[test]
@@ -425,6 +902,44 @@ mod tests {
     }
 
     #[test]
+    fn pins_keep_each_group_alphabetical() {
+        let mut lib = Library::default();
+        for name in ["C", "A", "B", "D"] {
+            lib.playlists.insert(name.into(), vec![]);
+        }
+        lib.pinned.extend(["D".to_string(), "B".to_string()]);
+        let restored: Library = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(restored.playlist_names(), ["B", "D", "A", "C"]);
+    }
+
+    #[test]
+    fn rename_playlist_preserves_tracks_and_pin() {
+        let mut lib = Library::default();
+        let track = Track { title: "One".into(), artist: "Artist".into(), source: Source::YouTube("abc".into()), duration: None, art: None };
+        lib.playlists.insert("Old".into(), vec![track.clone()]);
+        lib.playlists.insert("Taken".into(), vec![]);
+        lib.pinned.insert("Old".into());
+        assert_eq!(lib.rename_playlist("Old", "   "), None);
+        assert_eq!(lib.rename_playlist("Old", "Taken"), None);
+        assert_eq!(lib.rename_playlist("Old", " Old "), None);
+        assert_eq!(lib.rename_playlist("Old", " New Name "), Some("New Name".into()));
+        assert!(!lib.playlists.contains_key("Old"));
+        assert_eq!(lib.playlists["New Name"], vec![track]);
+        assert!(lib.pinned.contains("New Name"));
+        assert!(!lib.pinned.contains("Old"));
+    }
+
+    #[test]
+    fn mute_restores_previous_volume_even_after_restart() {
+        let mut lib = Library { volume: 0.37, ..Default::default() };
+        lib.toggle_mute();
+        assert_eq!(lib.volume, 0.0);
+        let mut restored: Library = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        restored.toggle_mute();
+        assert_eq!(restored.volume, 0.37);
+    }
+
+    #[test]
     fn recent_searches_are_newest_first_and_unique() {
         let mut list = vec![];
         for q in ["aurora", "lofi", "Aurora", "https://youtu.be/x"] {
@@ -434,7 +949,12 @@ mod tests {
         for n in 0..10 {
             remember_search(&mut list, &n.to_string());
         }
-        assert_eq!(list.len(), 8);
+        let lib = Library { searches: list, ..Library::default() };
+        let restored: Library = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(restored.searches.len(), 12);
+        assert_eq!(restored.searches.last().unwrap(), "lofi");
+        assert!(!restored.setup_pending);
+        assert!(!serde_json::from_str::<Library>("{}").unwrap().setup_pending);
     }
 
     #[test]
@@ -454,6 +974,61 @@ mod tests {
         lib.feedback.hidden_artists.push(artist_key("Billie Eilish"));
         assert!(lib.dismissed(&song("lovely - billie eilish ft. khalid (slowed n reverb)", "starclouds")), "song - artist titles");
         assert!(!by_artist(&song("Samaradise - X", "Other"), "samara"), "word boundary");
+    }
+
+    #[test]
+    fn shortcuts_move_conflicts_and_default_missing_fields() {
+        let mut s = Shortcuts::default();
+        assert!(s.is_default());
+        assert_eq!(s.label(Action::Search), "Ctrl K");
+        assert_eq!(s.label(Action::SeekBack), "←");
+        assert_eq!(s.label(Action::Help), "?");
+        assert!(!s.uses_plain_key("Slash"));
+
+        assert_eq!(s.set(Action::Lyrics, Some(Binding::plain("M"))), Some(Action::Mute));
+        assert_eq!(s.get(Action::Mute), None);
+        assert_eq!(s.label(Action::Lyrics), "M");
+        assert!(!s.is_default());
+
+        assert_eq!(s.reset(Action::Mute), Some(Action::Lyrics));
+        assert_eq!(s.get(Action::Lyrics), None);
+        assert_eq!(s.label(Action::Mute), "M");
+
+        let partial: Shortcuts = serde_json::from_str(r#"{"mute":{"ctrl":true,"alt":false,"shift":true,"key":"M"}}"#).unwrap();
+        assert_eq!(partial.label(Action::Mute), "Ctrl Shift M");
+        assert_eq!(partial.label(Action::PlayPause), "Space");
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().shortcuts, Shortcuts::default());
+
+        let mut q = Binding::plain("Questionmark");
+        assert!(q.matches_mods(false, false, true));
+        assert!(q.matches_mods(false, false, false));
+        q.ctrl = true;
+        assert!(!q.matches_mods(false, false, true));
+        assert_eq!(q.label(), "Ctrl ?");
+    }
+
+    #[test]
+    fn custom_eq_import_and_queue_default() {
+        let mut s = Settings { eq: Eq::Custom, eq_bands: [3.0, 0.0, -2.5, 4.0, 0.0], ..Default::default() };
+        assert_eq!(
+            s.audio_filter(false).as_deref(),
+            Some("equalizer=f=60:t=q:w=1.4:g=3.0,equalizer=f=910:t=q:w=1.4:g=-2.5,equalizer=f=3600:t=q:w=1.4:g=4.0,dynaudnorm=f=100:g=5")
+        );
+        s.eq_bands = [0.0; 5];
+        s.level = false;
+        assert_eq!(s.audio_filter(false), None);
+
+        let yt = Track { title: "Song".into(), artist: "Artist".into(), source: Source::YouTube("dQw4w9WgXcQ".into()), duration: Some(212.0), art: None };
+        let parsed = from_m3u(&to_m3u(std::slice::from_ref(&yt)));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source, yt.source);
+        assert_eq!(parsed[0].title, "Song");
+        assert_eq!(parsed[0].artist, "Artist");
+
+        let csv = "Track Name,Artist Name(s),Duration (ms)\n\"Hello, World\",\"A;B\",180000\n";
+        assert_eq!(from_spotify_csv(csv), vec![("Hello, World".into(), "A, B".into(), Some(180.0))]);
+
+        assert_eq!(serde_json::from_str::<Library>("{}").unwrap().queue, vec![]);
     }
 
     #[test]

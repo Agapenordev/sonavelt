@@ -9,11 +9,13 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+const BLUR: u32 = 32;
+
 pub struct Art {
     pub tex: TextureHandle,
-    /// Tiny source image (most favicons): draw it centered on a tile instead of stretched.
-    pub small: bool,
-    /// 12x12 copy; stretched with bilinear filtering it reads as a heavy blur.
+    /// See-through background (a cut-out logo): drawn fitted on a tile.
+    pub clear: bool,
+    /// 32×32 blurred copy for the blurred-cover background.
     pub blur: TextureHandle,
     pub aspect: f32,
     pub grid: [Color32; 16],
@@ -27,8 +29,8 @@ enum Slot {
 }
 
 type Job = (String, Track, u32);
-/// A loaded image, with its 12×12 blur source and 4×4 color grid already made off the UI thread.
-type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16])>);
+/// A loaded image, with its 32×32 blurred copy and 4×4 color grid already made off the UI thread.
+type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16], bool)>);
 
 const THUMB: u32 = 256;
 const HI: u32 = 640;
@@ -59,14 +61,22 @@ impl ArtCache {
                 .spawn(move || {
                     loop {
                         let Ok((key, track, size)) = rx.lock().unwrap().recv() else { return };
-                        let done = load(&key, &track, size).map(|img| {
-                            let tiny = image::imageops::resize(&img, 12, 12, image::imageops::FilterType::Triangle);
+                        let done = load(&key, &track, size).filter(|img| !img.is_empty()).and_then(|mut img| {
+                            if track.is_radio() && !clean_logo(&mut img) {
+                                return None;
+                            }
+                            // blurred before it is stretched: a bare 12×12 stretched across the window showed creases at every texel
+                            let tiny = image::imageops::blur(&image::imageops::resize(&img, BLUR, BLUR, image::imageops::FilterType::Triangle), 3.5);
                             let small = image::imageops::resize(&img, 4, 4, image::imageops::FilterType::Triangle);
                             let grid = std::array::from_fn(|i| {
                                 let p = small.get_pixel((i % 4) as u32, (i / 4) as u32);
                                 Color32::from_rgb(p[0], p[1], p[2])
                             });
-                            (img, tiny, grid)
+                            // see-through margins (a white background cut away) are trimmed; what is left fills the card,
+                            // unless it is a drawn logo with see-through parts of its own, which then sits whole on a tile
+                            let img = trim_clear(img);
+                            let clear = see_through(&img) > 0.12;
+                            Some((img, tiny, grid, clear))
                         });
                         let _ = tx.send((key.clone(), done));
                         ctx.request_repaint();
@@ -128,12 +138,15 @@ impl ArtCache {
                 ctx.request_repaint(); // the rest next frame
             }
             let slot = match done {
-                Some((img, tiny, grid)) => {
+                Some((img, tiny, grid, clear)) => {
                     let size = [img.width() as usize, img.height() as usize];
                     let tex = ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, &img), egui::TextureOptions::LINEAR);
-                    let blur = ctx.load_texture(format!("{key}#blur"), egui::ColorImage::from_rgba_unmultiplied([12, 12], &tiny), egui::TextureOptions::LINEAR);
-                    let small = size[0].max(size[1]) < 120;
-                    Slot::Ready(Art { tex, small, blur, aspect: size[0] as f32 / size[1] as f32, accent: accent_of(&grid), grid }, self.frame)
+                    let blur = ctx.load_texture(
+                        format!("{key}#blur"),
+                        egui::ColorImage::from_rgba_unmultiplied([BLUR as usize; 2], &tiny),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, accent: accent_of(&grid), grid }, self.frame)
                 }
                 None => Slot::Failed,
             };
@@ -158,6 +171,52 @@ pub fn warm_disk(tracks: Vec<Track>) {
             });
         }
     });
+}
+
+/// Remove only a flat, edge-connected matte, keeping details inside the mark.
+/// Apply after loading so existing cached logos also benefit.
+fn clean_logo(img: &mut image::RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    let corners = [img[(0, 0)], img[(w - 1, 0)], img[(0, h - 1)], img[(w - 1, h - 1)]];
+    let sides = [img[(w / 2, 0)], img[(w / 2, h - 1)], img[(0, h / 2)], img[(w - 1, h / 2)]];
+    let white = |p: &image::Rgba<u8>| p[3] >= 192 && p[0].min(p[1]).min(p[2]) >= 235;
+    let paper = corners.iter().filter(|p| white(p)).count() >= 3 || sides.iter().all(white);
+    let matte = if paper { image::Rgba([255; 4]) } else { corners[0] };
+    let distance = |p: &image::Rgba<u8>| (0..3).map(|c| p[c].abs_diff(matte[c])).max().unwrap();
+    if paper || corners.iter().all(|p| p[3] >= 192 && distance(p) <= 10) {
+        let mut edge = Vec::new();
+        for x in 0..w {
+            edge.extend([(x, 0), (x, h - 1)]);
+        }
+        for y in 0..h {
+            edge.extend([(0, y), (w - 1, y)]);
+        }
+        while let Some((x, y)) = edge.pop() {
+            let Some(p) = img.get_pixel_mut_checked(x, y) else { continue };
+            if p[3] == 0 {
+                continue;
+            }
+            let delta = distance(p);
+            if delta <= 22 {
+                *p = image::Rgba([0; 4]);
+                edge.extend([(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]);
+            } else {
+                // Fade the antialiased fringe that still carries some of the matte.
+                p[3] = p[3].min((delta - 22).saturating_mul(4));
+            }
+        }
+    }
+    if !img.pixels().any(|p| p[3] > 16) {
+        return false;
+    }
+    // Fit the whole mark inside square cards, including wide wordmarks.
+    if w != h {
+        let side = w.max(h);
+        let mut square = image::RgbaImage::new(side, side);
+        image::imageops::replace(&mut square, img, ((side - w) / 2).into(), ((side - h) / 2).into());
+        *img = square;
+    }
+    true
 }
 
 /// Disk cache first, then the network; the decoded, resized image is cached as PNG.
@@ -317,7 +376,7 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
         }
     }
     if let Some((bytes, url)) = small {
-        return found(bytes, &url, true); // the station's own, just small: drawn centered on a tile
+        return found(bytes, &url, true); // the station's own, just small
     }
     let page = candidates.last().map_or(stream, |c| c.as_str());
     let host = page.split("://").nth(1)?.split(['/', ':', '?']).next()?;
@@ -425,6 +484,25 @@ fn accent_of(grid: &[Color32; 16]) -> Color32 {
     egui::ecolor::Hsva::new(best.h, best.s.clamp(0.45, 0.7), 0.95, 1.0).into()
 }
 
+/// Cut away see-through rows and columns around a logo.
+fn trim_clear(img: image::RgbaImage) -> image::RgbaImage {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] >= 24 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x0 > x1 || (x0 == 0 && y0 == 0 && x1 + 1 == img.width() && y1 + 1 == img.height()) {
+        return img;
+    }
+    image::imageops::crop_imm(&img, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image()
+}
+
+/// The share of an image's pixels that are mostly see-through.
+fn see_through(img: &image::RgbaImage) -> f32 {
+    img.pixels().filter(|p| p[3] < 128).count() as f32 / img.pixels().len().max(1) as f32
+}
+
 /// UV rect that crops the texture to fill `target` (CSS object-fit: cover).
 pub fn cover_uv(aspect: f32, target: Rect) -> Rect {
     let t = target.width() / target.height();
@@ -440,6 +518,75 @@ pub fn cover_uv(aspect: f32, target: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn see_through_margins_are_trimmed() {
+        let mut img = image::RgbaImage::from_pixel(10, 8, image::Rgba([0, 0, 0, 0]));
+        for x in 3..7 {
+            for y in 2..5 {
+                img.put_pixel(x, y, image::Rgba([200, 30, 30, 255]));
+            }
+        }
+        let t = trim_clear(img);
+        assert_eq!((t.width(), t.height()), (4, 3));
+        // a banner whose white surround was cut away is a solid picture once trimmed: it fills the card
+        assert!(see_through(&t) < 0.12);
+        let solid = image::RgbaImage::from_pixel(5, 5, image::Rgba([1, 2, 3, 255]));
+        assert_eq!(trim_clear(solid).dimensions(), (5, 5));
+        // a drawn mark (a ring) keeps its see-through middle: it stays whole on a tile
+        let mut ring = image::RgbaImage::from_pixel(9, 9, image::Rgba([0, 0, 0, 0]));
+        for i in 0..9 {
+            for (x, y) in [(i, 0), (i, 8), (0, i), (8, i)] {
+                ring.put_pixel(x, y, image::Rgba([255, 0, 80, 255]));
+            }
+        }
+        assert!(see_through(&trim_clear(ring)) > 0.12);
+    }
+
+    #[test]
+    fn only_edge_connected_white_is_removed() {
+        let mut img = image::RgbaImage::from_pixel(7, 7, image::Rgba([250, 251, 249, 255]));
+        for (x, y) in [(2, 3), (4, 3), (3, 2), (3, 4)] {
+            img.put_pixel(x, y, image::Rgba([10, 22, 30, 255]));
+        }
+        assert!(clean_logo(&mut img));
+        assert_eq!(img[(1, 1)][3], 0);
+        assert_eq!(img[(3, 3)][3], 255);
+        assert_eq!(img[(2, 3)][3], 255);
+        let mut blank = image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4]));
+        assert!(!clean_logo(&mut blank));
+    }
+
+    #[test]
+    fn rounded_white_tiles_and_translucent_corners() {
+        for matte in [image::Rgba([255; 4]), image::Rgba([255, 204, 0, 220])] {
+            let mut img = image::RgbaImage::from_pixel(7, 7, matte);
+            if matte[0] == matte[1] {
+                for (x, y) in [(0, 0), (6, 0), (0, 6), (6, 6)] {
+                    img[(x, y)] = image::Rgba([0; 4]);
+                }
+            }
+            img[(3, 3)] = image::Rgba([10, 40, 120, 255]);
+            assert!(clean_logo(&mut img));
+            assert_eq!(img[(3, 0)][3], 0);
+            assert_eq!(img[(3, 3)][3], 255);
+        }
+    }
+
+    #[test]
+    fn wide_logos_keep_both_ends_and_lose_flat_mattes() {
+        let mut img = image::RgbaImage::from_pixel(8, 4, image::Rgba([229, 236, 242, 255]));
+        let ink = image::Rgba([20, 114, 107, 255]);
+        for x in 0..8 {
+            img[(x, 2)] = ink;
+        }
+        assert!(clean_logo(&mut img));
+        assert_eq!(img.dimensions(), (8, 8));
+        assert_eq!(img[(0, 4)], ink);
+        assert_eq!(img[(7, 4)], ink);
+        assert_eq!(img[(1, 3)][3], 0);
+        assert_eq!(img[(0, 0)][3], 0);
+    }
 
     #[test]
     fn finds_the_best_logo_on_a_station_page() {

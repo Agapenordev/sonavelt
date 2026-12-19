@@ -109,11 +109,11 @@ The look is deliberate. Keep it.
   anywhere in the interface.
 - Fonts: Bricolage Grotesque for the interface, with `semibold()` for page and section titles;
   Instrument Serif (`serif()`) only for the logo, the Now playing title and lyrics; DM Mono
-  (`FontId::monospace`) for times and counts.
+  (`FontId::monospace`) for key labels and small technical figures. Times use the interface font.
 - Layout: sidebar (places, then Your library), the page with its top bar (back, forward, search,
   Settings), and the queue panel, in one flat window: the sidebar and queue are a darker tint
   with a hairline edge, the player is a full-width strip. No floating boxes around regions.
-  Collection pages open with `cover_header`; song lists get the sortable `column_header`.
+  Collection pages open with `cover_header`; song lists have no column header.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
 - Copy is plain and short: sentence case, no exclamation marks, no trailing period on labels,
   buttons and headings. Say what happens ("Pausing in 30 min"), not how great it is.

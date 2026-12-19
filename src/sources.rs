@@ -3,8 +3,9 @@
 
 use crate::library::{Source, Track};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::process::Stdio;
 
 const UA: &str = "sonavelt/0.1 (https://github.com/)";
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "wma", "webm"];
@@ -77,7 +78,7 @@ pub fn youtube_search(query: &str, n: usize) -> Result<Vec<Track>, String> {
 
 /// A YouTube playlist's title, for saving it under the same name.
 pub fn youtube_playlist_title(url: &str) -> Option<String> {
-    let out = tool("yt-dlp").args(["--flat-playlist", "-I", "1", "--no-warnings", "--print", "playlist_title", url]).output().ok()?;
+    let out = youtube_command().ok()?.args(["--flat-playlist", "-I", "1", "--no-warnings", "--print", "playlist_title", url]).output().ok()?;
     let title = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
     (!title.is_empty() && title != "NA").then(|| crate::library::plain_text(&title))
 }
@@ -90,7 +91,12 @@ pub fn youtube_mix(id: &str, n: usize) -> Result<Vec<Track>, String> {
 }
 
 fn yt_flat(args: &[&str]) -> Result<Vec<Track>, String> {
-    let out = tool("yt-dlp").args(["--flat-playlist", "-j", "--no-warnings"]).args(args).output().map_err(|e| format!("yt-dlp not found: {e}"))?;
+    // Start the session while the first search is running, before a song is selected.
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        std::thread::spawn(visitor);
+    });
+    let out = youtube_command()?.args(["--flat-playlist", "-j", "--no-warnings"]).args(args).output().map_err(|e| format!("yt-dlp not found: {e}"))?;
     if !out.status.success() && out.stdout.is_empty() {
         return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("YouTube search failed").to_string());
     }
@@ -113,154 +119,258 @@ fn yt_dir() -> std::path::PathBuf {
     dirs::cache_dir().unwrap_or_default().join("sonavelt").join("youtube")
 }
 
-/// Path of a fully downloaded video, if we have one.
-pub fn youtube_cached(id: &str) -> Option<String> {
-    std::fs::read_dir(yt_dir())
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.file_stem().is_some_and(|s| s == id) && p.extension().is_some_and(|x| x != "part"))
-        .map(|p| p.display().to_string())
+pub fn playback_cache_size() -> u64 {
+    walkdir::WalkDir::new(yt_dir()).into_iter().filter_map(Result::ok).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+pub fn clear_playback_cache() -> Result<u64, String> {
+    // yt-dlp uses this as its working directory, including during an offline save.
+    for file in std::fs::read_dir(yt_dir()).map_err(|e| e.to_string())? {
+        let path = file.map_err(|e| e.to_string())?.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext != "part") {
+            std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(playback_cache_size())
+}
+
+fn youtube_command() -> Result<Command, String> {
+    let dir = yt_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cmd = tool("yt-dlp");
+    cmd.current_dir(dir).arg("--ignore-config");
+    Ok(cmd)
 }
 
 /// The visionos client skips the ~5 s "watch the ad" wait other YouTube clients get.
 const FAST_CLIENT: &str = "youtube:player_client=visionos";
-/// Prefer one plain HTTPS file over HLS fragments: starts faster and leaves nothing behind.
 const BEST_AUDIO: &str = "bestaudio[protocol^=http]/bestaudio/best";
 
-/// Start streaming a video's audio right away. yt-dlp downloads at full speed into memory and
-/// the cache file; the player reads from memory as bytes arrive, so playback starts within a
-/// couple of seconds and the finished file lands in the cache for seeking and replay.
-pub fn youtube_stream(id: &str) -> Result<Box<dyn std::io::Read + Send>, String> {
-    let _ = std::fs::create_dir_all(yt_dir());
-    let mut child = tool("yt-dlp")
-        .args(["-f", BEST_AUDIO, "--no-warnings", "--no-playlist", "--no-progress", "-q", "--extractor-args", FAST_CLIENT, "-o", "-"])
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .current_dir(yt_dir()) // an interrupted download leaves fragment files in the working directory
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("yt-dlp not found: {e}"))?;
-    let mut out = child.stdout.take().unwrap();
-    let _ = std::fs::create_dir_all(yt_dir());
-    let done = yt_dir().join(format!("{id}.audio"));
-    let part = done.with_extension("part");
-    let buf = std::sync::Arc::new(StreamBuf::default());
-    let writer = buf.clone();
-    std::thread::spawn(move || {
-        let mut file = std::fs::File::create(&part).ok();
-        let mut chunk = [0u8; 64 * 1024];
-        let ok = loop {
-            if writer.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                break false;
-            }
-            match std::io::Read::read(&mut out, &mut chunk) {
-                Ok(0) => break child.wait().is_ok_and(|s| s.success()),
-                Ok(n) => {
-                    if let Some(f) = &mut file
-                        && std::io::Write::write_all(f, &chunk[..n]).is_err()
-                    {
-                        file = None;
-                    }
-                    writer.data.lock().unwrap().0.extend_from_slice(&chunk[..n]);
-                    writer.cv.notify_all();
-                }
-                Err(_) => break false,
-            }
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        // only a complete download becomes a cache entry
-        if !(ok && file.is_some() && std::fs::rename(&part, &done).is_ok()) {
-            let _ = std::fs::remove_file(&part);
-        }
-        writer.data.lock().unwrap().1 = true;
-        writer.cv.notify_all();
-    });
-    Ok(Box::new(StreamReader { buf, pos: 0 }))
+fn audio_command(id: &str, fast: bool) -> Result<Command, String> {
+    let mut cmd = youtube_command()?;
+    cmd.args(["--no-warnings", "--no-playlist", "--no-progress", "--socket-timeout", if fast { "5" } else { "10" }]);
+    if fast {
+        cmd.args(["--extractor-args", FAST_CLIENT]);
+    }
+    cmd.arg(format!("https://www.youtube.com/watch?v={id}"));
+    Ok(cmd)
 }
+
+/// A click, a background lookup and subsequent seeks share the same in-flight requests.
+pub type Address = std::sync::Arc<Stream>;
 
 #[derive(Default)]
-struct StreamBuf {
-    data: std::sync::Mutex<(Vec<u8>, bool)>, // bytes so far, finished
-    cv: std::sync::Condvar,
-    cancelled: std::sync::atomic::AtomicBool,
+pub struct Stream {
+    direct: std::sync::OnceLock<Vec<String>>,
+    fallback: std::sync::OnceLock<Vec<String>>,
+    standard: std::sync::OnceLock<Vec<String>>,
+    rejected: std::sync::atomic::AtomicUsize,
 }
 
-struct StreamReader {
-    buf: std::sync::Arc<StreamBuf>,
-    pos: usize,
-}
+impl Stream {
+    pub fn failed(&self) -> bool {
+        let (Some(direct), Some(fallback), Some(standard)) = (self.direct.get(), self.fallback.get(), self.standard.get()) else { return false };
+        self.rejected.load(std::sync::atomic::Ordering::Relaxed) >= direct.len() + fallback.len() + standard.len()
+    }
 
-impl std::io::Read for StreamReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let mut data = self.buf.data.lock().unwrap();
-        while self.pos >= data.0.len() && !data.1 {
-            data = self.buf.cv.wait(data).unwrap();
-        }
-        let n = (data.0.len() - self.pos).min(out.len());
-        out[..n].copy_from_slice(&data.0[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
+    pub fn resolving(&self) -> bool {
+        self.direct.get().is_none()
     }
 }
 
-impl Drop for StreamReader {
-    fn drop(&mut self) {
-        // skipped before the download finished: stop it rather than fetch a song nobody hears
-        self.buf.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+static PLAYER: std::sync::LazyLock<ureq::Agent> =
+    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).build());
+
+// Share a short-lived anonymous YouTube session in memory. Never read browser cookies.
+fn visitor() -> Option<String> {
+    use std::io::Read;
+    use std::time::Instant;
+    static SESSION: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut session = SESSION.lock().ok()?;
+    if let Some((at, value)) = session.as_ref()
+        && at.elapsed().as_secs() < if value.is_some() { 3600 } else { 30 }
+    {
+        return value.clone();
     }
+    let value = PLAYER.get("https://www.youtube.com/").call().ok().and_then(|response| {
+        let mut head = Vec::new();
+        response.into_reader().take(256 * 1024).read_to_end(&mut head).ok()?;
+        let html = String::from_utf8_lossy(&head);
+        let token = html.split_once("\"VISITOR_DATA\":\"")?.1.split_once('"')?.0;
+        (!token.is_empty() && token.len() <= 4096 && token.bytes().all(|c| c.is_ascii_graphic())).then(|| token.to_owned())
+    });
+    *session = Some((Instant::now(), value.clone()));
+    value
 }
 
-/// Direct audio addresses of videos, looked up ahead of a click: ffmpeg starts from one in about
-/// half a second, where `youtube_stream` spends two on the lookup first. One yt-dlp run handles
-/// them all, so its start-up (slow on Windows) is paid once. Addresses expire after a few hours.
-pub fn youtube_urls(ids: &[String]) -> Vec<(String, String)> {
-    let Ok(out) = tool("yt-dlp")
-        .args(["-f", BEST_AUDIO, "--no-warnings", "--no-playlist", "--ignore-errors", "--extractor-args", FAST_CLIENT, "--print", "%(id)s %(url)s"])
-        .args(ids.iter().map(|id| format!("https://www.youtube.com/watch?v={id}")))
-        .output()
-    else {
+fn player_urls(data: &Value, id: &str) -> Vec<String> {
+    if data["playabilityStatus"]["status"] != "OK" || data["videoDetails"]["videoId"] != id {
         return vec![];
-    };
-    parse_urls(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// yt-dlp's "<id> <url>" lines; anything else (a failed video prints nothing or "NA") is skipped.
-fn parse_urls(out: &str) -> Vec<(String, String)> {
-    out.lines()
-        .filter_map(|l| l.trim().split_once(' '))
-        .filter(|(_, url)| url.starts_with("https://"))
-        .map(|(id, url)| (id.to_string(), url.to_string()))
+    }
+    let Some(formats) = data["streamingData"]["adaptiveFormats"].as_array() else { return vec![] };
+    // Opus and AAC have seek indexes. Only pass direct HTTPS media links to ffmpeg.
+    [251, 140]
+        .into_iter()
+        .filter_map(|itag| {
+            let f = formats.iter().find(|f| f["itag"] == itag && f["audioTrack"]["audioIsDefault"] != false)?;
+            let url = f["url"].as_str()?;
+            let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
+            (host.ends_with(".googlevideo.com")
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && !url.contains(char::is_whitespace))
+            .then(|| url.to_owned())
+        })
         .collect()
 }
 
-/// Download a video's audio into the cache (used to prefetch the next song) and return the path.
-pub fn youtube_audio(id: &str) -> Result<String, String> {
-    let dir = yt_dir();
-    if let Some(p) = youtube_cached(id) {
-        return Ok(p);
+fn player(id: &str) -> Option<Vec<String>> {
+    let visitor = visitor()?;
+    let body = serde_json::json!({
+        "videoId": id,
+        "context": { "client": {
+            "clientName": "VISIONOS", "clientVersion": "1.02", "hl": "en",
+            "deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS",
+            "osVersion": "26.5.23O471", "userAgent": PLAYER_UA, "visitorData": visitor,
+        }}
+    });
+    let response = PLAYER
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .set("Origin", "https://www.youtube.com")
+        .set("X-YouTube-Client-Name", "101")
+        .set("X-YouTube-Client-Version", "1.02")
+        .set("X-Goog-Visitor-Id", &visitor)
+        .send_json(body)
+        .ok()?;
+    Some(player_urls(&response.into_json().ok()?, id))
+}
+
+pub fn youtube_urls<'a>(id: &str, address: &'a Address) -> &'a [String] {
+    address.direct.get_or_init(|| player(id).unwrap_or_default())
+}
+
+fn stream_urls(output: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for url in output.lines().map(str::trim) {
+        if url.starts_with("https://") && !url.contains(char::is_whitespace) && urls.iter().all(|other| other != url) {
+            urls.push(url.to_owned());
+        }
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let template = dir.join("%(id)s.%(ext)s").display().to_string();
-    let mut err = String::from("couldn't download video");
-    // YouTube hands out the odd 403 at random; a second attempt usually gets through
-    for attempt in 0..3 {
-        let mut cmd = tool("yt-dlp");
-        cmd.current_dir(&dir);
-        cmd.args(["-f", BEST_AUDIO, "--no-warnings", "--no-playlist", "--no-progress", "--retries", "5", "-o", &template, "--print", "after_move:filepath"]);
-        if attempt == 0 {
-            cmd.args(["--extractor-args", FAST_CLIENT]); // fast path first, YouTube's default clients after
+    urls
+}
+
+/// Remember rejected formats so seeking starts with the same stream that played.
+pub fn play_stream(id: &str, address: &Address, mut play: impl FnMut(&str) -> bool, cancelled: impl Fn() -> bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut index = 0;
+    for resolve in [youtube_urls, fallback_urls, standard_urls] {
+        if cancelled() {
+            return false;
         }
-        let out = cmd.arg(format!("https://www.youtube.com/watch?v={id}")).output().map_err(|e| format!("yt-dlp not found: {e}"))?;
-        if let Some(path) = String::from_utf8_lossy(&out.stdout).lines().last().filter(|l| Path::new(l).exists()) {
-            return Ok(path.to_string());
-        }
-        if let Some(line) = String::from_utf8_lossy(&out.stderr).lines().last() {
-            err = line.trim_start_matches("ERROR: ").to_string();
+        for url in resolve(id, address) {
+            index += 1;
+            if address.rejected.load(Relaxed) >= index {
+                continue;
+            }
+            if cancelled() {
+                return false;
+            }
+            if play(url) {
+                return true;
+            }
+            if !cancelled() {
+                address.rejected.fetch_max(index, Relaxed);
+            }
         }
     }
-    Err(err)
+    false
+}
+
+fn fallback_urls<'a>(id: &str, address: &'a Address) -> &'a [String] {
+    address.fallback.get_or_init(|| extract_urls(id, true))
+}
+
+// Keep a seekable URL even when only yt-dlp's default client works. A pipe must start over on every seek.
+fn standard_urls<'a>(id: &str, address: &'a Address) -> &'a [String] {
+    address.standard.get_or_init(|| extract_urls(id, false))
+}
+
+fn extract_urls(id: &str, fast: bool) -> Vec<String> {
+    let formats = if fast {
+        format!("{BEST_AUDIO},bestaudio[protocol^=http][ext=m4a]/bestaudio/best")
+    } else {
+        // Include audio-only HLS as a seekable backup when direct TVHTML5 links return 403.
+        format!("{BEST_AUDIO},bestaudio[protocol^=m3u8]")
+    };
+    let Ok(mut cmd) = audio_command(id, fast) else { return vec![] };
+    let Ok(out) = cmd.args(["--extractor-retries", "0", "--retries", "1", "-f", &formats, "-g"]).output() else {
+        return vec![];
+    };
+    stream_urls(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Retry a rejected direct URL through yt-dlp's own HTTP client, with pipe backpressure.
+pub fn youtube_pipe(id: &str) -> Result<std::process::Child, String> {
+    audio_command(id, false)?.args(["-f", BEST_AUDIO, "-q", "-o", "-"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())
+}
+
+/// Whether YouTube can be reached: a TCP connection to it, no request sent.
+pub fn online() -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some(addr) = ("www.youtube.com", 443).to_socket_addrs().ok().and_then(|mut a| a.next()) else { return false };
+    TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(4)).is_ok()
+}
+
+pub fn offline_path(id: &str) -> Option<PathBuf> {
+    if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return None;
+    }
+    Some(dirs::data_local_dir()?.join("sonavelt").join("downloads").join(format!("{id}.audio")))
+}
+
+pub fn download(id: &str) -> Result<(), String> {
+    let file = offline_path(id).ok_or("Invalid download path")?;
+    if file.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    let part = file.with_extension("part");
+    let result = download_to(id, &part).and_then(|()| std::fs::rename(&part, &file).map_err(|e| e.to_string()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+fn download_to(id: &str, part: &Path) -> Result<(), String> {
+    // Reuse complete files from earlier versions, even without a network connection.
+    for ext in ["audio", "webm", "m4a", "opus", "mp4"] {
+        let old = yt_dir().join(format!("{id}.{ext}"));
+        if old.metadata().is_ok_and(|m| m.len() > 0 && m.is_file()) {
+            std::fs::copy(old, part).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    for fast in [true, false] {
+        let dest = std::fs::File::create(part).map_err(|e| e.to_string())?;
+        let out = audio_command(id, fast)?
+            .args(["-f", BEST_AUDIO, "--abort-on-unavailable-fragments", "-q", "-o", "-"])
+            .stdout(dest)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() && part.metadata().is_ok_and(|m| m.len() > 0) {
+            return Ok(());
+        }
+    }
+    Err("Couldn't download audio".into())
+}
+
+pub fn remove_download(id: &str) -> Result<(), String> {
+    match std::fs::remove_file(offline_path(id).ok_or("Invalid download path")?) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The song a station is playing right now, from the stream's ICY metadata. Reads only up to
@@ -474,19 +584,46 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     if hits.is_empty() {
         hits = search(&[("q", &title)])?;
     }
-    // "Artist - Song" names the artist for sure; a bare song title only has the channel, which may be a lyrics channel
-    let sure = t.title.contains(" - ");
-    let hit = best_lyrics(&hits, &artist, sure, t.duration).ok_or("No lyrics found")?;
+    let sure = t.title.contains(" - ") || artist != t.artist.trim_end_matches(" - Topic");
+    let hit = best_lyrics(&hits, &artist, sure, &title, t.duration).ok_or("No lyrics found")?;
+    lyrics_from_hit(t, hit)
+}
+
+fn speed_edit(title: &str) -> bool {
+    let lower = title.to_lowercase().replace('-', " ");
+    ["slowed", "slower", "sped up", "speed up", "nightcore"].iter().any(|s| lower.contains(s))
+}
+
+fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
     if let Some(synced) = hit["syncedLyrics"].as_str() {
-        return Ok(Lyrics { synced: true, lines: parse_lrc(synced) });
+        let mut lines = parse_lrc(synced);
+        // Only a speed edit stretches the entire recording. A video intro or outro doesn't.
+        let mut reliable = true;
+        if let (Some(actual), Some(original)) = (t.duration, hit["duration"].as_f64())
+            && actual > 0.0
+            && original > 0.0
+            && (actual - original).abs() > 2.0
+        {
+            let ratio = actual / original;
+            if speed_edit(&t.title) && (0.65..=1.5).contains(&ratio) {
+                for (ts, _) in &mut lines {
+                    *ts *= ratio;
+                }
+            } else {
+                reliable = (actual - original).abs() < 8.0;
+            }
+        }
+        if !lines.is_empty() {
+            return Ok(Lyrics { synced: reliable, lines });
+        }
     }
-    let plain = hit["plainLyrics"].as_str().unwrap_or_default();
+    let plain = hit["plainLyrics"].as_str().filter(|s| !s.trim().is_empty()).ok_or("No lyrics found")?;
     Ok(Lyrics { synced: false, lines: plain.lines().map(|l| (0.0, l.to_string())).collect() })
 }
 
 /// The search hit that is this song: by the same artist (or, when the artist is only a guess, of the
 /// same length), synced if possible. A title-only search otherwise returns another artist's song with the same name.
-fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, duration: Option<f64>) -> Option<&'a Value> {
+fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, title: &str, duration: Option<f64>) -> Option<&'a Value> {
     let want = crate::library::artist_key(artist);
     hits.iter()
         .enumerate()
@@ -495,8 +632,11 @@ fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, duration:
             let theirs = crate::library::artist_key(h["artistName"].as_str().unwrap_or_default());
             let same_artist = want.is_empty() || (!theirs.is_empty() && (theirs.contains(&want) || want.contains(&theirs)));
             // music videos often run a few seconds longer than the song
-            let same_length = matches!((duration, h["duration"].as_f64()), (Some(a), Some(b)) if (a - b).abs() < 8.0);
-            ((same_artist, same_length, h["syncedLyrics"].is_string(), std::cmp::Reverse(i)), h)
+            let delta = duration.zip(h["duration"].as_f64()).map_or(f64::INFINITY, |(a, b)| (a - b).abs());
+            let exact = h["trackName"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(title));
+            let synced = h["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let distance = std::cmp::Reverse((delta * 1000.0) as u64);
+            ((same_artist, delta < 8.0, exact, synced, distance, std::cmp::Reverse(i)), h)
         })
         .filter(|((same_artist, same_length, ..), _)| *same_artist || (!artist_sure && *same_length))
         .max_by_key(|(rank, _)| *rank)
@@ -516,7 +656,9 @@ pub fn clean_title(t: &Track) -> (String, String) {
         }
     }
     let s = s.replace("Official Video", "").replace("Lyrics", "");
-    match s.split_once(" - ") {
+    let s = s.replace(['–', '—'], " - ");
+    let pair = s.split_once(" - ").or_else(|| s.split_once('-').filter(|(a, b)| speed_edit(&t.title) && a.contains(' ') && !b.trim().is_empty()));
+    match pair {
         Some((a, b)) => (a.trim().into(), b.trim().into()),
         // an artist's own upload is often just "SONG", with the artist as the channel
         None => (t.artist.trim_end_matches(" - Topic").into(), s.trim().into()),
@@ -548,15 +690,25 @@ fn segments_of(list: &Value, id: &str) -> Vec<(f64, f64)> {
 
 fn parse_lrc(s: &str) -> Vec<(f64, String)> {
     let mut lines: Vec<(f64, String)> = vec![];
+    let mut offset = 0.0;
     for l in s.lines() {
+        if let Some(ms) = l.trim().strip_prefix("[offset:").and_then(|s| s.strip_suffix(']')).and_then(|s| s.trim().parse::<i32>().ok()) {
+            offset = ms as f64 / 1000.0;
+            continue;
+        }
         // "[00:12.00][00:45.00]chorus": one line, sung at every timestamp in front of it
         let (mut stamps, mut rest) = (vec![], l.trim());
         while let Some((stamp, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
             let Some(t) = stamp.split_once(':').and_then(|(m, sec)| Some(m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?)) else { break };
-            stamps.push(t);
+            if t.is_finite() && t >= 0.0 {
+                stamps.push(t);
+            }
             rest = after;
         }
         lines.extend(stamps.into_iter().map(|t| (t, rest.trim().to_string())));
+    }
+    for (ts, _) in &mut lines {
+        *ts = (*ts - offset).max(0.0);
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
     lines
@@ -666,15 +818,125 @@ mod tests {
     }
 
     #[test]
-    fn looked_up_addresses() {
-        let out = "abc https://rr1.googlevideo.com/videoplayback?x=1\nbad NA\n\nxyz https://rr2.googlevideo.com/v\n";
-        assert_eq!(
-            parse_urls(out),
-            [
-                ("abc".to_string(), "https://rr1.googlevideo.com/videoplayback?x=1".to_string()),
-                ("xyz".to_string(), "https://rr2.googlevideo.com/v".to_string())
-            ]
-        );
+    fn direct_audio_requires_the_requested_song_and_a_media_host() {
+        let mut data = serde_json::json!({
+            "playabilityStatus": {"status":"OK"}, "videoDetails":{"videoId":"song"},
+            "streamingData":{"adaptiveFormats":[
+                {"itag":140,"url":"https://cdn.googlevideo.com/aac"},
+                {"itag":251,"url":"https://cdn.googlevideo.com/dub","audioTrack":{"audioIsDefault":false}},
+                {"itag":251,"url":"https://cdn.googlevideo.com/opus"},
+                {"itag":18,"url":"https://cdn.googlevideo.com/video"}
+            ]}
+        });
+        assert_eq!(player_urls(&data, "song"), ["https://cdn.googlevideo.com/opus", "https://cdn.googlevideo.com/aac"]);
+        assert!(player_urls(&data, "other").is_empty());
+        data["playabilityStatus"]["status"] = "ERROR".into();
+        assert!(player_urls(&data, "song").is_empty());
+        data["playabilityStatus"]["status"] = "OK".into();
+        data["streamingData"]["adaptiveFormats"] = serde_json::json!([
+            {"itag":251,"url":"https://cdn.googlevideo.com.example.org/path"},
+            {"itag":140,"url":"file:///local"}
+        ]);
+        assert!(player_urls(&data, "song").is_empty());
+    }
+
+    #[test]
+    fn seek_reuses_the_first_working_format() {
+        let stream = Address::default();
+        stream.direct.set(vec!["rejected".into(), "works".into()]).unwrap();
+        let mut calls = vec![];
+        for _ in 0..2 {
+            assert!(play_stream(
+                "song",
+                &stream,
+                |url| {
+                    calls.push(url.to_owned());
+                    url == "works"
+                },
+                || false
+            ));
+        }
+        assert_eq!(calls, ["rejected", "works", "works"]);
+        assert!(stream.fallback.get().is_none());
+        assert!(!play_stream("song", &stream, |_| panic!("cancelled"), || true));
+        assert!(!stream.failed());
+        stream.fallback.set(vec![]).unwrap();
+        stream.standard.set(vec!["standard".into()]).unwrap();
+        assert!(play_stream("song", &stream, |url| url == "standard", || false));
+        assert!(play_stream(
+            "song",
+            &stream,
+            |url| {
+                assert_eq!(url, "standard");
+                true
+            },
+            || false
+        ));
+        assert!(!play_stream("song", &stream, |_| false, || false));
+        assert!(stream.failed());
+    }
+
+    #[test]
+    #[ignore] // Network and sound device. Exercise the slow fallback without using the primary formats.
+    fn standard_stream_reuses_the_address_for_seeks() {
+        let stream = Address::default();
+        stream.direct.set(vec![]).unwrap();
+        stream.fallback.set(vec![]).unwrap();
+        let mut e = crate::audio::Engine::new().unwrap();
+        e.set_volume(0.0);
+        e.filter = crate::library::Settings::default().audio_filter(true);
+        let input = crate::audio::Input::YouTube("kJQP7kiw5Fk".into(), stream.clone());
+        for at in [0.0, 110.0, 32.0] {
+            let start = std::time::Instant::now();
+            if at == 0.0 {
+                e.start(input.clone(), at);
+            } else {
+                e.seek(at);
+            }
+            while e.elapsed_audio() < 0.05 {
+                assert!(e.take_error().is_none() && start.elapsed().as_secs() < 35);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            eprintln!("standard stream at {at}s after {:?}", start.elapsed());
+            assert!(!stream.failed(), "no seekable fallback");
+        }
+    }
+
+    #[test]
+    fn stream_formats_keep_order_and_skip_duplicates() {
+        assert_eq!(stream_urls("https://media/a\nhttps://media/a\nfile:///b\nhttps://bad url\nhttps://media/c\r\n"), ["https://media/a", "https://media/c"]);
+        assert!(stream_urls("ERROR: no formats").is_empty());
+    }
+
+    #[test]
+    fn download_paths_accept_only_video_ids() {
+        assert!(offline_path("abc_DEF-123").unwrap().ends_with("abc_DEF-123.audio"));
+        assert!(offline_path("../somefile").is_none());
+        assert!(offline_path("a\\b12345678").is_none());
+        assert!(offline_path("").is_none());
+    }
+
+    #[test]
+    fn lyric_timing_matches_the_recording() {
+        let mut t = Track {
+            title: "Demo Artist-Song (slowed +reverb)".into(),
+            artist: "Uploader".into(),
+            source: Source::YouTube("test".into()),
+            duration: Some(267.0),
+            art: None,
+        };
+        assert_eq!(clean_title(&t), ("Demo Artist".into(), "Song".into()));
+        let hit = serde_json::json!({"duration": 220.0, "syncedLyrics": "[01:50.50]halfway\n[offset:+500]"});
+        let l = lyrics_from_hit(&t, &hit).unwrap();
+        assert!(l.synced);
+        assert!((l.lines[0].0 - 133.5).abs() < 0.001);
+        t.title = "Song (sped-up)".into();
+        t.duration = Some(180.0);
+        assert_eq!(lyrics_from_hit(&t, &hit).unwrap().lines[0].0, 90.0);
+        t.title = "Song (Official Video)".into();
+        assert!(!lyrics_from_hit(&t, &hit).unwrap().synced);
+        t.duration = Some(224.0);
+        assert_eq!(lyrics_from_hit(&t, &hit).unwrap().lines[0].0, 110.0);
     }
 
     #[test]
@@ -686,15 +948,17 @@ mod tests {
             }
             h
         };
+        let versions = [hit("Band", 186.0, true), hit("Band", 181.0, true)];
+        assert_eq!(best_lyrics(&versions, "Band", true, "Dirty Dog", Some(180.0)).unwrap()["duration"], 181.0);
         let hits = [hit("JMSN", 262.0, true), hit("David Kushner", 181.0, false), hit("David Kushner", 181.0, true)];
         let artist = |h: Option<&Value>| h.map(|h| (h["artistName"].as_str().unwrap().to_string(), h["syncedLyrics"].is_string()));
-        assert_eq!(artist(best_lyrics(&hits, "David Kushner", false, Some(183.0))), Some(("David Kushner".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "David Kushner", false, "Dirty Dog", Some(183.0))), Some(("David Kushner".into(), true)));
         // a lyrics channel uploaded it: the length still finds it
-        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, Some(183.0))), Some(("David Kushner".into(), true)));
-        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, Some(400.0))), None);
-        assert_eq!(artist(best_lyrics(&hits, "", false, None)), Some(("JMSN".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, "Dirty Dog", Some(183.0))), Some(("David Kushner".into(), true)));
+        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, "Dirty Dog", Some(400.0))), None);
+        assert_eq!(artist(best_lyrics(&hits, "", false, "Dirty Dog", None)), Some(("JMSN".into(), true)));
         // "Marvel83' - Dirty Dog", an instrumental: another artist's song of the same length is not it
-        assert_eq!(artist(best_lyrics(&hits, "Marvel83'", true, Some(183.0))), None);
+        assert_eq!(artist(best_lyrics(&hits, "Marvel83'", true, "Dirty Dog", Some(183.0))), None);
     }
 }
 
@@ -743,8 +1007,11 @@ mod net_tests {
     #[test]
     #[ignore]
     fn youtube_download_and_decode() {
-        let p = super::youtube_audio("FGBhQbmPwH8").unwrap();
-        let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", &p, "-t", "1", "-f", "f32le", "-"]).output().unwrap();
+        let p = std::env::temp_dir().join(format!("sonavelt-{}.audio", std::process::id()));
+        let result = super::download_to("FGBhQbmPwH8", &p);
+        let out = super::tool("ffmpeg").args(["-v", "error", "-i"]).arg(&p).args(["-t", "1", "-f", "f32le", "-"]).output().unwrap();
+        let _ = std::fs::remove_file(p);
+        result.unwrap();
         assert!(out.stdout.len() > 100_000, "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

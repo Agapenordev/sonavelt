@@ -90,7 +90,7 @@ fn grid_triangles(mesh: &mut egui::Mesh, n: u32) {
     }
 }
 
-/// The artwork stretched from a tiny texture: bilinear filtering does the blur for free.
+/// The artwork's blurred copy stretched across the window.
 pub fn blurred_cover(p: &Painter, r: Rect, tex: &egui::TextureHandle, t: f32, gain: f32) {
     let drift = vec2((t * 0.05).sin(), (t * 0.04).cos()) * r.width() * 0.03;
     let side = r.width().max(r.height()) * 1.25;
@@ -183,9 +183,9 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 
 /// A station with no logo to find (its site is down, or has none): its name on a tile of its own color.
 pub fn station_cover(p: &Painter, r: Rect, key: &str, name: &str, radius: u8) {
-    let h = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-    let fill: Color32 = egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, 0.4, 0.28, 1.0).into();
-    p.rect_filled(r, radius, fill);
+    let _ = key;
+    // the same quiet tile station logos sit on
+    p.rect_filled(r, radius, white(14));
     let size = (r.width() * 0.13).clamp(11.0, 36.0);
     let mut job = egui::text::LayoutJob::single_section(name.to_string(), egui::text::TextFormat::simple(FontId::new(size, serif()), white(230)));
     job.wrap = egui::text::TextWrapping { max_width: r.width() * 0.8, max_rows: 3, break_anywhere: false, overflow_character: Some('…') };

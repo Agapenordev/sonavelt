@@ -18,7 +18,7 @@ On Windows, Linux and Android. Free, no account, no ads.
 [![License: MIT](https://img.shields.io/badge/license-MIT-f8ead6)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-5c0f2a)
 
-<img src="docs/home.png" alt="Sonavelt on a computer: the sidebar with your library, Home with quick tiles and shelves of picks, and the queue panel on the right">
+<img src="docs/home.png" alt="Sonavelt on a computer: the sidebar with your library, and Home with a turning row of covers picked for you">
 
 </div>
 
@@ -42,7 +42,7 @@ On Windows, Linux and Android. Free, no account, no ads.
 <td><img src="site/img/android-lyrics.webp" alt="Now playing on a phone, with synced lyrics above the controls"></td>
 </tr>
 <tr>
-<td><img src="docs/radio.png" alt="Radio page on a computer with a grid of station logos and genre filters"></td>
+<td><img src="docs/radio.png" alt="Radio page on a computer: Our picks, Most loved and a genres menu above a grid of station logos"></td>
 <td><img src="site/img/android-radio.webp" alt="Radio page on a phone: genre chips and station logos"></td>
 </tr>
 <tr>
@@ -110,27 +110,48 @@ On both the computer and the phone:
 - **It learns from real listening only.** A play counts after 30 seconds. Skips, *Not
   interested* and *Don't recommend this artist* push things down. Block whole genres.
 - **Private session:** listen without anything being remembered.
-- **YouTube:** search, or paste a video or playlist link and keep it as a playlist. Songs are
-  cached for instant replay and seeking.
+- **YouTube:** search, or paste a video or playlist link and keep it as a playlist.
 - **Radio:** hand-picked stations, the most loved worldwide, genres and search, from
   [radio-browser.info](https://www.radio-browser.info). Shows the song on air. Dead streams are
   hidden; stations show their real logos.
 - **Your files:** MP3, FLAC, OGG, Opus, M4A and WAV, with their tags and cover art.
-- Favorites, playlists, queue, history, shuffle, M3U export.
+- Favorites, playlists, queue, history and M3U export.
 - Even out loudness, and Bass, Vocal and Bright equalizer presets.
 - In-app updates from GitHub releases.
 
 On the computer:
 
-- One search for YouTube, radio stations and your own songs, with your recent searches.
-- A queue panel next to every page: drag to reorder, remove, clear.
-- Sort any song list by title, artist or length, and add what you see to a playlist.
+- YouTube streams without saving a copy of every song. Right-click a song and choose
+  *Download for offline listening*, or use the download arrow on a playlist, mix or Favorites.
+  Without internet, downloaded songs and your files still play and the rest is greyed out.
+  Right-click a downloaded song to remove its download.
+  Clearing the old playback cache in Settings keeps offline downloads.
+- Search YouTube, radio stations and your own songs together. Searches stay on this device until
+  you remove them. Private sessions and pasted links stay out of search history. Open Search
+  with Ctrl+K or / and change search animations in Settings under Appearance.
+- Home opens with a turning row of covers picked for you, then Jump back in, more picks and
+  playlists made for you. It keeps personalized picks for three hours. Starter picks refresh after 30 minutes.
+  Use the refresh arrow to get new picks sooner.
+- Playlists open in their cover's colors with Play, Shuffle and Download. Under a short playlist,
+  *Recommended* suggests songs like the ones in it and changes every 15 minutes (Settings ›
+  Recommendations, or off).
+- Search starts with genres. After your first search it shows your recent searches next to the
+  songs you played last.
+- Radio's *Our picks* are shuffled for you each day, with stations like the ones you play first.
+- Drag songs to reorder the queue or save the entire queue as a playlist. Pin playlists
+  to the top of your playlists with the pin button.
+- Hover over the timeline to preview a time and prepare a jump. Click the speaker to mute or
+  restore the previous volume.
+- Select songs with Ctrl or Shift and add them to a playlist at once.
 - Skips the parts of music videos that aren't music (intros, skits, outros), as marked on
   [SponsorBlock](https://sponsor.ajay.app).
 - Crossfade and playback speed (pitch kept).
-- Picks up long mixes and sets where you left off; lyrics timing nudge; aura,
-  blurred cover or solid backgrounds; color moods; interface size; sleep timer; keyboard
-  shortcuts; system tray and close to tray; Discord status; on Linux, media keys, lock screen controls and desktop widgets (MPRIS).
+- First launch lets you preview Aura, Blurred cover (the default) and Solid, and choose sound and
+  motion preferences. Settings also has color moods and interface scaling.
+- Picks up long mixes and sets where you left off. Synced lyrics account for timing tags and
+  duration changes in slowed or sped-up versions.
+- Keyboard shortcuts, system tray, close to tray and Discord status. Linux also supports
+  media keys, lock screen controls and desktop widgets (MPRIS).
 
 On the phone: notification, lock screen and headphone controls; lyrics take the cover's place
 on their own.
@@ -145,6 +166,7 @@ on their own.
 | <kbd>Space</kbd> | Play or pause |
 | <kbd>←</kbd> <kbd>→</kbd> | Back or forward 5 seconds |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Volume |
+| <kbd>M</kbd> | Mute or restore volume |
 | <kbd>N</kbd> / <kbd>P</kbd> | Next / previous |
 | <kbd>F</kbd> | Favorite the current song |
 | <kbd>L</kbd> | Lyrics |
@@ -174,16 +196,18 @@ The Android app, with JDK 17+ and the Android SDK: see [android/README.md](andro
 <details>
 <summary><b>How it works</b></summary>
 
-- **Desktop UI:** [egui](https://github.com/emilk/egui) on OpenGL, painted by hand. The background
-  is a color mesh built from a 4×4 sample of the cover art.
+- **Desktop UI:** [egui](https://github.com/emilk/egui) on OpenGL, painted by hand. The default background
+  is a blurred copy of the cover art.
 - **Desktop audio:** `ffmpeg` decodes every source to raw PCM, played through
-  [cpal](https://github.com/RustAudio/cpal). YouTube comes through `yt-dlp`, streamed into the
-  player while the full file saves to the cache.
+  [cpal](https://github.com/RustAudio/cpal). The player looks up seekable audio directly from
+  YouTube and reuses the stream address when you jump through a song. It falls back to
+  `yt-dlp` when needed and buffers the start of one likely next song in memory.
 - **Android:** Kotlin and Jetpack Compose, playback through Media3 (ExoPlayer), YouTube through
   [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor). It ports the desktop's
   recommendation, radio and lyrics logic, with the same tests.
 - **Your data:** one `library.json`: `~/.config/sonavelt` on Linux, `%APPDATA%\sonavelt` on
-  Windows, the app's private storage on Android. Downloads and artwork live in the cache.
+  Windows, the app's private storage on Android. Desktop offline audio lives in the local
+  application data folder under `sonavelt/downloads`. Artwork stays in the cache.
 
 </details>
 

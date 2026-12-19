@@ -6,7 +6,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Shipped in 0.1
 
-- YouTube search and playback, streamed while it downloads, cached for instant replay
+- YouTube search and playback, with optional offline downloads on desktop
 - Internet radio: curated picks, most loved, 14 genres, search by name
 - Local files, with embedded cover art
 - Favorites, playlists with an Add songs picker, queue, recently played, Smart Shuffle
@@ -77,6 +77,21 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
   lock screen and headphone controls, and in-app updates. Released with every version as
   `sonavelt-android.apk`.
 
+## Shipped in 0.6
+
+- First-run background previews and sound preferences. Playback no longer pulses the background.
+- Home keeps picks between visits. Recent searches stay until cleared.
+- Lyrics follow speed edits automatically. The manual offset and sleep timer are gone.
+- Radio groups genres in a menu. Offline downloads are separate from streaming.
+- Home opens with a turning row of covers picked for you. Search starts with genres, then your
+  recent searches next to what you played last.
+- Playlists open in their cover's colors, with Play, Shuffle and Download, and suggest songs like
+  the ones in them.
+- Offline: downloaded songs and your files keep playing, the rest is greyed out. The Downloads
+  page is gone; a line above Settings shows downloads in progress.
+- Our picks on Radio differ for each person and day, with stations like yours first. Station logos
+  fill their cards.
+
 ## Next
 
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
@@ -97,4 +112,4 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 ## Not planned
 
 - Accounts, cloud sync or anything that needs a Sonavelt server. Your library stays a local file.
-- Downloading for redistribution. The YouTube cache exists for replay and seeking only.
+- Downloading for redistribution. Offline downloads are for personal playback.

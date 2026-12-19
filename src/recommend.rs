@@ -27,7 +27,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SONG_SEEDS: usize = 5;
 const GENRE_SEEDS: usize = 3;
 const MIX_LEN: usize = 15;
-const MAX_AGE_SECS: u64 = 6 * 3600;
 /// Seconds one play stands for in older history, recorded before listening time was.
 const PLAY_SECS: f64 = 180.0;
 /// A station needs this much listening before its genre becomes an interest.
@@ -119,8 +118,8 @@ pub struct Taste {
     cooled: Vec<String>,
     /// Times each pick was shown on Home.
     shown: HashMap<String, u32>,
-    /// Artists you've actually played: showing them again is never "ignored".
-    heard: HashSet<String>,
+    /// Evidence across songs by the same artist, including early skips.
+    affinity: HashMap<String, f64>,
     radio_tag: Option<String>,
     /// Writing systems of the songs you have (see `scripts`).
     scripts: HashSet<&'static str>,
@@ -147,7 +146,7 @@ impl Home {
     }
 
     pub fn stale(&self) -> bool {
-        self.shelves.is_empty() || now_secs().saturating_sub(self.made_at) > MAX_AGE_SECS
+        self.shelves.is_empty() || !self.newer_than(if self.seeded { 3 * 3600 } else { 30 * 60 })
     }
 
     pub fn newer_than(&self, secs: u64) -> bool {
@@ -310,23 +309,39 @@ pub fn taste(lib: &Library) -> Taste {
     for t in lib.favorites.iter().chain(lib.playlists.values().flatten()) {
         recency.entry(t.key()).or_insert_with(|| (t.clone(), 0.0));
     }
+    let mut affinity = HashMap::<String, f64>::new();
     let mut songs: Vec<(Track, f64)> = recency
         .into_values()
         .filter(|(t, _)| !t.is_radio() && !lib.dismissed(t))
         .filter_map(|(t, recent)| {
             let len = t.duration.unwrap_or(200.0).max(60.0);
             let skips = *fb.skips.get(&t.key()).unwrap_or(&0) as f64;
-            // full listens, each skip taking one away
-            let listens = ((listened(lib, &t) - skips * len) / len).max(0.0);
+            let listens = listened(lib, &t) / len;
             let (fav, pl) = (lib.is_fav(&t), in_playlist.contains(&t.key()));
-            let s = 2.0 * (1.0 + listens).ln() * (0.5 + 0.5 * recent) + if fav { 2.5 } else { 0.0 } + if pl { 1.0 } else { 0.0 };
-            // about one whole listen, a heart or a playlist: anything less is not a taste yet
-            (fav || pl || listens >= 0.9).then_some((t, s))
+            // A bulk playlist import is weaker evidence than replaying or hearting a song.
+            let signal = (1.0 + listens).ln() + if fav { 1.5 } else { 0.0 } - 0.7 * skips;
+            if fav || listens >= 0.5 || skips > 0.0 {
+                *affinity.entry(who(&t)).or_default() += signal.clamp(-2.0, 2.0);
+            }
+            let score = 2.0 * signal.max(0.0) * (0.6 + 0.4 * recent) + if pl { 0.5 } else { 0.0 };
+            (fav || (skips == 0.0 && pl) || listens - skips >= 0.6).then_some((t, score.max(0.1)))
         })
         .collect();
     songs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.title.cmp(&b.0.title)));
     let mut artists = HashSet::new();
-    let picked: Vec<(Track, f64)> = songs.into_iter().filter(|(t, _)| artists.insert(who(t))).take(SONG_SEEDS).collect();
+    // Reserve one slot for a recent strong listen so old favorites can't freeze the feed.
+    let recent = lib
+        .recent
+        .iter()
+        .take(5)
+        .find_map(|t| songs.iter().find(|(s, _)| s.source == t.source && listened(lib, s) >= 0.6 * s.duration.unwrap_or(200.0)).cloned());
+    let mut picked: Vec<(Track, f64)> = songs.into_iter().filter(|(t, _)| artists.insert(who(t))).take(SONG_SEEDS).collect();
+    if let Some((t, score)) = recent
+        && !artists.contains(&who(&t))
+    {
+        picked.truncate(SONG_SEEDS - 1);
+        picked.push((t, score));
+    }
     let top = picked.first().map_or(1.0, |(_, s)| *s);
     let song_seeds: Vec<(Track, f64)> = picked.into_iter().map(|(t, s)| (t, 0.5 + 0.5 * s / top)).collect();
     let song_time: f64 = song_seeds.iter().map(|(t, _)| listened(lib, t).max(PLAY_SECS)).sum();
@@ -412,7 +427,6 @@ pub fn taste(lib: &Library) -> Taste {
     let cooled = fb.unliked.iter().map(|t| artist_key(&t.artist)).filter(|a| !loved.contains(a)).collect();
     let known_songs = lib.recent.iter().chain(&lib.favorites).chain(lib.playlists.values().flatten()).chain(&fb.unliked).map(song).collect();
     let variants = interests.first().is_some_and(|i| matches!(i.title.as_str(), "Slowed + reverb" | "Sped up"));
-    let heard = lib.recent.iter().chain(&lib.favorites).map(who).collect();
     let scripts =
         lib.recent.iter().chain(&lib.favorites).chain(lib.playlists.values().flatten()).flat_map(|t| scripts(&format!("{} {}", t.title, t.artist))).collect();
     let radio_tag = tag_time.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|(t, _)| t);
@@ -425,7 +439,7 @@ pub fn taste(lib: &Library) -> Taste {
         genres: fb.hidden_genres.clone(),
         cooled,
         shown: fb.impressions.clone(),
-        heard,
+        affinity,
         radio_tag,
         scripts,
     }
@@ -443,17 +457,18 @@ fn rank(mixes: &[(f64, String, Vec<Track>)], taste: &Taste) -> Vec<(Track, Strin
     let mut artist_shown: HashMap<String, u32> = HashMap::new();
     for t in mixes.iter().flat_map(|(_, _, m)| m) {
         let a = who(t);
-        if !taste.heard.contains(&a) {
+        if taste.affinity.get(&a).is_none_or(|v| *v <= 0.0) {
             let n = artist_shown.entry(a).or_default();
             *n = (*n).max(*taste.shown.get(&t.key()).unwrap_or(&0));
         }
     }
 
-    // scored per song, so its uploads add up and show once, as the artist's own upload if possible
+    // Count each seed once per song, preferring the original upload.
     let mut score: HashMap<String, (Track, f64)> = HashMap::new();
     let mut why: HashMap<String, (f64, &str)> = HashMap::new();
     let better = |t: &Track| (artist_key(&t.artist) == who(t), !variant(t));
     for (weight, reason, mix) in mixes {
+        let mut votes = HashMap::new();
         for (pos, t) in mix.iter().take(MIX_LEN).enumerate() {
             let key = song(t);
             if taste.known.contains(&t.key())
@@ -470,12 +485,17 @@ fn rank(mixes: &[(f64, String, Vec<Track>)], taste: &Taste) -> Vec<(Track, Strin
             // shown and passed over: the song fades fast, an unfamiliar artist a little slower
             let ignored = 0.6f64.powi(*taste.shown.get(&t.key()).unwrap_or(&0) as i32) * 0.8f64.powi(*artist_shown.get(&who(t)).unwrap_or(&0) as i32);
             let remake = if variant(t) && !taste.variants { 0.4 } else { 1.0 };
-            let s = weight * cooled * ignored * remake / (1.0 + 0.12 * pos as f64);
+            let affinity = taste.affinity.get(&who(t)).copied().unwrap_or_default();
+            let s = weight * cooled * ignored * remake * (1.0 + 0.3 * affinity.clamp(-2.5, 3.0)) / (1.0 + 0.12 * pos as f64);
             let entry = score.entry(key.clone()).or_insert_with(|| (t.clone(), 0.0));
             if better(t) > better(&entry.0) {
                 entry.0 = t.clone();
             }
-            entry.1 += s;
+            let previous = votes.entry(key.clone()).or_insert(0.0);
+            if s > *previous {
+                entry.1 += s - *previous;
+                *previous = s;
+            }
             let best = why.entry(key).or_insert((0.0, reason));
             if s > best.0 {
                 *best = (s, reason);
@@ -484,13 +504,13 @@ fn rank(mixes: &[(f64, String, Vec<Track>)], taste: &Taste) -> Vec<(Track, Strin
     }
     let mut ranked: Vec<(Track, f64)> = score.into_values().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.title.cmp(&b.0.title)));
-    // artists you already play get one slot, so most picks are artists new to you
+    // Keep room for discovery even when one artist has a strong lead.
     let mut per_artist: HashMap<String, usize> = HashMap::new();
     ranked
         .into_iter()
         .filter(|(t, _)| {
             let a = who(t);
-            let cap = if taste.heard.contains(&a) { 1 } else { 2 };
+            let cap = if taste.affinity.get(&a).is_some_and(|v| *v < 1.0) { 1 } else { 2 };
             let n = per_artist.entry(a).or_default();
             *n += 1;
             *n <= cap
@@ -513,11 +533,11 @@ fn blend(ranked: &[(f64, Vec<Track>)], n: usize) -> Vec<Track> {
             if quotas[i] == 0 {
                 continue;
             }
-            match list[cursors[i]..].iter().position(|t| !seen.contains(&t.key())) {
+            match list[cursors[i]..].iter().position(|t| !seen.contains(&song(t))) {
                 Some(skip) => {
                     let t = &list[cursors[i] + skip];
                     cursors[i] += skip + 1;
-                    seen.insert(t.key());
+                    seen.insert(song(t));
                     out.push(t.clone());
                     quotas[i] -= 1;
                 }
@@ -555,7 +575,7 @@ pub fn build(taste: Taste) -> Home {
             });
         }
     } else {
-        // every interest's seeds and mixes, all in parallel
+        // Fetch interests in parallel, one mix at a time per interest.
         // per interest: its weight, its ranked picks with reasons, and its song radios
         type Picked = (f64, Vec<(Track, String)>, Vec<Shelf>);
         let ranked: Vec<Picked> = std::thread::scope(|s| {
@@ -575,10 +595,8 @@ pub fn build(taste: Taste) -> Home {
                                 (t, 0.8, reason)
                             }));
                         }
-                        let mixes: Vec<(f64, String, Vec<Track>)> = std::thread::scope(|s2| {
-                            let jobs: Vec<_> = seeds.iter().map(|(t, w, why)| s2.spawn(move || (*w, why.clone(), mix_for(t)))).collect();
-                            jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-                        });
+                        // Each extraction starts yt-dlp. Keep slots free for playback and searches.
+                        let mixes: Vec<_> = seeds.into_iter().map(|(t, w, why)| (w, why, mix_for(&t))).collect();
                         // a radio of each of your top songs: its own mix, cleaned like every pick
                         let radios = interest
                             .seeds
@@ -605,7 +623,7 @@ pub fn build(taste: Taste) -> Home {
         let (ranked, radios): (Vec<_>, Vec<_>) = ranked.into_iter().map(|(w, l, r)| ((w, l.into_iter().map(|(t, _)| t).collect::<Vec<_>>()), r)).unzip();
         home_why = why;
         let made = blend(&ranked, 16);
-        let mut used: HashSet<String> = made.iter().map(Track::key).collect();
+        let mut used: HashSet<String> = made.iter().map(song).collect();
         if !made.is_empty() {
             shelves.push(Shelf { title: "Made for you".into(), subtitle: "A mix of everything you listen to".into(), tracks: made });
         }
@@ -618,7 +636,7 @@ pub fn build(taste: Taste) -> Home {
         }
         mixes.extend(radios.into_iter().flatten());
         for (interest, (_, list)) in taste.interests.iter().zip(&ranked) {
-            let rest: Vec<Track> = list.iter().filter(|t| used.insert(t.key())).take(12).cloned().collect();
+            let rest: Vec<Track> = list.iter().filter(|t| used.insert(song(t))).take(12).cloned().collect();
             if rest.len() >= 6 {
                 shelves.push(Shelf { title: interest.title.clone(), subtitle: interest.subtitle.clone(), tracks: rest });
             }
@@ -670,13 +688,31 @@ fn mix_for(seed: &Track) -> Vec<Track> {
             _ => None,
         }),
     };
-    id.and_then(|id| sources::youtube_mix(&id, MIX_LEN).ok()).unwrap_or_default()
+    let mix = id.and_then(|id| sources::youtube_mix(&id, MIX_LEN).ok()).unwrap_or_default();
+    if !mix.is_empty() || who(seed).is_empty() {
+        return mix;
+    }
+    sources::youtube_search(&format!("{} official audio", who(seed)), MIX_LEN).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::Feedback;
+
+    #[test]
+    fn home_is_stable_between_scheduled_updates() {
+        let mut home = Home {
+            made_at: now_secs().saturating_sub(3600),
+            shelves: vec![Shelf { title: String::new(), subtitle: String::new(), tracks: vec![] }],
+            ..Default::default()
+        };
+        assert!(home.stale());
+        home.seeded = true;
+        assert!(!home.stale());
+        home.made_at -= 2 * 3600;
+        assert!(home.stale());
+    }
 
     fn yt(id: &str, artist: &str, secs: f64) -> Track {
         Track { title: id.into(), artist: artist.into(), source: Source::YouTube(id.into()), duration: Some(secs), art: None }
@@ -700,7 +736,7 @@ mod tests {
             genres: vec![],
             cooled: cooled.iter().map(|s| s.to_string()).collect(),
             shown: shown.iter().map(|(k, n)| (yt(k, "", 0.0).key(), *n)).collect(),
-            heard: HashSet::new(),
+            affinity: HashMap::new(),
             radio_tag: None,
             scripts: HashSet::new(),
         }
@@ -856,6 +892,37 @@ mod tests {
     }
 
     #[test]
+    fn repeat_listens_raise_new_songs_and_skips_lower_them() {
+        let liked = yt("repeat", "Ann", 180.0);
+        let skipped = yt("skip", "Bob", 180.0);
+        let mut lib = Library { recent: vec![skipped.clone(), liked.clone()], ..Default::default() };
+        lib.listened.insert(liked.key(), 540.0);
+        lib.feedback.skips.insert(skipped.key(), 2);
+        let mix = vec![yt("next", "Bob", 180.0), yt("new", "Carol", 180.0), yt("more", "Ann", 180.0)];
+        let ranked = rank(&[(1.0, String::new(), mix)], &taste(&lib));
+        assert_eq!(ranked.iter().map(|(t, _)| t.artist.as_str()).collect::<Vec<_>>(), ["Ann", "Carol", "Bob"]);
+    }
+
+    #[test]
+    fn recent_listens_can_displace_old_favorites() {
+        let latest = yt("latest", "New", 180.0);
+        let mut lib = Library { recent: vec![latest.clone()], ..Default::default() };
+        lib.listened.insert(latest.key(), 120.0);
+        lib.favorites = (0..8).map(|i| yt(&format!("old{i}"), &format!("artist{i}"), 180.0)).collect();
+        let seeds = song_seeds(&lib);
+        assert_eq!(seeds.len(), SONG_SEEDS);
+        assert!(seeds.contains(&latest.title));
+    }
+
+    #[test]
+    fn duplicate_uploads_in_one_mix_do_not_fake_agreement() {
+        let mix = vec![yt("original", "A", 190.0), yt("other", "B", 190.0), yt("other (lyrics)", "B", 190.0)];
+        let picks = rank(&[(1.0, String::new(), mix)], &taste_with(&[], &[], &[], &[]));
+        assert_eq!(picks.len(), 2);
+        assert_eq!(picks[0].0.title, "original");
+    }
+
+    #[test]
     fn rank_caps_each_artist_at_two() {
         let mix: Vec<Track> = (0..5).map(|i| yt(&format!("s{i}"), "Same Artist - Topic", 200.0)).collect();
         assert_eq!(rank(&[(1.0, String::new(), mix)], &taste_with(&[], &[], &[], &[])).len(), 2);
@@ -866,7 +933,7 @@ mod tests {
         let up = |title: &str, channel: &str| Track { source: Source::YouTube(format!("{title}{channel}")), ..yt(title, channel, 200.0) };
         let mut taste = taste_with(&[], &[], &[], &[]);
         taste.known_songs.insert(song(&up("David Kushner - Daylight (Official Music Video)", "David Kushner")));
-        taste.heard.insert("david kushner".into());
+        taste.affinity.insert("david kushner".into(), 0.8);
         let mix = vec![
             up("David Kushner - Daylight [Lyrics]", "7clouds"),
             up("David Kushner - California (slowed + reverb)", "Maria Males"),
@@ -878,8 +945,8 @@ mod tests {
         let r: Vec<(String, String)> = rank(&[(1.0, String::new(), mix)], &taste).into_iter().map(|(t, _)| (t.title, t.artist)).collect();
         let titles: Vec<&str> = r.iter().map(|(t, _)| t.as_str()).collect();
         assert!(!titles.iter().any(|t| t.contains("Daylight")), "a known song in another upload: {titles:?}");
-        assert_eq!(r[0], ("David Kushner - California (Official Audio)".into(), "David Kushner".into()), "two uploads add up, the artist's own shows");
-        assert!(!titles.contains(&"David Kushner - Hero"), "one pick per artist you already play: {titles:?}");
+        assert_eq!(r[0], ("David Kushner - California (Official Audio)".into(), "David Kushner".into()), "the artist's own upload shows");
+        assert!(!titles.contains(&"David Kushner - Hero"), "one pick for a casual listen: {titles:?}");
         assert_eq!(titles.last(), Some(&"Gigi Perez - Sailor Song (sped up)"), "remakes sink: {titles:?}");
     }
 

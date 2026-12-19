@@ -3,6 +3,7 @@
 mod art;
 mod audio;
 mod discord;
+mod home;
 mod library;
 mod logo;
 mod mpris;
@@ -17,8 +18,7 @@ mod viz;
 use art::ArtCache;
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
-use library::{Background, Eq, Library, Palette, Source, Track};
-use rand::seq::SliceRandom;
+use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -27,8 +27,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
 
-const GENRES: &[&str] =
-    &["lofi", "jazz", "house", "techno", "synthwave", "chillout", "hiphop", "rock", "classical", "ambient", "reggae", "kpop", "metal", "afrobeat"];
+// Keep the directory tags separate from the names shown in the menu.
+const GENRES: &[(&str, &str)] = &[
+    ("afrobeat", "Afrobeat"),
+    ("ambient", "Ambient"),
+    ("chillout", "Chillout"),
+    ("classical", "Classical"),
+    ("hiphop", "Hip-hop"),
+    ("house", "House"),
+    ("jazz", "Jazz"),
+    ("kpop", "K-pop"),
+    ("lofi", "Lo-fi"),
+    ("metal", "Metal"),
+    ("reggae", "Reggae"),
+    ("rock", "Rock"),
+    ("synthwave", "Synthwave"),
+    ("techno", "Techno"),
+];
 const ROW_H: f32 = 56.0;
 /// Seconds from which a track counts as a mix or set, whose place is remembered.
 const LONG: f64 = 20.0 * 60.0;
@@ -90,18 +105,27 @@ impl eframe::App for Window<'_> {
 }
 
 enum Msg {
+    /// The Radio page's picks, and why each station for you is there.
+    Picks(Vec<Track>, HashMap<String, String>),
     /// ffmpeg, yt-dlp or deno that couldn't be found.
     ToolsMissing(Vec<&'static str>),
     ToolsInstalled(Result<(), String>),
     Local(Vec<Track>),
-    YouTube(Result<Vec<Track>, String>),
-    Radio(Result<Vec<Track>, String>),
+    YouTube(String, Result<Vec<Track>, String>),
+    Radio(String, Result<Vec<Track>, String>),
+    SearchStations(String, Result<Vec<Track>, String>),
     /// The list saved from the last visit, for the list named by the label.
     RadioCached(String, Option<Vec<Track>>),
-    Resolved(u64, Result<String, String>),
-    /// Videos whose addresses were looked up, and the addresses found.
-    Warmed(Vec<String>, Vec<(String, String)>),
+    Downloaded(Track, Result<(), String>),
+    Removed(Track, Result<(), String>),
+    MissingDownloads(Vec<String>),
+    Cache(Result<u64, String>),
     Lyrics(String, Result<Lyrics, String>),
+    ArtistTracks(String, Result<Vec<Track>, String>),
+    /// Whether YouTube could be reached.
+    Online(bool),
+    /// Songs to suggest under a playlist.
+    Suggest(String, Vec<Track>),
     /// A video's parts without music, as (start, end) seconds.
     Offtopic(String, Vec<(f64, f64)>),
     RadioNow(u64, Option<String>),
@@ -128,6 +152,7 @@ enum View {
     Playlist(String),
     /// A playlist made for you, by its place in `Home::mixes`.
     Mix(usize),
+    Artist(String),
     Settings,
     /// Your own songs matching the search (a list source, not a page: they show on the Search page).
     Found,
@@ -141,13 +166,24 @@ enum Tab {
     Library,
 }
 
-/// A song list's column to sort by; `None` keeps the list's own order.
-#[derive(Clone, Copy, PartialEq)]
-enum Sort {
-    Title,
-    Artist,
-    Time,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Category {
+    Appearance,
+    Playback,
+    Library,
+    Recommendations,
+    App,
+    Shortcuts,
 }
+
+const CATEGORIES: [(Category, &str, &str); 6] = [
+    (Category::Appearance, icon::PALETTE, "Appearance"),
+    (Category::Playback, icon::WAVEFORM, "Playback"),
+    (Category::Library, icon::HARD_DRIVE, "Library"),
+    (Category::Recommendations, icon::SPARKLE, "Recommendations"),
+    (Category::App, icon::MONITOR, "App"),
+    (Category::Shortcuts, icon::KEYBOARD, "Shortcuts"),
+];
 
 enum Update {
     Idle,
@@ -169,12 +205,20 @@ enum Repeat {
 enum RowAct {
     Play(usize),
     Fav(usize),
+    Download(usize),
     Next(usize),
     Enqueue(usize),
     AddTo(usize, String),
     Remove(usize),
     Hide(usize),
     HideArtist(usize),
+    Artist(usize),
+}
+
+#[derive(Clone)]
+struct DragTracks {
+    tracks: Vec<Track>,
+    from: Option<usize>,
 }
 
 struct App {
@@ -185,50 +229,75 @@ struct App {
     aura: viz::Aura,
     level: f32,
     view: View,
-    yt_fallback: bool,
-    prefetched: HashSet<String>,
-    /// Direct audio addresses of YouTube songs the pointer rested on, by video id, with when they
-    /// were looked up, so a click starts at once.
-    warm: HashMap<String, (String, Instant)>,
-    warming: HashSet<String>,
+    station_retried: bool,
+    downloads: std::collections::VecDeque<Track>,
+    download_failures: usize,
+    warm: HashMap<String, (sources::Address, Instant)>,
+    shown: HashSet<String>,
+    hovered_song: Option<String>,
+    seek_hover: Option<f64>,
     /// Song the current station is playing, from its stream metadata.
     radio_now: Option<String>,
     radio_polled: Option<Instant>,
     home: recommend::Home,
+    /// The Stage layout's cover in front, and where its turn has got to.
+    stage: (usize, f32),
+    /// A shape reserved under the page, and the page's area: a collection header fills it with its cover's colors.
+    backdrop: Option<(egui::layers::ShapeIdx, Rect)>,
+    /// When the station list last changed, for its cards' entrance.
+    radio_since: f64,
+    /// Why each station in Our picks is there, for the ones picked for you.
+    radio_why: HashMap<String, String>,
+    home_checked: Instant,
+    /// No connection: only downloaded songs and your files play, the rest is greyed out.
+    offline: bool,
+    net_checked: Instant,
     view_since: f64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     local: Vec<Track>,
     yt: Vec<Track>,
     radios: Vec<Track>,
+    found_stations: Vec<Track>,
+    queue_name: String,
     radio_label: String,
     busy: HashSet<&'static str>,
     yt_query: String,
+    submitted: String,
     radio_query: String,
     filter: String,
     new_playlist: String,
     /// The New playlist button was clicked: its name field shows in its place. `Some(true)` on
     /// the first frame, to put the cursor in it.
     naming: Option<bool>,
+    /// Playlist being renamed from the context menu: (current name, draft, focus on first frame).
+    renaming: Option<(String, String, bool)>,
+    /// Multi-selected song keys and range anchor in the current list.
+    selected: HashSet<String>,
+    sel_anchor: Option<usize>,
+    /// Artist page YouTube results cached by normalized artist key.
+    artist_tracks: HashMap<String, Vec<Track>>,
+    /// Songs suggested under each playlist, how many sets have been asked for (each from another of its songs)
+    /// and when the last set came.
+    suggest: HashMap<String, (Vec<Track>, usize, f64)>,
+    /// Modal path inputs for playlist import and library restore.
+    import_modal: Option<(String, bool)>,
+    restore_modal: Option<(String, bool)>,
     queue: Vec<Track>,
     qpos: usize,
     current: Option<Track>,
     play_gen: u64,
     buffering: bool,
-    /// Shuffle: play the list in random order. Only the list itself, nothing mixed in.
-    shuffle: bool,
     repeat: Repeat,
     lyrics: HashMap<String, Result<Lyrics, String>>,
     lyric_line: Option<usize>,
-    sleep_at: Option<Instant>,
     toast: Option<(String, f64)>,
     last_time: f64,
-    listen_clock: Instant,
+    last_audio: f64,
     /// Seconds heard of the current song, and whether that has already counted as a play.
     session_heard: (f64, bool),
-    /// The no-lyrics spectrum: bar heights (falling smoothly) and their peak caps with hold time left.
+    /// Smoothed spectrum when there are no lyrics.
     bars: Vec<f32>,
-    peaks: Vec<(f32, f32)>,
     logo: egui::TextureHandle,
     tray: Option<tray::Handle>,
     mpris: Option<mpris::Mpris>,
@@ -250,21 +319,20 @@ struct App {
     fading: Option<(audio::Engine, Instant)>,
     /// The keyboard shortcuts sheet is open.
     keys_open: bool,
+    /// Action waiting for a new key press in Settings -> Shortcuts.
+    recording_shortcut: Option<Action>,
+    shortcut_note: Option<String>,
     /// Pages to go back and forward to.
     back: Vec<View>,
     fwd: Vec<View>,
     /// The queue panel on the right is open.
     panel: bool,
     tab: Tab,
+    category: Category,
     /// Your own songs matching the last search.
     found: Vec<Track>,
-    /// Column and ascending, for the song list on screen.
-    sort: Option<(Sort, bool)>,
     /// Non-music parts per YouTube video, looked up when it starts.
     offtopic: HashMap<String, Vec<(f64, f64)>>,
-    /// A resume point for a stream that can't seek yet; taken once its download lands.
-    pending_seek: Option<f64>,
-    cache_checked: Instant,
     picker: Option<String>,
     pick_query: String,
     genre_input: String,
@@ -302,7 +370,6 @@ impl App {
         let tray = tray::spawn(tray_tx, ctx.clone());
         let mut app = Self {
             bars: vec![],
-            peaks: vec![],
             logo: logo_texture(&ctx),
             tray,
             mpris,
@@ -320,14 +387,21 @@ impl App {
             offtopic: HashMap::new(),
             fading: None,
             keys_open: false,
+            recording_shortcut: None,
+            shortcut_note: None,
+            renaming: None,
+            selected: HashSet::new(),
+            sel_anchor: None,
+            artist_tracks: HashMap::new(),
+            suggest: HashMap::new(),
+            import_modal: None,
+            restore_modal: None,
             back: vec![],
             fwd: vec![],
             panel: false,
             tab: Tab::Songs,
+            category: Category::Appearance,
             found: vec![],
-            sort: None,
-            pending_seek: None,
-            cache_checked: Instant::now(),
             picker: None,
             pick_query: String::new(),
             genre_input: String::new(),
@@ -341,22 +415,35 @@ impl App {
             aura: viz::Aura::new(),
             level: 0.0,
             view: View::Home,
-            yt_fallback: false,
-            prefetched: HashSet::new(),
+            station_retried: false,
+            downloads: Default::default(),
+            download_failures: 0,
             warm: HashMap::new(),
-            warming: HashSet::new(),
+            shown: HashSet::new(),
+            hovered_song: None,
+            seek_hover: None,
             radio_now: None,
             radio_polled: None,
             home: recommend::Home::load(),
+            stage: (3, 0.0),
+            backdrop: None,
+            radio_since: 0.0,
+            radio_why: HashMap::new(),
+            home_checked: Instant::now(),
+            offline: false,
+            net_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             view_since: 0.0,
             tx,
             rx,
             local: vec![],
             yt: vec![],
             radios: sources::curated_radios(),
+            found_stations: vec![],
+            queue_name: String::new(),
             radio_label: "Our picks".into(),
             busy: HashSet::new(),
             yt_query: String::new(),
+            submitted: String::new(),
             radio_query: String::new(),
             filter: String::new(),
             new_playlist: String::new(),
@@ -366,25 +453,45 @@ impl App {
             current: None,
             play_gen: 0,
             buffering: false,
-            shuffle: false,
             repeat: Repeat::Off,
             lyrics: HashMap::new(),
             lyric_line: None,
-            sleep_at: None,
             toast: None,
             last_time: 0.0,
-            listen_clock: Instant::now(),
+            last_audio: 0.0,
             session_heard: (0.0, false),
             lib,
         };
         app.scan();
+        if !app.lib.downloads.is_empty() {
+            let saved = app.lib.downloads.clone();
+            app.spawn("check-downloads", move || {
+                let missing = saved
+                    .into_iter()
+                    .filter(|t| match &t.source {
+                        Source::YouTube(id) => sources::offline_path(id).is_none_or(|p| matches!(p.try_exists(), Ok(false))),
+                        _ => true,
+                    })
+                    .map(|t| t.key())
+                    .collect();
+                Msg::MissingDownloads(missing)
+            });
+        }
         app.spawn("tools", || Msg::ToolsMissing(tools::missing()));
         app.check_update(true);
         if app.home.stale() {
             app.refresh_home();
         }
-        // resume where you left off: last song loaded, paused, and ready to start at once
-        if let Some(t) = app.lib.recent.first().cloned() {
+        // resume where you left off: restore queue if saved, else last song, paused and ready
+        if !app.lib.queue.is_empty() {
+            app.queue = app.lib.queue.clone();
+            app.qpos = app.lib.qpos.min(app.queue.len() - 1);
+            let t = app.queue[app.qpos].clone();
+            app.current = Some(t.clone());
+            app.resume = (app.lib.resume > 0.0 && app.lib.recent.first().is_some_and(|r| r.source == t.source)).then_some(app.lib.resume);
+            app.fetch_lyrics();
+            app.warm_up(&[t]);
+        } else if let Some(t) = app.lib.recent.first().cloned() {
             app.queue = vec![t.clone()];
             app.current = Some(t.clone());
             app.resume = (app.lib.resume > 0.0).then_some(app.lib.resume);
@@ -392,10 +499,11 @@ impl App {
             app.warm_up(&[t]);
         }
         app.warm_home();
+        app.load_picks();
         // once a day, every station list and its logos, saved so the Radio page opens ready
         if sources::radio_lists_stale() {
             std::thread::spawn(|| {
-                for (q, by_tag) in std::iter::once(("", false)).chain(GENRES.iter().map(|g| (*g, true))) {
+                for (q, by_tag) in std::iter::once(("", false)).chain(GENRES.iter().map(|&(tag, _)| (tag, true))) {
                     if let Ok(list) = sources::radio_search(q, by_tag) {
                         art::warm_disk(list);
                     }
@@ -426,15 +534,24 @@ impl App {
     fn search_youtube(&mut self) {
         let q = self.yt_query.trim().to_string();
         if !q.is_empty() {
-            self.spawn("yt", move || Msg::YouTube(sources::youtube_search(&q, 24)));
+            if !self.private {
+                self.lib.searched(&q);
+            }
+            self.submitted = q.clone();
+            self.yt.clear();
+            self.spawn("yt", move || Msg::YouTube(q.clone(), sources::youtube_search(&q, 24)));
         }
     }
 
     fn search_radio(&mut self, query: String, by_tag: bool, label: String) {
+        if label != self.radio_label {
+            self.radios.clear();
+        }
         self.radio_label = label.clone();
-        let q = query.clone();
-        self.spawn("radio-cached", move || Msg::RadioCached(label, sources::radio_cached(&q, by_tag)));
-        self.spawn("radio", move || Msg::Radio(sources::radio_search(&query, by_tag)));
+        self.radio_query = if by_tag { String::new() } else { query.clone() };
+        let (q, cached_label) = (query.clone(), label.clone());
+        self.spawn("radio-cached", move || Msg::RadioCached(cached_label, sources::radio_cached(&q, by_tag)));
+        self.spawn("radio", move || Msg::Radio(label, sources::radio_search(&query, by_tag)));
     }
 
     fn fetch_lyrics(&mut self) {
@@ -449,27 +566,17 @@ impl App {
     // ---------- playback ----------
 
     /// Play a whole list (library, favorites, playlist) starting at `i`.
-    fn play_list(&mut self, mut list: Vec<Track>, i: usize) {
-        if self.shuffle && !list[i].is_radio() {
-            let first = list.remove(i);
-            list.shuffle(&mut rand::rng());
-            list.insert(0, first);
-            self.queue = list;
-            self.qpos = 0;
+    fn play_list(&mut self, list: Vec<Track>, i: usize) {
+        let (list, i) = if self.offline {
+            match playable(list, i, |t| self.lib.offline_ok(t)) {
+                Some(found) => found,
+                None => return self.toast("Not downloaded. It plays again once you're online"),
+            }
         } else {
-            self.queue = list;
-            self.qpos = i;
-        }
-        self.start();
-    }
-
-    fn shuffle_play(&mut self, mut list: Vec<Track>) {
-        if list.is_empty() {
-            return;
-        }
-        list.shuffle(&mut rand::rng());
+            (list, i)
+        };
         self.queue = list;
-        self.qpos = 0;
+        self.qpos = i;
         self.start();
     }
 
@@ -500,9 +607,10 @@ impl App {
             self.remember_position();
         }
         self.play_gen += 1;
+        self.seek_hover = None;
         self.lyric_line = None;
         self.buffering = false;
-        self.pending_seek = None;
+        self.last_audio = 0.0;
         let at = self.resume.take().filter(|_| self.current.as_ref().is_some_and(|c| c.source == t.source));
         let at = at.or_else(|| self.lib.positions.get(&t.key()).copied()).unwrap_or(0.0);
         if at > 0.0 && t.duration.is_some_and(|d| d >= LONG) {
@@ -514,40 +622,25 @@ impl App {
         match &t.source {
             Source::Local(p) => engine.play(&p.display().to_string(), at),
             Source::Radio(u) => engine.play(u, 0.0),
-            // already downloaded: instant. Otherwise stream while yt-dlp downloads (from the start: a pipe can't seek).
-            Source::YouTube(id) => match sources::youtube_cached(id) {
-                Some(path) => engine.play(&path, at),
-                None if let Some((url, _)) = self.warm.remove(id).filter(|(_, at)| at.elapsed().as_secs() < 3600) => {
-                    engine.play(&url, at);
-                    // the address plays now; the cache copy is for replays
-                    if self.prefetched.insert(id.clone()) {
-                        let id = id.clone();
-                        std::thread::spawn(move || sources::youtube_audio(&id));
+            Source::YouTube(id) => {
+                if let Some(path) = self.lib.download_path(&t) {
+                    engine.play(&path.to_string_lossy(), at);
+                } else {
+                    let address = self.warm.entry(id.clone()).or_insert_with(|| (Default::default(), Instant::now()));
+                    if address.1.elapsed().as_secs() >= 3600 || address.0.failed() {
+                        *address = (Default::default(), Instant::now());
                     }
+                    engine.start(audio::Input::YouTube(id.clone(), address.0.clone()), at);
                 }
-                None => match sources::youtube_stream(id) {
-                    Ok(pipe) => {
-                        engine.play_reader(pipe);
-                        self.pending_seek = (at > 0.0).then_some(at);
-                    }
-                    Err(e) => {
-                        engine.stop();
-                        self.toast(e);
-                    }
-                },
-            },
+            }
         }
-        self.yt_fallback = false;
+        self.station_retried = false;
         self.radio_now = None;
         self.radio_polled = None;
         if !self.private {
             self.lib.played(&t);
         }
         self.session_heard = (0.0, false);
-        // the starter page gives way to real picks once there's some listening to go on
-        if !self.home.seeded && self.lib.recent.iter().filter(|t| !t.is_radio()).count() >= 3 {
-            self.refresh_home();
-        }
         if let Source::YouTube(id) = &t.source
             && self.lib.settings.skip_offtopic
             && !self.offtopic.contains_key(id)
@@ -557,57 +650,62 @@ impl App {
         }
         self.current = Some(t);
         self.fetch_lyrics();
-        self.prefetch_next();
-        let upcoming: Vec<Track> = self.queue.iter().skip(self.qpos + 2).take(3).cloned().collect();
-        self.warm_up(&upcoming);
     }
 
     /// Look up the audio addresses of YouTube songs you're likely to play next (the top picks, the
     /// top search results, the next in the queue, the one under the pointer), so they start at once.
     fn warm_up<'a>(&mut self, tracks: impl IntoIterator<Item = &'a Track>) {
-        let fresh = |w: &HashMap<String, (String, Instant)>, id: &String| w.get(id).is_some_and(|(_, at)| at.elapsed().as_secs() < 3600);
-        let ids: Vec<String> = tracks
-            .into_iter()
-            .filter_map(|t| match &t.source {
-                Source::YouTube(id) => Some(id.clone()),
-                _ => None,
-            })
-            .filter(|id| !fresh(&self.warm, id) && !self.warming.contains(id) && sources::youtube_cached(id).is_none())
-            .take(6)
-            .collect();
-        // a few lookups at a time is plenty, and keeps YouTube from seeing a flood
-        if ids.is_empty() || self.warming.len() >= 12 {
-            return;
+        self.warm.retain(|_, (url, at)| at.elapsed().as_secs() < if url.failed() { 60 } else { 3600 });
+        let mut slots = 2usize.saturating_sub(self.warm.values().filter(|(url, _)| url.resolving()).count());
+        for t in tracks {
+            if slots == 0 {
+                break;
+            }
+            let Source::YouTube(id) = &t.source else { continue };
+            if self.warm.contains_key(id) || self.lib.download_path(t).is_some() {
+                continue;
+            }
+            let address = sources::Address::default();
+            self.warm.insert(id.clone(), (address.clone(), Instant::now()));
+            let id = id.clone();
+            std::thread::spawn(move || {
+                sources::youtube_urls(&id, &address);
+            });
+            slots -= 1;
         }
-        self.warming.extend(ids.iter().cloned());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let found = sources::youtube_urls(&ids);
-            let _ = tx.send(Msg::Warmed(ids, found));
-            ctx.request_repaint();
-        });
+    }
+
+    fn prepare(&mut self, t: &Track) {
+        if let Source::YouTube(id) = &t.source
+            && self.lib.download_path(t).is_none()
+            && self.current.as_ref().is_none_or(|cur| cur.source != t.source || !self.engine.as_ref().is_ok_and(|e| e.active()))
+            && let Ok(engine) = &mut self.engine
+        {
+            let (address, since) = self.warm.entry(id.clone()).or_insert_with(|| (Default::default(), Instant::now()));
+            if since.elapsed().as_secs() >= 3600 {
+                *address = Default::default();
+                *since = Instant::now();
+            }
+            engine.prepare(id, address.clone());
+        }
     }
 
     /// The picks at the top of Home, the likeliest to be clicked.
     fn warm_home(&mut self) {
-        let top: Vec<Track> = self.home.shelves.first().map(|s| s.tracks.iter().take(6).cloned().collect()).unwrap_or_default();
+        let top: Vec<Track> = self.home.shelves.first().map(|s| s.tracks.iter().take(2).cloned().collect()).unwrap_or_default();
         self.warm_up(&top);
-    }
-
-    /// Download the next YouTube song in the background so it starts instantly.
-    fn prefetch_next(&mut self) {
-        let Some(Source::YouTube(id)) = self.queue.get(self.qpos + 1).map(|t| t.source.clone()) else { return };
-        if self.prefetched.insert(id.clone()) && sources::youtube_cached(&id).is_none() {
-            std::thread::spawn(move || sources::youtube_audio(&id));
+        if self.view == View::Home
+            && let Some(t) = top.first()
+        {
+            self.prepare(t);
         }
     }
 
-    /// The stream failed (YouTube refuses one now and then): retry once as a full download.
     /// A station stopped answering: look for where it moved, once per play.
     fn station_fallback(&mut self) -> bool {
         let Some(t) = self.current.clone().filter(|t| t.is_radio()) else { return false };
         let Source::Radio(dead) = t.source else { return false };
-        if std::mem::replace(&mut self.yt_fallback, true) {
+        if std::mem::replace(&mut self.station_retried, true) {
             return false;
         }
         self.buffering = true;
@@ -616,21 +714,13 @@ impl App {
         true
     }
 
-    fn youtube_fallback(&mut self) -> bool {
-        let Some(Source::YouTube(id)) = self.current.as_ref().map(|t| t.source.clone()) else { return false };
-        if self.yt_fallback {
-            return false;
-        }
-        self.yt_fallback = true;
-        self.buffering = true;
-        let generation = self.play_gen;
-        self.spawn("resolve", move || Msg::Resolved(generation, sources::youtube_audio(&id)));
-        true
-    }
-
     fn next(&mut self, auto: bool) {
         // skipping in the first 30 seconds says you didn't want it
-        if let Some(t) = self.current.clone().filter(|t| !self.private && !auto && !t.is_radio() && self.playing() && self.position() < 30.0) {
+        if let Some(t) = self
+            .current
+            .clone()
+            .filter(|t| !self.private && !auto && !t.is_radio() && self.playing() && self.session_heard.0 >= 1.0 && self.session_heard.0 < 30.0)
+        {
             self.lib.skipped(&t);
         }
         if auto && self.repeat == Repeat::One {
@@ -666,14 +756,15 @@ impl App {
         };
         // a song that was ending starts over next time instead of finishing at once
         self.lib.resume = if e.duration().is_some_and(|d| at > d - 5.0) { 0.0 } else { at };
+        self.lib.queue = self.queue.iter().take(200).cloned().collect();
+        self.lib.qpos = self.qpos.min(self.lib.queue.len().saturating_sub(1));
         self.remember_position();
         self.lib.save();
     }
 
     /// Keep the spot in a long mix or set you're leaving, to pick up there next time; forget it once it's done.
     fn remember_position(&mut self) {
-        // still waiting to seek to the saved spot: the position isn't real yet
-        let Some(t) = self.current.as_ref().filter(|t| !t.is_radio() && !self.private && self.pending_seek.is_none()) else { return };
+        let Some(t) = self.current.as_ref().filter(|t| !t.is_radio() && !self.private) else { return };
         let Some(d) = self.duration().filter(|d| *d >= LONG) else { return };
         let at = self.position();
         if at > 60.0 && at < d - 60.0 {
@@ -684,29 +775,14 @@ impl App {
         self.lib.save();
     }
 
-    /// Jump over what shouldn't play: a resume point a stream couldn't seek to yet, or a part of a video without music.
     fn skip_tick(&mut self) {
-        let Some(Source::YouTube(id)) = self.current.as_ref().map(|t| t.source.clone()) else { return };
-        let pos = self.position();
-        let part = self.offtopic.get(&id).filter(|_| self.lib.settings.skip_offtopic).and_then(|v| v.iter().find(|(a, b)| pos >= *a && pos < b - 1.0));
-        let Some(to) = self.pending_seek.or(part.map(|p| p.1)) else { return };
-        if !self.playing() {
+        let Some(Source::YouTube(id)) = self.current.as_ref().map(|t| &t.source) else { return };
+        if !self.lib.settings.skip_offtopic || !self.playing() || self.loading() {
             return;
         }
-        let Ok(e) = &self.engine else { return };
-        // a first-time stream can't seek until its download is in the cache; look once a second
-        if !e.seekable() {
-            if self.cache_checked.elapsed() < Duration::from_secs(1) {
-                return;
-            }
-            self.cache_checked = Instant::now();
-            if sources::youtube_cached(&id).is_none() {
-                return;
-            }
-        }
-        if self.pending_seek.take().is_none() {
-            self.toast("Skipped a part without music");
-        }
+        let pos = self.position();
+        let Some(&(_, to)) = self.offtopic.get(id).and_then(|v| v.iter().find(|(a, b)| pos >= *a && pos < b - 1.0)) else { return };
+        self.toast("Skipped a part without music");
         if self.duration().is_some_and(|d| to >= d - 1.0) {
             self.next(true);
         } else {
@@ -714,19 +790,19 @@ impl App {
         }
     }
 
-    /// Hear changed sound settings now: restart from the same spot. Piped YouTube streams change on the next song.
+    /// Hear changed sound settings now: restart from the same spot.
     fn apply_sound(&mut self) {
         let live = self.current.as_ref().is_some_and(|t| t.is_radio());
         let Ok(e) = &mut self.engine else { return };
         let (filter, speed) = (self.lib.settings.audio_filter(!live), if live { 1.0 } else { self.lib.settings.speed as f64 });
-        if (filter == e.filter && speed == e.speed) || (e.active() && !e.seekable()) {
+        if filter == e.filter && speed == e.speed {
             return;
         }
         let at = if live { 0.0 } else { e.position() }; // a live stream just reconnects
         e.filter = filter;
         e.speed = speed;
         if e.active() {
-            e.seek(at);
+            e.restart(at);
         }
     }
 
@@ -752,7 +828,10 @@ impl App {
         if !has_next || !self.duration().is_some_and(|d| d > left * 3.0 && self.position() >= d - left) {
             return;
         }
-        let Ok(fresh) = audio::Engine::new() else { return };
+        let Ok(mut fresh) = audio::Engine::new() else { return };
+        if let Ok(current) = &mut self.engine {
+            fresh.take_prepared(current);
+        }
         fresh.set_volume(0.0);
         let old = std::mem::replace(&mut self.engine, Ok(fresh));
         self.next(true);
@@ -788,24 +867,16 @@ impl App {
 
     fn seek(&mut self, t: f64) {
         self.end_fade();
-        let Some(cur) = self.current.clone() else { return };
-        let Ok(e) = &mut self.engine else { return };
-        if e.seekable() {
-            if !cur.is_radio() {
-                e.seek(t);
-            }
-        } else if let Source::YouTube(id) = &cur.source {
-            // streamed songs become seekable once the download lands in the cache
-            match sources::youtube_cached(id) {
-                Some(path) => e.play(&path, t.max(0.0)),
-                None => self.toast("Still downloading, seeking works in a moment"),
-            }
+        if self.current.as_ref().is_some_and(|t| !t.is_radio())
+            && let Ok(e) = &mut self.engine
+        {
+            e.seek(t);
         }
     }
 
     /// Waiting for the first audio: a download, a stream starting up, a radio connecting.
     fn loading(&self) -> bool {
-        self.buffering || (self.playing() && self.position() < 0.05)
+        self.buffering || (self.playing() && self.engine.as_ref().is_ok_and(|e| e.elapsed_audio() < 0.05))
     }
 
     fn playing(&self) -> bool {
@@ -849,8 +920,28 @@ impl App {
 
     fn entered(&mut self) {
         self.view_since = self.ctx.input(|i| i.time);
+        if self.view == View::Home {
+            // the stage sweeps in from the first pick to the fourth
+            self.stage = (3, 0.0);
+        }
         self.filter.clear();
-        self.sort = None;
+        self.selected.clear();
+        self.sel_anchor = None;
+        if let View::Artist(name) = self.view.clone() {
+            let key = library::artist_key(&name);
+            if !self.artist_tracks.contains_key(&key) {
+                let query = format!("{name} official audio");
+                self.spawn("artist", move || Msg::ArtistTracks(key, sources::youtube_search(&query, 24)));
+            }
+        }
+        if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent) {
+            let list = track_source(&self.view, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found);
+            let first: Vec<_> = list.iter().take(2).cloned().collect();
+            self.warm_up(&first);
+            if let Some(t) = first.first() {
+                self.prepare(t);
+            }
+        }
     }
 
     /// The search box: YouTube, stations and your own songs at once.
@@ -860,19 +951,47 @@ impl App {
             return;
         }
         self.search_youtube();
-        if !self.private {
-            self.lib.searched(&q);
-        }
-        // a pasted link is a YouTube video or playlist, not a station name
+        self.found_stations.clear();
+        self.busy.remove("search-stations");
         if !q.starts_with("http") {
-            self.search_radio(q.clone(), false, format!("“{q}”"));
+            let query = q.clone();
+            self.spawn("search-stations", move || Msg::SearchStations(query.clone(), sources::radio_search(&query, false)));
         }
         let lib = &self.lib;
-        self.found = find_in(lib.favorites.iter().chain(lib.playlists.values().flatten()).chain(&lib.recent).chain(&self.local), &q);
+        self.found = find_in(lib.favorites.iter().chain(lib.playlists.values().flatten()).chain(&lib.downloads).chain(&lib.recent).chain(&self.local), &q);
         if self.view != View::YouTube {
             self.tab = Tab::Songs;
         }
         self.set_view(View::YouTube);
+    }
+
+    fn toggle_favorite(&mut self, t: &Track) {
+        self.lib.toggle_fav(t);
+    }
+
+    fn download(&mut self, tracks: &[Track]) {
+        let before = self.downloads.len();
+        let new = new_downloads(tracks, self.lib.downloads.iter().chain(&self.downloads));
+        self.downloads.extend(new);
+        if self.downloads.len() == before {
+            self.toast("No new YouTube songs to download");
+        } else {
+            self.toast(format!("Queued {} for offline listening", self.downloads.len() - before));
+            if before == 0 {
+                self.download_failures = 0;
+                self.download_next();
+            }
+        }
+    }
+
+    fn download_next(&mut self) {
+        if let Some(t) = self.downloads.front().cloned() {
+            self.spawn("download", move || {
+                let Source::YouTube(id) = &t.source else { unreachable!() };
+                let result = sources::download(id);
+                Msg::Downloaded(t, result)
+            });
+        }
     }
 
     fn apply(&mut self, act: RowAct, list: &[Track]) {
@@ -881,13 +1000,23 @@ impl App {
                 self.qpos = i;
                 self.start();
             }
+            RowAct::Play(i) if self.offline && !self.lib.offline_ok(&list[i]) => self.toast("Not downloaded. It plays again once you're online"),
             RowAct::Play(i) if matches!(self.view, View::YouTube | View::Radio | View::NowPlaying) || list[i].is_radio() => self.play_now(list[i].clone()),
             RowAct::Play(i) => self.play_list(list.to_vec(), i),
-            RowAct::Fav(i) => {
-                self.lib.toggle_fav(&list[i]);
-                if !self.lib.is_fav(&list[i]) {
-                    self.refresh_home(); // un-hearted: rebuild picks without it
+            RowAct::Download(i) => {
+                let t = list[i].clone();
+                if self.lib.download_path(&t).is_some() {
+                    self.spawn("remove", move || {
+                        let Source::YouTube(id) = &t.source else { unreachable!() };
+                        let result = sources::remove_download(id);
+                        Msg::Removed(t, result)
+                    });
+                } else {
+                    self.download(&[t]);
                 }
+            }
+            RowAct::Fav(i) => {
+                self.toggle_favorite(&list[i]);
             }
             RowAct::Hide(i) => {
                 self.lib.hide(&list[i]);
@@ -896,6 +1025,12 @@ impl App {
             RowAct::HideArtist(i) => {
                 self.lib.hide_artist(&list[i]);
                 self.toast(format!("No more {} in your picks", list[i].artist));
+            }
+            RowAct::Artist(i) => {
+                let (_, artist) = shown(&list[i]);
+                if !artist.trim().is_empty() {
+                    self.set_view(View::Artist(artist));
+                }
             }
             RowAct::Next(i) => {
                 let at = if self.current.is_some() { (self.qpos + 1).min(self.queue.len()) } else { 0 };
@@ -924,7 +1059,7 @@ impl App {
                     }
                     self.lib.save();
                 }
-                View::Favorites => self.lib.toggle_fav(&list[i]),
+                View::Favorites => self.toggle_favorite(&list[i]),
                 View::Recent => self.lib.forget(&list[i]),
                 _ => {}
             },
@@ -935,8 +1070,28 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         self.art.poll(ctx);
-        if let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(WARM))) {
-            self.warm_up(&[Track { title: String::new(), artist: String::new(), source: Source::YouTube(id), duration: None, art: None }]);
+        // checked often while offline, so songs come back soon after the connection does
+        let every = if self.offline { 5 } else { 30 };
+        if self.net_checked.elapsed().as_secs() >= every && !self.busy.contains("net") {
+            self.net_checked = Instant::now();
+            self.spawn("net", || Msg::Online(sources::online()));
+        }
+        let hover = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(WARM)));
+        let hover = hover.filter(|id| !matches!(self.current.as_ref().map(|t| &t.source), Some(Source::YouTube(cur)) if cur == id && self.playing()));
+        if hover != self.hovered_song {
+            self.hovered_song = hover.clone();
+            if let Some(id) = hover {
+                let t = Track { title: String::new(), artist: String::new(), source: Source::YouTube(id), duration: None, art: None };
+                self.prepare(&t);
+            }
+        } else if self.hovered_song.is_none()
+            && self.seek_hover.is_none()
+            && self.playing()
+            && self.duration().is_some_and(|d| d - self.position() < 30.0)
+            && self.repeat != Repeat::One
+            && let Some(next) = self.queue.get(self.qpos + 1).cloned()
+        {
+            self.prepare(&next);
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -944,13 +1099,19 @@ impl App {
                     self.busy.remove("local");
                     self.local = v;
                 }
-                Msg::YouTube(r) => {
+                Msg::YouTube(q, r) => {
+                    if q != self.submitted {
+                        continue;
+                    }
                     self.busy.remove("yt");
                     match r {
                         Ok(v) => {
                             self.yt = v;
-                            let top: Vec<Track> = self.yt.iter().take(6).cloned().collect();
+                            let top: Vec<Track> = self.yt.iter().take(2).cloned().collect();
                             self.warm_up(&top);
+                            if let Some(first) = top.first() {
+                                self.prepare(first);
+                            }
                         }
                         Err(e) => self.toast(e),
                     }
@@ -974,7 +1135,20 @@ impl App {
                         }
                     }
                 }
-                Msg::Radio(r) => {
+                Msg::SearchStations(query, result) => {
+                    if query == self.submitted {
+                        self.busy.remove("search-stations");
+                        match result {
+                            Ok(stations) => self.found_stations = stations,
+                            Err(e) if self.tab == Tab::Stations => self.toast(e),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Msg::Radio(label, r) => {
+                    if label != self.radio_label {
+                        continue;
+                    }
                     self.busy.remove("radio");
                     match r {
                         Ok(v) => {
@@ -982,9 +1156,16 @@ impl App {
                             for t in &v {
                                 self.art.get(t);
                             }
-                            self.radios = v;
+                            self.set_radios(v);
                         }
                         Err(e) => self.toast(format!("Radio directory unreachable: {e}")),
+                    }
+                }
+                Msg::Picks(list, why) => {
+                    self.busy.remove("radio");
+                    if self.radio_label == "Our picks" {
+                        self.radio_why = why;
+                        self.set_radios(list);
                     }
                 }
                 Msg::RadioCached(label, list) => {
@@ -994,26 +1175,53 @@ impl App {
                         for t in &v {
                             self.art.get(t);
                         }
-                        self.radios = v;
+                        self.set_radios(v);
                     }
                 }
-                Msg::Warmed(asked, found) => {
-                    for id in &asked {
-                        self.warming.remove(id);
-                    }
-                    for (id, url) in found {
-                        self.warm.insert(id, (url, Instant::now()));
-                    }
-                }
-                Msg::Resolved(generation, r) => {
-                    self.busy.remove("resolve");
-                    if generation == self.play_gen {
-                        self.buffering = false;
-                        match (r, &mut self.engine) {
-                            (Ok(path), Ok(e)) => e.play(&path, 0.0),
-                            (Err(e), _) => self.toast(format!("YouTube: {e}")),
-                            _ => {}
+                Msg::Downloaded(t, result) => {
+                    self.busy.remove("download");
+                    self.downloads.pop_front();
+                    match result {
+                        Ok(()) => {
+                            self.lib.downloads.push(t);
+                            self.lib.save();
                         }
+                        Err(e) => {
+                            self.download_failures += 1;
+                            self.toast(format!("{} · {e}", t.title));
+                        }
+                    }
+                    if self.downloads.is_empty() {
+                        match self.download_failures {
+                            0 => self.toast("Saved for offline listening"),
+                            n => self.toast(format!("{n} failed to download · Try again from the song or playlist")),
+                        }
+                    }
+                    self.download_next();
+                }
+                Msg::MissingDownloads(missing) => {
+                    self.busy.remove("check-downloads");
+                    if !missing.is_empty() {
+                        self.lib.downloads.retain(|t| !missing.contains(&t.key()));
+                        self.lib.save();
+                    }
+                }
+                Msg::Cache(result) => {
+                    self.busy.remove("cache");
+                    match result {
+                        Ok(size) => self.cache_size = Some(size),
+                        Err(e) => self.toast(format!("Couldn't clear playback cache · {e}")),
+                    }
+                }
+                Msg::Removed(t, result) => {
+                    self.busy.remove("remove");
+                    match result {
+                        Ok(()) => {
+                            self.lib.downloads.retain(|d| d.source != t.source);
+                            self.lib.save();
+                            self.toast("Download removed");
+                        }
+                        Err(e) => self.toast(format!("Couldn't remove download · {e}")),
                     }
                 }
                 Msg::Offtopic(id, parts) => {
@@ -1044,18 +1252,18 @@ impl App {
                     };
                 }
                 Msg::Home(home) => {
-                    let seen = &mut self.lib.feedback.impressions;
-                    // a pick counts as shown once per half hour, however often Home is reopened
-                    let shown_lately: HashSet<String> =
-                        if self.home.newer_than(1800) { self.home.shelves.iter().flat_map(|s| &s.tracks).map(Track::key).collect() } else { HashSet::new() };
-                    for t in home.shelves.iter().flat_map(|s| &s.tracks).filter(|t| !shown_lately.contains(&t.key())) {
-                        *seen.entry(t.key()).or_default() += 1;
-                    }
-                    if seen.len() > 3000 {
-                        seen.retain(|_, n| *n > 1);
-                    }
-                    self.lib.save();
                     self.busy.remove("home");
+                    if !home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
+                        && self.home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
+                    {
+                        continue;
+                    }
+                    if !self.home.newer_than(1800) {
+                        self.shown.clear();
+                    }
+                    if self.lib.feedback.impressions.len() > 3000 {
+                        self.lib.feedback.impressions.retain(|_, n| *n > 1);
+                    }
                     home.save();
                     self.home = home;
                     self.warm_home();
@@ -1065,7 +1273,7 @@ impl App {
                     match found {
                         Some(t) if fav => {
                             if !self.lib.is_fav(&t) {
-                                self.lib.toggle_fav(&t);
+                                self.toggle_favorite(&t);
                             }
                             self.toast(format!("Added to favorites: {}", t.title));
                         }
@@ -1073,11 +1281,30 @@ impl App {
                         None => self.toast(format!("Couldn't find {song} on YouTube")),
                     }
                 }
+                Msg::Suggest(name, v) => {
+                    self.busy.remove("suggest");
+                    let now = self.ctx.input(|i| i.time);
+                    let entry = self.suggest.entry(name).or_default();
+                    (entry.0, entry.2) = (v, now);
+                }
+                Msg::Online(up) => {
+                    self.busy.remove("net");
+                    if self.offline == up {
+                        self.toast(if up { "Back online" } else { "Offline: downloaded songs and your files still play" });
+                    }
+                    self.offline = !up;
+                }
+                Msg::ArtistTracks(key, r) => {
+                    self.busy.remove("artist");
+                    if let Ok(v) = r {
+                        self.artist_tracks.insert(key, v);
+                    }
+                }
                 Msg::Imported(title, tracks) => {
                     self.busy.remove("import");
                     let base = title.unwrap_or_else(|| "YouTube playlist".into());
                     let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !self.lib.playlists.contains_key(n)).unwrap();
-                    self.toast(format!("Saved {} songs to {name}", tracks.len()));
+                    self.toast(format!("Saved {} to {name}", count(tracks.len(), "song")));
                     self.lib.playlists.insert(name.clone(), tracks);
                     self.lib.save();
                     self.set_view(View::Playlist(name));
@@ -1099,7 +1326,7 @@ impl App {
                             let mut t = self.current.clone().unwrap_or(new.clone());
                             t.source = new.source;
                             self.play_track(t);
-                            self.yt_fallback = true; // one move per play
+                            self.station_retried = true; // one move per play
                         }
                         None if generation == self.play_gen => self.toast("This station is offline right now"),
                         None => {}
@@ -1121,10 +1348,11 @@ impl App {
 
         let now = ctx.input(|i| i.time);
         let dt = ((now - self.last_time) as f32).clamp(0.0, 0.1);
-        // wall clock, not the UI clock: this also runs with the window closed
-        let heard = self.listen_clock.elapsed().as_secs_f64().min(1.0);
-        self.listen_clock = Instant::now();
-        if let Some(t) = self.current.as_ref().filter(|_| !self.private && self.engine.as_ref().is_ok_and(|e| e.active() && !e.paused())) {
+        // Count frames the device consumed. Buffering, pauses and seeking earn no listening time.
+        let elapsed = self.engine.as_ref().map_or(0.0, |e| e.elapsed_audio());
+        let heard = (elapsed - self.last_audio).max(0.0);
+        self.last_audio = elapsed;
+        if let Some(t) = self.current.as_ref().filter(|_| !self.private && heard > 0.0) {
             *self.lib.listened.entry(t.key()).or_default() += heard;
             // a play counts after 30 s, or half of a shorter song; a quick test listen doesn't
             self.session_heard.0 += heard;
@@ -1135,12 +1363,26 @@ impl App {
                 self.lib.listened_to(&t);
             }
         }
+        if self.view == View::Home && self.home_checked.elapsed() >= Duration::from_secs(900) {
+            self.home_checked = Instant::now();
+            if self.home.stale() {
+                self.refresh_home();
+            }
+        }
+        // Give the clicked song the network first, then resolve the next one while it plays.
+        if elapsed >= 1.0
+            && elapsed - heard < 1.0
+            && let Some(next) = self.queue.get(self.qpos + 1).cloned()
+        {
+            self.warm_up([&next]);
+        }
         self.last_time = now;
 
         if let Ok(e) = &mut self.engine {
+            e.expire_prepared();
             if let Some(err) = e.take_error() {
                 e.stop();
-                if !self.youtube_fallback() && !self.station_fallback() {
+                if !self.station_fallback() {
                     self.toast(format!("Can't play: {err}"));
                 }
             } else if e.ended() {
@@ -1149,17 +1391,9 @@ impl App {
         }
         self.skip_tick();
         self.crossfade_tick();
-        if self.sleep_at.is_some_and(|t| Instant::now() >= t) {
-            self.sleep_at = None;
-            if let Ok(e) = &self.engine {
-                e.set_paused(true);
-            }
-            self.toast("Sleep timer paused playback");
-        }
-
         let playing = self.playing();
         let rms = self.engine.as_ref().ok().filter(|_| playing).map(|e| e.levels().iter().sum::<f32>() / 2.0).unwrap_or(0.0);
-        let target = if self.lib.settings.beat { ((20.0 * rms.max(1e-5).log10() + 36.0) / 30.0).clamp(0.0, 1.0) } else { 0.0 };
+        let target = ((20.0 * rms.max(1e-5).log10() + 36.0) / 30.0).clamp(0.0, 1.0);
         self.level += (target - self.level) * (1.0 - (-dt / 0.08).exp());
 
         let cur = self.current.clone();
@@ -1181,71 +1415,103 @@ impl App {
         }
     }
 
-    fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH)));
+    fn toggle_mute(&mut self) {
+        self.lib.toggle_mute();
+        if let Ok(e) = &self.engine {
+            e.set_volume(self.lib.volume);
         }
-        // the mouse's side buttons and Alt + arrows move through pages, like a browser
-        let (back, fwd) = ctx.input(|i| {
-            let alt = |k| i.modifiers.alt && i.key_pressed(k);
-            (
-                i.pointer.button_pressed(egui::PointerButton::Extra1) || alt(Key::ArrowLeft),
-                i.pointer.button_pressed(egui::PointerButton::Extra2) || alt(Key::ArrowRight),
-            )
+        self.lib.save();
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        if self.recording_shortcut.is_some() && (self.view != View::Settings || self.category != Category::Shortcuts) {
+            self.recording_shortcut = None;
+        }
+        if let Some(action) = self.recording_shortcut {
+            let captured = ctx.input_mut(|i| {
+                let pos = i.events.iter().position(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. }))?;
+                let egui::Event::Key { key, modifiers, .. } = i.events.remove(pos) else { return None };
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                Some((key, modifiers))
+            });
+            if let Some((key, m)) = captured {
+                if key == Key::Escape {
+                    self.recording_shortcut = None;
+                } else {
+                    let binding = Binding { ctrl: m.ctrl || m.command, alt: m.alt, shift: key != Key::Questionmark && m.shift, key: key.name().to_owned() };
+                    let text = binding.label();
+                    self.shortcut_note = self.lib.settings.shortcuts.set(action, Some(binding)).map(|other| format!("{text} moved from {}", other.label()));
+                    self.lib.save();
+                    self.recording_shortcut = None;
+                }
+            }
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        // Run shortcuts with Ctrl/Alt even inside a text box; plain keys wait until nothing is typed.
+        let fired = Action::ALL.into_iter().find(|&action| {
+            let Some(b) = self.lib.settings.shortcuts.get(action) else { return false };
+            if typing && !b.has_mods() {
+                return false;
+            }
+            let allow_repeat = matches!(action, Action::SeekBack | Action::SeekForward | Action::VolumeUp | Action::VolumeDown);
+            consume_binding(ctx, b, allow_repeat)
         });
+        if let Some(action) = fired {
+            self.run_action(ctx, action);
+            return;
+        }
+        // the mouse's side buttons move through pages, like a browser
+        let (back, fwd) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
         if back || fwd {
             self.go(fwd);
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
+        if typing {
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Slash)) {
+        if !self.lib.settings.shortcuts.uses_plain_key("Slash") && consume_binding(ctx, &Binding::plain("Slash"), false) {
+            self.set_view(View::YouTube);
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH)));
         }
-        if ctx.input(|i| i.key_pressed(Key::Q)) {
-            self.panel = !self.panel;
-        }
-        if ctx.input(|i| i.key_pressed(Key::Questionmark)) {
-            self.keys_open = !self.keys_open;
-        }
-        let pressed = |k| ctx.input(|i| i.key_pressed(k));
-        if pressed(Key::Space) {
-            self.toggle_play();
-        }
-        if pressed(Key::ArrowRight) {
-            self.seek(self.position() + 5.0);
-        }
-        if pressed(Key::ArrowLeft) {
-            self.seek(self.position() - 5.0);
-        }
-        if pressed(Key::N) {
-            self.next(false);
-        }
-        if pressed(Key::P) {
-            self.prev();
-        }
-        if pressed(Key::L) {
-            self.set_view(View::NowPlaying);
-        }
-        if pressed(Key::F)
-            && let Some(t) = self.current.clone()
-        {
-            self.lib.toggle_fav(&t);
-        }
-        for (k, d) in [(Key::ArrowUp, 0.05), (Key::ArrowDown, -0.05)] {
-            if pressed(k) {
+    }
+
+    fn run_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::PlayPause => self.toggle_play(),
+            Action::SeekBack => self.seek(self.position() - 5.0),
+            Action::SeekForward => self.seek(self.position() + 5.0),
+            Action::VolumeUp | Action::VolumeDown => {
+                let d = if action == Action::VolumeUp { 0.05 } else { -0.05 };
                 self.lib.volume = (self.lib.volume + d).clamp(0.0, 1.0);
                 if let Ok(e) = &self.engine {
                     e.set_volume(self.lib.volume);
                 }
             }
+            Action::Mute => self.toggle_mute(),
+            Action::Next => self.next(false),
+            Action::Prev => self.prev(),
+            Action::Favorite => {
+                if let Some(t) = self.current.clone() {
+                    self.toggle_favorite(&t);
+                }
+            }
+            Action::Lyrics => self.set_view(View::NowPlaying),
+            Action::Queue => self.panel = !self.panel,
+            Action::Search => {
+                self.set_view(View::YouTube);
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH)));
+            }
+            Action::PageBack => self.go(false),
+            Action::PageForward => self.go(true),
+            Action::Help => self.keys_open = !self.keys_open,
         }
     }
 
     // ---------- UI ----------
 
     fn nav(&mut self, ui: &mut Ui) {
+        let accent = self.aura.accent;
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -1260,10 +1526,9 @@ impl App {
             (icon::RADIO, "Radio", View::Radio),
             (icon::FOLDER_SIMPLE, "Your files", View::Local),
         ] {
-            if nav_item(ui, ic, label, None, self.view == v, None) {
-                // the current picks stay up while new ones are found
-                if v == View::Home && !self.home.newer_than(60) {
-                    self.refresh_home();
+            if nav_item(ui, ic, label, None, self.view == v, None, accent) {
+                if v == View::YouTube {
+                    self.yt_query.clear();
                 }
                 self.set_view(v);
             }
@@ -1285,29 +1550,335 @@ impl App {
             self.new_playlist_button(ui);
             ui.add_space(4.0);
         }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let status = usize::from(self.offline) + usize::from(!self.downloads.is_empty());
+        let scroll_h = (ui.available_height() - 56.0 - 32.0 * status as f32).max(0.0);
+        egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let fav = (icon::HEART, FAVORITES_TILE);
-            if lib_item(ui, &mut self.art, fav, None, "Favorites", &format!("{} songs", self.lib.favorites.len()), self.view == View::Favorites) {
+            if lib_item(ui, &mut self.art, fav, &[], "Favorites", &count(self.lib.favorites.len(), "song"), self.view == View::Favorites, false, accent)
+                .clicked()
+            {
                 self.set_view(View::Favorites);
             }
-            let names: Vec<(String, Option<Track>, usize)> = self.lib.playlists.iter().map(|(k, v)| (k.clone(), v.first().cloned(), v.len())).collect();
-            for (name, first, n) in names {
+            let mut dropped: Option<(String, Vec<Track>)> = None;
+            for name in self.lib.playlist_names() {
+                let covers: Vec<Track> = self.lib.playlists[&name].iter().take(4).cloned().collect();
+                let n = self.lib.playlists[&name].len();
                 let v = View::Playlist(name.clone());
-                let meta = format!("Playlist · {n} {}", if n == 1 { "song" } else { "songs" });
-                if lib_item(ui, &mut self.art, (icon::PLAYLIST, white(24)), first.as_ref(), &name, &meta, self.view == v) {
+                let pinned = self.lib.pinned.contains(&name);
+                let meta = count(n, "song");
+                let resp = lib_item(ui, &mut self.art, (icon::PLAYLIST, white(24)), &covers, &name, &meta, self.view == v, pinned, accent);
+                // the playing marker follows the song into the sidebar
+                if let Some(cur) = &self.current
+                    && self.lib.playlists[&name].iter().any(|t| t.source == cur.source)
+                {
+                    let x = resp.rect.right() - if pinned { 44.0 } else { 20.0 };
+                    viz::eq(ui.painter(), pos2(x, resp.rect.center().y), ui.input(|i| i.time) as f32, self.level, self.playing(), accent);
+                }
+                if resp.dnd_hover_payload::<DragTracks>().is_some() {
+                    ui.painter().rect_stroke(resp.rect, 8, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                }
+                if let Some(payload) = resp.dnd_release_payload::<DragTracks>() {
+                    dropped = Some((name.clone(), payload.tracks.clone()));
+                }
+                if resp.clicked() {
                     self.set_view(v);
                 }
+                self.playlist_menu(&resp, &name);
             }
+            if let Some((name, tracks)) = dropped {
+                let n = tracks.len();
+                self.lib.playlists.entry(name.clone()).or_default().extend(tracks);
+                self.lib.save();
+                self.toast(if n == 1 { format!("Added to {name}") } else { format!("Added {n} songs to {name}") });
+            }
+            let heard = self.lib.radio_songs.iter().map(|(_, s)| s.to_lowercase()).collect::<HashSet<_>>().len();
             for (ic, label, meta, v) in [
-                (icon::CLOCK_COUNTER_CLOCKWISE, "Recently played", "History", View::Recent),
-                (icon::BROADCAST, "Heard on radio", "From the radio", View::Heard),
+                (icon::CLOCK_COUNTER_CLOCKWISE, "Recently played", count(self.lib.recent.len(), "song"), View::Recent),
+                (icon::BROADCAST, "Heard on radio", count(heard, "song"), View::Heard),
             ] {
-                if lib_item(ui, &mut self.art, (ic, white(24)), None, label, meta, self.view == v) {
+                if lib_item(ui, &mut self.art, (ic, white(24)), &[], label, &meta, self.view == v, false, accent).clicked() {
                     self.set_view(v);
                 }
             }
         });
+        ui.add_space(6.0);
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
+        ui.add_space(8.0);
+        // what's going on in the background: no connection, songs downloading
+        if self.offline {
+            status_line(ui, icon::WIFI_SLASH, "Offline", "Downloaded songs and your files still play");
+        }
+        if let Some(t) = self.downloads.front() {
+            let what = format!("Downloading · {} left", self.downloads.len());
+            let title = t.title.clone();
+            if status_line(ui, icon::DOWNLOAD_SIMPLE, &what, &format!("{title}\nClick to cancel the rest")).clicked() {
+                self.downloads.truncate(1);
+            }
+        }
+        let update = matches!(self.update, Update::Available(_) | Update::Ready(_));
+        if nav_item(ui, icon::GEAR_SIX, "Settings", None, self.view == View::Settings, update.then_some(accent), accent) {
+            if update {
+                self.category = Category::App;
+            }
+            self.set_view(View::Settings);
+        }
+    }
+
+    fn export_playlist(&mut self, name: &str) {
+        let list = self.lib.playlists.get(name).cloned().unwrap_or_default();
+        if list.is_empty() {
+            return;
+        }
+        let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
+        // characters Windows doesn't allow in file names, not only path separators
+        let stem = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+        // never overwrite a file that's already there
+        let path = (1..).map(|n| dir.join(if n == 1 { format!("{stem}.m3u") } else { format!("{stem} {n}.m3u") })).find(|p| !p.exists()).unwrap();
+        match std::fs::write(&path, library::to_m3u(&list)) {
+            Ok(()) => self.toast(format!("Exported to {}", path.display())),
+            Err(e) => self.toast(format!("Couldn't export: {e}")),
+        }
+    }
+
+    fn playlist_menu(&mut self, resp: &egui::Response, name: &str) {
+        #[derive(Clone, Copy)]
+        enum Act {
+            Play,
+            Add,
+            Download,
+            Pin,
+            Rename,
+            Export,
+            Delete,
+        }
+        let mut act = None;
+        let pinned = self.lib.pinned.contains(name);
+        let tracks = self.lib.playlists.get(name).cloned().unwrap_or_default();
+        let has_online = tracks.iter().any(|t| matches!(t.source, Source::YouTube(_)));
+        resp.context_menu(|ui| {
+            ui.set_min_width(176.0);
+            if !tracks.is_empty() && ui.button(format!("{}  Play", icon::PLAY)).clicked() {
+                act = Some(Act::Play);
+            }
+            if ui.button(format!("{}  Add songs", icon::PLUS)).clicked() {
+                act = Some(Act::Add);
+            }
+            if has_online && ui.button(format!("{}  Download offline", icon::DOWNLOAD_SIMPLE)).clicked() {
+                act = Some(Act::Download);
+            }
+            ui.separator();
+            let pin_label = if pinned { "Unpin" } else { "Pin to top" };
+            if ui.button(format!("{}  {pin_label}", icon::PUSH_PIN)).clicked() {
+                act = Some(Act::Pin);
+            }
+            if ui.button(format!("{}  Rename", icon::PENCIL_SIMPLE)).clicked() {
+                act = Some(Act::Rename);
+            }
+            if !tracks.is_empty() && ui.button(format!("{}  Export as M3U", icon::EXPORT)).clicked() {
+                act = Some(Act::Export);
+            }
+            ui.separator();
+            if ui.button(RichText::new(format!("{}  Delete playlist", icon::TRASH)).color(HEART_RED)).clicked() {
+                act = Some(Act::Delete);
+            }
+        });
+        match act {
+            Some(Act::Play) => self.play_list(tracks, 0),
+            Some(Act::Add) => {
+                self.picker = Some(name.to_owned());
+                self.pick_query.clear();
+            }
+            Some(Act::Download) => self.download(&tracks),
+            Some(Act::Pin) => {
+                if pinned {
+                    self.lib.pinned.remove(name);
+                } else {
+                    self.lib.pinned.insert(name.to_owned());
+                }
+                self.lib.save();
+            }
+            Some(Act::Rename) => self.renaming = Some((name.to_owned(), name.to_owned(), true)),
+            Some(Act::Export) => self.export_playlist(name),
+            Some(Act::Delete) => {
+                self.lib.pinned.remove(name);
+                self.lib.playlists.remove(name);
+                self.lib.save();
+                if self.view == View::Playlist(name.to_owned()) {
+                    self.set_view(View::Favorites);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn rename_modal(&mut self, ctx: &egui::Context) {
+        let Some((old, mut draft, first)) = self.renaming.take() else { return };
+        let mut keep = true;
+        let mut confirm = false;
+        let trimmed = draft.trim();
+        let taken = trimmed != old && self.lib.playlists.contains_key(trimmed);
+        let valid = !trimmed.is_empty() && !taken;
+        let m = egui::Modal::new("rename_playlist".into()).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("Rename playlist").font(FontId::new(20.0, semibold())).color(TEXT));
+            ui.add_space(12.0);
+            let r = ui.add(input(&mut draft, "Playlist name", f32::INFINITY, 15.0));
+            if first {
+                r.request_focus();
+            }
+            if taken {
+                ui.add_space(4.0);
+                ui.label(RichText::new("A playlist with that name already exists").size(12.0).color(HEART_RED));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(valid, egui::Button::new("Save")).clicked() || (valid && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    keep = false;
+                }
+            });
+        });
+        if confirm && let Some(new_name) = self.lib.rename_playlist(&old, &draft) {
+            self.lib.save();
+            let rename_view = |v: &mut View| {
+                if matches!(v, View::Playlist(n) if n == &old) {
+                    *v = View::Playlist(new_name.clone());
+                }
+            };
+            rename_view(&mut self.view);
+            for v in self.back.iter_mut().chain(self.fwd.iter_mut()) {
+                rename_view(v);
+            }
+            if self.picker.as_deref() == Some(old.as_str()) {
+                self.picker = Some(new_name);
+            }
+        } else if keep && !m.should_close() {
+            self.renaming = Some((old, draft, false));
+        }
+    }
+
+    fn import_playlist_file(&mut self, path_str: &str) -> bool {
+        let path = std::path::PathBuf::from(path_str.trim().trim_matches('"'));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.toast("Couldn't read that file");
+            return false;
+        };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Imported".into());
+        let is_csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+        if is_csv {
+            let entries = library::from_spotify_csv(&text);
+            if entries.is_empty() {
+                self.toast("No songs found in that CSV");
+                return false;
+            }
+            let total = entries.len();
+            self.toast(format!("Finding {total} songs on YouTube…"));
+            self.spawn("import", move || {
+                let mut tracks = Vec::new();
+                for (title, artist, dur) in entries.into_iter().take(150) {
+                    let q = format!("{artist} {title}").trim().to_owned();
+                    if let Ok(found) = sources::youtube_search(&q, 1)
+                        && let Some(mut t) = found.into_iter().next()
+                    {
+                        t.duration = t.duration.or(dur);
+                        tracks.push(t);
+                    }
+                }
+                Msg::Imported(Some(stem), tracks)
+            });
+            true
+        } else {
+            let tracks = library::from_m3u(&text);
+            if tracks.is_empty() {
+                self.toast("No songs found in that playlist");
+                return false;
+            }
+            let base = stem;
+            let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !self.lib.playlists.contains_key(n)).unwrap();
+            self.toast(format!("Imported {} into {name}", count(tracks.len(), "song")));
+            self.lib.playlists.insert(name.clone(), tracks);
+            self.lib.save();
+            self.set_view(View::Playlist(name));
+            true
+        }
+    }
+
+    fn path_modals(&mut self, ctx: &egui::Context) {
+        if let Some((mut path, first)) = self.import_modal.take() {
+            let mut keep = true;
+            let mut go = false;
+            let m = egui::Modal::new("import_playlist".into()).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("Import playlist").font(FontId::new(20.0, semibold())).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Enter the path to an .m3u, .m3u8, or Spotify export .csv file").size(13.0).color(TEXT2));
+                ui.add_space(10.0);
+                let r = ui.add(input(&mut path, "/path/to/playlist.m3u", f32::INFINITY, 14.0));
+                if first {
+                    r.request_focus();
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!path.trim().is_empty(), egui::Button::new("Import")).clicked()
+                        || (!path.trim().is_empty() && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if go {
+                let _ = self.import_playlist_file(&path);
+            } else if keep && !m.should_close() {
+                self.import_modal = Some((path, false));
+            }
+        }
+        if let Some((mut path, first)) = self.restore_modal.take() {
+            let mut keep = true;
+            let mut go = false;
+            let m = egui::Modal::new("restore_library".into()).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("Restore backup").font(FontId::new(20.0, semibold())).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Enter the path to a Sonavelt library backup .json file").size(13.0).color(TEXT2));
+                ui.add_space(10.0);
+                let r = ui.add(input(&mut path, "/path/to/sonavelt-backup.json", f32::INFINITY, 14.0));
+                if first {
+                    r.request_focus();
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!path.trim().is_empty(), egui::Button::new("Restore")).clicked()
+                        || (!path.trim().is_empty() && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if go {
+                let p = std::path::PathBuf::from(path.trim().trim_matches('"'));
+                match Library::restore_from(&p) {
+                    Ok(lib) => {
+                        self.lib = lib;
+                        self.lib.save();
+                        self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
+                        self.apply_sound();
+                        self.toast("Library restored from backup");
+                    }
+                    Err(e) => self.toast(e),
+                }
+            } else if keep && !m.should_close() {
+                self.restore_modal = Some((path, false));
+            }
+        }
     }
 
     /// The name field the + in Your library opens: Enter creates the playlist and opens it,
@@ -1327,6 +1898,36 @@ impl App {
                 self.lib.playlists.entry(name.clone()).or_default();
                 self.lib.save();
                 self.set_view(View::Playlist(name));
+            }
+        }
+    }
+
+    fn scrub(&mut self, ui: &Ui, bar: &egui::Response, jump: Option<f32>, duration: f64) {
+        if let Some(f) = jump {
+            self.seek_hover = Some(f as f64 * duration);
+            self.seek(f as f64 * duration);
+            return;
+        }
+        let Some(pointer) = ui.input(|i| i.pointer.hover_pos()).filter(|_| bar.hovered() || bar.dragged()) else {
+            self.seek_hover = None;
+            return;
+        };
+        let x = pointer.x.clamp(bar.rect.left(), bar.rect.right());
+        let at = ((x - bar.rect.left()) / bar.rect.width()) as f64 * duration;
+        let label = Rect::from_center_size(pos2(x, bar.rect.top() - 84.0), vec2(76.0, 28.0));
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, bar.id));
+        p.rect_filled(label, 8, MENU);
+        p.rect_stroke(label, 8, Stroke::new(1.0, HAIR), egui::StrokeKind::Inside);
+        p.text(label.center(), egui::Align2::CENTER_CENTER, fmt_time(at), FontId::proportional(13.0), TEXT);
+        if self.seek_hover != Some(at) {
+            let still = ui.input(|i| i.pointer.time_since_last_movement());
+            if still >= 0.12 || (bar.is_pointer_button_down_on() && !bar.dragged()) {
+                self.seek_hover = Some(at);
+                if let Ok(e) = &mut self.engine {
+                    e.prepare_seek(at);
+                }
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
             }
         }
     }
@@ -1367,8 +1968,9 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(TEXT2)).truncate());
                 });
                 let fav = self.lib.is_fav(&t);
-                if heart_btn(ui, fav).on_hover_text("Favorite  F").clicked() {
-                    self.lib.toggle_fav(&t);
+                let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
+                if heart_btn(ui, fav).on_hover_text(fav_tip).clicked() {
+                    self.toggle_favorite(&t);
                 }
             });
         });
@@ -1378,21 +1980,17 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    let w = 4.0 * 32.0 + 44.0 + 4.0 * 12.0;
-                    ui.add_space((ui.available_width() - w) / 2.0);
-                    if icon_btn(ui, icon::SHUFFLE, self.shuffle.then_some(accent), 32.0).on_hover_text("Shuffle").clicked() {
-                        self.shuffle = !self.shuffle;
-                        if self.shuffle && self.qpos + 1 < self.queue.len() {
-                            self.queue[self.qpos + 1..].shuffle(&mut rand::rng());
-                        }
-                    }
-                    if icon_btn(ui, icon::SKIP_BACK, None, 32.0).on_hover_text("Previous  P").clicked() {
+                    ui.add_space((ui.available_width() - 132.0) / 2.0);
+                    let prev_tip = with_key("Previous", &self.lib.settings.shortcuts.label(Action::Prev));
+                    if icon_btn(ui, icon::SKIP_BACK, None, 32.0).on_hover_text(prev_tip).clicked() {
                         self.prev();
                     }
-                    if play_btn(ui, self.playing(), self.loading()).clicked() {
+                    let play_tip = with_key("Play / pause", &self.lib.settings.shortcuts.label(Action::PlayPause));
+                    if play_btn(ui, self.playing(), self.loading()).on_hover_text(play_tip).clicked() {
                         self.toggle_play();
                     }
-                    if icon_btn(ui, icon::SKIP_FORWARD, None, 32.0).on_hover_text("Next  N").clicked() {
+                    let next_tip = with_key("Next", &self.lib.settings.shortcuts.label(Action::Next));
+                    if icon_btn(ui, icon::SKIP_FORWARD, None, 32.0).on_hover_text(next_tip).clicked() {
                         self.next(false);
                     }
                     let (ic, tip) = match self.repeat {
@@ -1420,17 +2018,16 @@ impl App {
                     p.galley(pos2(x + 11.0, r.center().y - label.size().y / 2.0), label, TEXT2);
                 } else {
                     ui.horizontal(|ui| {
-                        let mono = |s: String| RichText::new(s).font(FontId::monospace(11.0)).color(MUTED);
+                        let time = |s: String| RichText::new(s).font(FontId::proportional(12.0)).color(MUTED);
                         let left = if self.buffering { "--:--".into() } else { fmt_time(pos) };
-                        ui.add_sized([40.0, 16.0], egui::Label::new(mono(left)));
+                        ui.add_sized([40.0, 16.0], egui::Label::new(time(left)));
                         let w = ui.available_width() - 48.0;
-                        if let Some(f) = slider(ui, w, dur.map(|d| (pos / d) as f32).unwrap_or(0.0), false, accent)
-                            && let Some(d) = dur
-                        {
-                            self.seek(f as f64 * d);
+                        let (bar, jump) = slider(ui, w, dur.map(|d| (pos / d) as f32).unwrap_or(0.0), false, accent);
+                        if let Some(d) = dur {
+                            self.scrub(ui, &bar, jump, d);
                         }
                         let right = if self.buffering { "loading".into() } else { dur.map(fmt_time).unwrap_or("--:--".into()) };
-                        ui.add_sized([40.0, 16.0], egui::Label::new(mono(right)));
+                        ui.add_sized([40.0, 16.0], egui::Label::new(time(right)));
                     });
                 }
             });
@@ -1440,7 +2037,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let before = self.lib.volume;
-                if let Some(v) = slider(ui, 92.0, self.lib.volume, true, TEXT) {
+                if let (_, Some(v)) = slider(ui, 92.0, self.lib.volume, true, TEXT) {
                     self.lib.volume = v;
                     if let Ok(e) = &self.engine {
                         e.set_volume(v);
@@ -1454,32 +2051,28 @@ impl App {
                 if ui.input(|i| i.pointer.any_released()) && ui.data_mut(|d| d.remove_temp::<bool>(id)).is_some() {
                     self.lib.save();
                 }
-                ui.add_space(4.0);
-                ui.label(RichText::new(if self.lib.volume == 0.0 { icon::SPEAKER_X } else { icon::SPEAKER_HIGH }).size(18.0).color(TEXT2));
-                ui.add_space(8.0);
-                let tip = self
-                    .sleep_at
-                    .map(|t| format!("Pausing in {} min", t.saturating_duration_since(Instant::now()).as_secs() / 60 + 1))
-                    .unwrap_or("Sleep timer".into());
-                let resp = icon_btn(ui, icon::MOON, self.sleep_at.is_some().then_some(accent), 32.0).on_hover_text(tip);
-                egui::Popup::menu(&resp).show(|ui| {
-                    ui.label(RichText::new("Pause after").size(12.0).color(MUTED));
-                    for m in [15, 30, 45, 60, 90] {
-                        if ui.button(format!("{m} min")).clicked() {
-                            self.sleep_at = Some(Instant::now() + Duration::from_secs(m * 60));
-                            self.toast(format!("Pausing in {m} min"));
-                        }
-                    }
-                    if self.sleep_at.is_some() && ui.button("Turn off").clicked() {
-                        self.sleep_at = None;
-                    }
-                });
-                let tip = if self.private { "Private session is on: nothing you play is remembered" } else { "Private session" };
-                if icon_btn(ui, icon::EYE_SLASH, self.private.then_some(accent), 32.0).on_hover_text(tip).clicked() {
-                    self.private = !self.private;
-                    self.toast(if self.private { "Private session on. Nothing you play is remembered" } else { "Private session off" });
+                let muted = self.lib.volume == 0.0;
+                let speaker = if muted {
+                    icon::SPEAKER_X
+                } else if self.lib.volume < 0.45 {
+                    icon::SPEAKER_LOW
+                } else {
+                    icon::SPEAKER_HIGH
+                };
+                let name = if muted { "Unmute" } else { "Mute" };
+                let button = icon_btn(ui, speaker, muted.then_some(accent), 32.0);
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                let mute_tip = with_key(name, &self.lib.settings.shortcuts.label(Action::Mute));
+                if button.on_hover_text(mute_tip).clicked() {
+                    self.toggle_mute();
                 }
-                if icon_btn(ui, icon::QUEUE, self.panel.then_some(accent), 32.0).on_hover_text("Queue  Q").clicked() {
+                // the switch lives in Settings; the bar only shows it while it's on
+                if self.private && icon_btn(ui, icon::EYE_SLASH, Some(accent), 32.0).on_hover_text("Private session is on. Click to turn it off").clicked() {
+                    self.private = false;
+                    self.toast("Private session off");
+                }
+                let queue_tip = with_key("Queue", &self.lib.settings.shortcuts.label(Action::Queue));
+                if icon_btn(ui, icon::QUEUE, self.panel.then_some(accent), 32.0).on_hover_text(queue_tip).clicked() {
                     self.panel = !self.panel;
                 }
                 // radio can't change speed, and the lyrics button only shows when there are lyrics to open
@@ -1499,7 +2092,8 @@ impl App {
                 }
                 let has_lyrics = !live && self.current.as_ref().is_some_and(|t| matches!(self.lyrics.get(&t.key()), Some(Ok(_))));
                 let np = self.view == View::NowPlaying;
-                if has_lyrics && icon_btn(ui, icon::MICROPHONE_STAGE, np.then_some(accent), 32.0).on_hover_text("Lyrics  L").clicked() {
+                let lyrics_tip = with_key("Lyrics", &self.lib.settings.shortcuts.label(Action::Lyrics));
+                if has_lyrics && icon_btn(ui, icon::MICROPHONE_STAGE, np.then_some(accent), 32.0).on_hover_text(lyrics_tip).clicked() {
                     if np { self.go(false) } else { self.set_view(View::NowPlaying) }
                 }
             });
@@ -1508,39 +2102,26 @@ impl App {
 
     fn lyrics(&mut self, ui: &mut Ui) {
         let Some(t) = self.current.clone() else { return };
-        let offset = *self.lib.lyric_offsets.get(&t.key()).unwrap_or(&0.0);
-        let pos = self.position() + 0.3 - offset;
+        let pos = self.position() + 0.35;
+        let accent = self.aura.accent;
         let mut seek = None;
-        let mut nudge = 0.0;
+        let mut copied = false;
         match self.lyrics.get(&t.key()) {
             None | Some(Err(_)) => {}
             Some(Ok(l)) => {
-                if l.synced {
-                    // lyrics files are often a little early or late: shift them per song
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon_btn(ui, icon::PLUS, None, 28.0).on_hover_text("Show lyrics later").clicked() {
-                                nudge = 0.5;
-                            }
-                            let label = if offset == 0.0 {
-                                RichText::new("Lyrics timing").size(12.0)
-                            } else {
-                                RichText::new(format!("{offset:+.1} s")).font(FontId::monospace(12.0))
-                            };
-                            ui.label(label.color(MUTED));
-                            if icon_btn(ui, icon::MINUS, None, 28.0).on_hover_text("Show lyrics earlier").clicked() {
-                                nudge = -0.5;
-                            }
-                        });
-                    });
-                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                    if icon_btn(ui, icon::COPY, None, 28.0).on_hover_text("Copy lyrics").clicked() {
+                        let text: String = l.lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+                        ui.ctx().copy_text(text);
+                        copied = true;
+                    }
+                });
                 let cur = l.synced.then(|| l.lines.iter().rposition(|(ts, _)| *ts <= pos)).flatten();
                 let changed = cur != self.lyric_line;
                 self.lyric_line = cur;
                 egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 14.0;
-                    ui.add_space(ui.available_height() * 0.35);
+                    ui.add_space(ui.available_height() * 0.32);
                     for (i, (ts, line)) in l.lines.iter().enumerate() {
                         if line.is_empty() {
                             ui.add_space(12.0);
@@ -1554,28 +2135,31 @@ impl App {
                         };
                         let rich = RichText::new(line).font(FontId::new(if l.synced { 32.0 } else { 26.0 }, serif())).color(col);
                         let r = ui.add(egui::Label::new(rich).wrap().sense(if l.synced { Sense::click() } else { Sense::hover() }));
+                        if l.synced && Some(i) == cur {
+                            let end = l.lines.get(i + 1).map(|(next, _)| *next).unwrap_or(*ts + 4.0);
+                            let frac = ((pos - *ts) / (end - *ts).max(0.25)).clamp(0.0, 1.0) as f32;
+                            let y = r.rect.bottom() + 4.0;
+                            let p = ui.painter();
+                            p.hline(r.rect.x_range(), y, Stroke::new(2.0, white(28)));
+                            p.hline(r.rect.left()..=r.rect.left() + r.rect.width() * frac, y, Stroke::new(2.0, accent));
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        }
                         if l.synced && r.clicked() {
-                            seek = Some(*ts + offset);
+                            seek = Some(*ts);
                         }
                         if l.synced && r.hovered() && Some(i) != cur {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if Some(i) == cur && changed {
-                            r.scroll_to_me_animation(Some(Align::Center), egui::style::ScrollAnimation::duration(0.5));
+                            r.scroll_to_me_animation(Some(Align::Center), egui::style::ScrollAnimation::duration(0.18));
                         }
                     }
                     ui.add_space(ui.available_height() * 0.4 + 240.0);
                 });
             }
         }
-        if nudge != 0.0 {
-            let next = ((offset + nudge) * 2.0).round() / 2.0;
-            if next == 0.0 {
-                self.lib.lyric_offsets.remove(&t.key());
-            } else {
-                self.lib.lyric_offsets.insert(t.key(), next);
-            }
-            self.lib.save();
+        if copied {
+            self.toast("Lyrics copied");
         }
         if let Some(ts) = seek {
             self.seek(ts);
@@ -1591,35 +2175,56 @@ impl App {
         ui.add_space(24.0);
     }
 
-    /// A collection's header: its cover, what kind it is, its name and size.
-    fn cover_header(&mut self, ui: &mut Ui, tile: (&str, Color32), cover: Option<Track>, kind: &str, title: &str, meta: &str) {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(132.0), Sense::hover());
-            let p = ui.painter();
-            match &cover {
-                Some(t) => art_img(p, &mut self.art, t, r, 10),
-                None => {
-                    p.rect_filled(r, 10, tile.1);
-                    p.text(r.center(), egui::Align2::CENTER_CENTER, tile.0, FontId::proportional(44.0), TEXT);
-                }
+    /// A collection's header: its cover (or 2×2 collage, round for an artist) over a wash of its colors,
+    /// what kind it is and its name as large as fits (`meta` shows only on the plain header).
+    fn cover_header(&mut self, ui: &mut Ui, tile: (&str, Color32), covers: &[Track], kind: &str, title: &str, meta: &str) -> egui::Response {
+        // a grey square with an icon in it reads as a missing picture: without art, the plain page title
+        if covers.is_empty() && tile.1 == white(24) {
+            let resp = ui.vertical(|ui| self.header(ui, title, meta)).response;
+            return ui.interact(resp.rect, ui.id().with(("cover_header", title)), Sense::click());
+        }
+        let size = (ui.available_width() * 0.2).clamp(168.0, 232.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::hover());
+        if let Some((slot, page)) = self.backdrop.take() {
+            let band = Rect::from_min_max(page.min, pos2(page.max.x, (r.bottom() + 120.0).min(page.max.y)));
+            let wash = match covers.first().and_then(|t| self.art.get(t)) {
+                Some(a) => Some((a.blur.id(), art::cover_uv(1.0, band), Color32::WHITE)),
+                None if covers.is_empty() => Some((egui::TextureId::default(), Rect::from_min_max(pos2(0.0, 0.0), pos2(0.0, 0.0)), tile.1)),
+                None => None,
+            };
+            if let Some((tex, uv, tint)) = wash {
+                ui.painter().set(slot, backdrop_mesh(tex, uv, tint, band));
             }
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.add_space(22.0);
-                ui.label(RichText::new(kind).size(13.0).color(TEXT2));
-                ui.add(egui::Label::new(RichText::new(title).font(FontId::new(40.0, semibold())).color(TEXT)).truncate());
-                if !meta.is_empty() {
-                    ui.label(RichText::new(meta).size(13.0).color(TEXT2));
-                }
-            });
-        });
-        ui.add_space(20.0);
+        }
+        let p = ui.painter();
+        let cover = Rect::from_min_size(r.min, Vec2::splat(size));
+        let round = kind == "Artist";
+        if let Some(first) = covers.first().filter(|_| round) {
+            art_img(p, &mut self.art, first, cover, (size / 2.0) as u8);
+        } else if !covers.is_empty() {
+            collage_art(p, &mut self.art, covers, cover, 12);
+        } else {
+            p.rect_filled(cover, 12, tile.1);
+            p.text(cover.center(), egui::Align2::CENTER_CENTER, tile.0, FontId::proportional(size * 0.32), TEXT);
+        }
+        // the name as large as fits beside the cover, down to the size of a page title
+        let room = r.right() - cover.right() - 28.0;
+        let big = [72.0, 60.0, 48.0, 40.0]
+            .into_iter()
+            .find(|&s| p.layout_no_wrap(title.to_owned(), FontId::new(s, semibold()), TEXT).size().x <= room)
+            .unwrap_or(40.0);
+        let x = cover.right() + 28.0;
+        let y = cover.bottom() - big * 1.15;
+        text(p, pos2(x, y), title, big, TEXT, room, semibold());
+        text(p, pos2(x, y - 20.0), kind, 13.0, TEXT2, room, FontFamily::Proportional);
+        ui.add_space(24.0);
+        ui.interact(r, ui.id().with(("cover_header", title)), Sense::click())
     }
 
     fn list(&mut self, ui: &mut Ui, which: View) {
         // borrowed field by field, not copied: this runs every frame, and Your files can hold thousands of songs
-        let all = track_source(&which, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found);
+        let stations = if self.view == View::YouTube { &self.found_stations } else { &self.radios };
+        let all = track_source(&which, &self.local, &self.yt, stations, &self.lib, &self.queue, &self.home, &self.found);
         let shown: Vec<Track>;
         let list = if which == View::Radio {
             let blocked = &self.lib.feedback.hidden_genres;
@@ -1630,30 +2235,98 @@ impl App {
         };
         if list.is_empty() {
             let msg = match which {
+                View::Radio if self.view == View::Radio && self.busy.contains("radio") => "Finding stations…",
+                View::Radio => "No stations found",
                 View::Local => "No audio files in this folder yet",
                 View::Favorites => "Tap the heart on any song to keep it here",
                 View::Recent => "Songs you play will show up here",
                 View::Queue => "The queue is empty",
-                View::Playlist(_) => "Empty for now. Use Add songs, or right-click any song elsewhere",
-                _ => "Nothing here yet",
+                View::Playlist(_) => "Empty for now. Use Add songs, drag a song here, or right-click any song elsewhere",
+                View::YouTube => "No matching songs",
+                View::Found => "No matches in your library",
+                _ => "No songs available",
             };
             ui.add_space(24.0);
             ui.label(RichText::new(msg).size(15.0).color(MUTED));
             return;
         }
         let f = self.filter.to_lowercase();
-        let mut idx: Vec<usize> =
+        let idx: Vec<usize> =
             (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect();
         let grid = matches!(which, View::YouTube | View::Radio);
-        if !grid && which != View::Queue {
-            self.sort = column_header(ui, self.sort);
-            if let Some((col, asc)) = self.sort {
-                sort_idx(list, &mut idx, col, asc);
+        let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
+        if !grid && !self.selected.is_empty() {
+            let selected_tracks: Vec<Track> = list.iter().filter(|t| self.selected.contains(&t.key())).cloned().collect();
+            if selected_tracks.is_empty() {
+                self.selected.clear();
+            } else {
+                let n = selected_tracks.len();
+                let mut bulk_add: Option<String> = None;
+                let mut bulk_dl = false;
+                let mut bulk_rm = false;
+                let mut bulk_clear = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(format!("{n} selected")).font(FontId::new(13.0, semibold())).color(self.aura.accent));
+                    ui.menu_button("Add to playlist", |ui| {
+                        for name in self.lib.playlist_names() {
+                            if ui.button(&name).clicked() {
+                                bulk_add = Some(name);
+                                ui.close();
+                            }
+                        }
+                    });
+                    if selected_tracks.iter().any(|t| matches!(t.source, Source::YouTube(_))) && ui.button("Download").clicked() {
+                        bulk_dl = true;
+                    }
+                    if removable && ui.button("Remove").clicked() {
+                        bulk_rm = true;
+                    }
+                    if ui.button("Clear").clicked() {
+                        bulk_clear = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(name) = bulk_add {
+                    self.lib.playlists.entry(name.clone()).or_default().extend(selected_tracks);
+                    self.lib.save();
+                    self.selected.clear();
+                    self.toast(format!("Added {n} songs to {name}"));
+                    return;
+                } else if bulk_dl {
+                    self.download(&selected_tracks);
+                    self.selected.clear();
+                    return;
+                } else if bulk_rm {
+                    let keys = std::mem::take(&mut self.selected);
+                    match &which {
+                        View::Playlist(name) => {
+                            if let Some(p) = self.lib.playlists.get_mut(name) {
+                                p.retain(|t| !keys.contains(&t.key()));
+                            }
+                            self.lib.save();
+                        }
+                        View::Favorites => {
+                            self.lib.favorites.retain(|t| !keys.contains(&t.key()));
+                            self.lib.save();
+                        }
+                        View::Recent => {
+                            self.lib.recent.retain(|t| !keys.contains(&t.key()));
+                            self.lib.save();
+                        }
+                        _ => {}
+                    }
+                    return;
+                } else if bulk_clear {
+                    self.selected.clear();
+                    self.sel_anchor = None;
+                }
             }
         }
-        let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
         let playing_idx = (which == View::Queue && self.current.is_some()).then_some(self.qpos);
-        let names: Vec<String> = self.lib.playlists.keys().cloned().collect();
+        let names: Vec<String> = self.lib.playlist_names();
+        let list_len = list.len();
+        let reorderable = matches!(which, View::Playlist(_)) && idx.len() == list_len;
         let row = RowCtx {
             lib: &self.lib,
             current: self.current.as_ref(),
@@ -1661,21 +2334,65 @@ impl App {
             names: &names,
             removable,
             suggested: matches!(which, View::Mix(_)),
-            why: None,
+            why: (which == View::Radio && self.radio_label == "Our picks").then_some(&self.radio_why),
             playing: self.playing(),
             level: self.level,
             accent: self.aura.accent,
+            selected: &self.selected,
+            reorderable,
+            offline: self.offline,
         };
-        let act = if grid { card_grid(ui, list, &row, &mut self.art, which == View::Radio) } else { track_list(ui, list, &idx, &row, &mut self.art) };
-        // sorted or filtered: Next follows the order on screen
-        let reordered = !grid && which != View::Queue && (self.sort.is_some() || idx.len() != list.len());
+        let mut moved = None;
+        let act = if grid {
+            card_grid(ui, list, &row, &mut self.art, which == View::Radio, if which == View::Radio { self.radio_since } else { 0.0 })
+        } else {
+            track_list(ui, list, &idx, &row, &mut self.art, &mut moved)
+        };
+        if moved.is_some() {
+            if let (Some((from, to)), View::Playlist(name)) = (moved, &which)
+                && let Some(p) = self.lib.playlists.get_mut(name)
+                && from < p.len()
+                && to < p.len()
+                && from != to
+            {
+                let t = p.remove(from);
+                p.insert(to, t);
+                self.lib.save();
+            }
+            return;
+        }
+        // filtered: Next follows the order on screen
+        let reordered = !grid && which != View::Queue && idx.len() != list_len;
+        let mods = ui.input(|i| i.modifiers);
         match act {
+            Some(RowAct::Play(i)) if !grid && (mods.ctrl || mods.command) => {
+                let key = list[i].key();
+                if !self.selected.remove(&key) {
+                    self.selected.insert(key);
+                }
+                self.sel_anchor = Some(i);
+            }
+            Some(RowAct::Play(i)) if !grid && mods.shift => {
+                let a = self.sel_anchor.unwrap_or(i);
+                let (lo, hi) = if let (Some(pa), Some(pi)) = (idx.iter().position(|&j| j == a), idx.iter().position(|&j| j == i)) {
+                    (pa.min(pi), pa.max(pi))
+                } else {
+                    (0, 0)
+                };
+                for &j in &idx[lo..=hi] {
+                    self.selected.insert(list[j].key());
+                }
+            }
             Some(RowAct::Play(i)) if reordered => {
+                self.selected.clear();
                 let shown: Vec<Track> = idx.iter().map(|&j| list[j].clone()).collect();
                 let at = idx.iter().position(|&j| j == i).unwrap_or(0);
                 self.apply(RowAct::Play(at), &shown);
             }
             Some(act) => {
+                if matches!(act, RowAct::Play(_)) {
+                    self.selected.clear();
+                }
                 let list = list.to_vec();
                 self.apply(act, &list);
             }
@@ -1683,20 +2400,121 @@ impl App {
         }
     }
 
-    /// Play and Shuffle for a view's songs, copied only when one is clicked (a library can be thousands).
+    /// Under a playlist short enough to leave room: songs like the ones in it, from YouTube Music's radio for one
+    /// of them, each with a button to add it.
+    fn suggestions(&mut self, ui: &mut Ui, name: &str) {
+        let Some(songs) = self.lib.playlists.get(name) else { return };
+        let seeds: Vec<String> = songs.iter().filter_map(|t| if let Source::YouTube(id) = &t.source { Some(id.clone()) } else { None }).collect();
+        if seeds.is_empty() || ui.available_height() < 200.0 {
+            return;
+        }
+        let have: HashSet<String> = songs.iter().map(Track::key).collect();
+        let round = self.suggest.get(name).map_or(0, |s| s.1);
+        let busy = self.busy.contains("suggest");
+        // a new set every so often (Settings), each from another song of the playlist
+        let (now, every) = (ui.input(|i| i.time), self.lib.settings.suggest_every as f64 * 60.0);
+        let since = self.suggest.get(name).map(|s| s.2);
+        let due = since.is_none_or(|t| every > 0.0 && now - t >= every);
+        if let Some(t) = since.filter(|_| every > 0.0) {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64((t + every - now).max(1.0)));
+        }
+        if due && !busy {
+            let seed = seeds[round % seeds.len()].clone();
+            self.suggest.entry(name.to_owned()).or_default().1 = round + 1;
+            let key = name.to_owned();
+            self.spawn("suggest", move || Msg::Suggest(key, sources::youtube_mix(&seed, 16).unwrap_or_default()));
+        }
+        let picks: Vec<Track> = self.suggest.get(name).map_or_else(Vec::new, |s| s.0.iter().filter(|t| !have.contains(&t.key())).cloned().collect());
+        ui.add_space(32.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Recommended").font(FontId::new(20.0, semibold())).color(TEXT));
+            if picks.is_empty() && busy {
+                ui.spinner();
+            }
+        });
+        ui.add_space(12.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let fits = ((ui.available_height() - 8.0) / (ROW_H + 4.0)).floor().max(0.0) as usize;
+        if picks.is_empty() && !busy {
+            ui.label(RichText::new("No suggestions right now").size(14.0).color(MUTED));
+        }
+        let arrived = since.unwrap_or(now);
+        let (mut play, mut add) = (None, None);
+        for (i, t) in picks.iter().take(fits.min(10)).enumerate() {
+            let (slot, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, ROW_H), Sense::click());
+            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+            // a new set rises in row by row
+            let k = rise(ui, arrived, i);
+            let r = slot.translate(vec2(0.0, 10.0 * (1.0 - k)));
+            let mut p = ui.painter().clone();
+            p.multiply_opacity(k);
+            let p = &p;
+            p.rect_filled(r, 8, white((12.0 * hover) as u8));
+            let cover = Rect::from_center_size(r.left_center() + vec2(64.0, 0.0), Vec2::splat(40.0));
+            art_img(p, &mut self.art, t, cover, 4);
+            let (title, artist) = shown(t);
+            let w = r.width() - 360.0;
+            text(p, cover.right_top() + vec2(14.0, 1.0), &title, 15.0, TEXT, w, semibold());
+            text(p, cover.right_top() + vec2(14.0, 21.0), &artist, 13.0, TEXT2, w, FontFamily::Proportional);
+            if let Some(d) = t.duration {
+                p.text(r.right_center() - vec2(140.0, 0.0), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), TEXT2);
+            }
+            let btn = Rect::from_center_size(r.right_center() - vec2(64.0, 0.0), vec2(64.0, 30.0));
+            let add_resp = ui.interact(btn, resp.id.with("add"), Sense::click());
+            let ah = ui.ctx().animate_bool_with_time(add_resp.id, add_resp.hovered(), 0.15);
+            p.rect_stroke(btn, 15, Stroke::new(1.0, white((70.0 + 90.0 * ah) as u8)), egui::StrokeKind::Inside);
+            p.text(btn.center(), egui::Align2::CENTER_CENTER, "Add", FontId::new(13.0, semibold()), TEXT);
+            if add_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                add = Some(t.clone());
+            } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                play = Some(t.clone());
+            }
+        }
+        if let Some(t) = add {
+            self.lib.playlists.entry(name.to_owned()).or_default().push(t);
+            self.lib.save();
+            self.toast(format!("Added to {name}"));
+        }
+        if let Some(t) = play {
+            self.play_now(t);
+        }
+    }
+
+    /// Play (pause while this list is the one playing), shuffle and download for a view's songs,
+    /// copied only when one is clicked (a library can be thousands).
     fn play_buttons(&mut self, ui: &mut Ui, which: View) -> egui::Response {
         let accent = self.aura.accent;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let songs = |app: &Self| track_source(&which, &app.local, &app.yt, &app.radios, &app.lib, &app.queue, &app.home, &app.found).to_vec();
-            if pill(ui, &format!("{}  Play", icon::PLAY), accent, INK).clicked() {
-                let list = songs(self);
-                if !list.is_empty() {
-                    self.play_list(list, 0);
+            let list = track_source(&which, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found);
+            if list.is_empty() {
+                return;
+            }
+            let here = self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.key() == c.key()))
+                && self.queue.first().map(Track::key) == list.first().map(Track::key);
+            // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
+            let online: Vec<&Track> = list.iter().filter(|t| matches!(t.source, Source::YouTube(_))).collect();
+            let saved = (matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites) && !online.is_empty())
+                .then(|| online.iter().all(|t| self.lib.offline_ok(t)));
+            if round_play(ui, accent, here && self.playing()).on_hover_text(if here { "Play or pause" } else { "Play" }).clicked() {
+                if here {
+                    self.toggle_play();
+                } else {
+                    self.play_list(songs(self), 0);
                 }
             }
-            if pill(ui, &format!("{}  Shuffle", icon::SHUFFLE), white(26), TEXT).clicked() {
-                self.shuffle_play(songs(self));
+            if icon_btn(ui, icon::SHUFFLE, None, 36.0).on_hover_text("Shuffle play").clicked() {
+                let mut list = songs(self);
+                shuffle(&mut list, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1));
+                self.play_list(list, 0);
+            }
+            if let Some(saved) = saved {
+                if saved {
+                    icon_btn(ui, icon::CHECK_CIRCLE, Some(accent), 36.0).on_hover_text("Downloaded: plays offline");
+                } else if icon_btn(ui, icon::DOWNLOAD_SIMPLE, None, 36.0).on_hover_text("Download for offline listening").clicked() {
+                    self.download(&songs(self));
+                }
             }
         })
         .response
@@ -1708,10 +2526,11 @@ impl App {
         let w = full.width().min(1280.0);
         let avail = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top()), vec2(w, full.height()));
         let size = (avail.height() * 0.6).min(avail.width() * 0.4).clamp(220.0, 440.0);
-        let cover = Rect::from_min_size(avail.min + vec2(0.0, 8.0), Vec2::splat(size));
+        // cover and title as one block, a little above the middle of the window
+        let top = ((avail.height() - size - 200.0) * 0.4).max(8.0);
+        let cover = Rect::from_min_size(avail.min + vec2(0.0, top), Vec2::splat(size));
         let cur = self.current.clone();
         let p = ui.painter().clone();
-        p.add(egui::Shadow { offset: [0, 24], blur: 64, spread: 0, color: black(140) }.as_shape(cover, 18));
         match &cur {
             Some(t) => match self.art.get_hi(t) {
                 Some(a) => draw_art(&p, a, cover, 18),
@@ -1723,16 +2542,6 @@ impl App {
                 p.text(cover.center(), egui::Align2::CENTER_CENTER, icon::VINYL_RECORD, FontId::proportional(size * 0.22), white(60));
             }
         }
-        // beat: a thin accent ring that breathes with the level
-        if cur.is_some() && self.playing() {
-            p.rect_stroke(
-                cover.expand(6.0 + 4.0 * self.level),
-                22,
-                Stroke::new(1.5, self.aura.accent.gamma_multiply(0.25 + 0.5 * self.level)),
-                egui::StrokeKind::Outside,
-            );
-        }
-
         let info = Rect::from_min_max(pos2(cover.left(), cover.bottom() + 28.0), pos2(cover.right(), avail.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1742,7 +2551,10 @@ impl App {
                     let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(FontId::new(40.0, serif()), TEXT));
                     job.wrap = egui::text::TextWrapping { max_width: info.width(), max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
                     ui.add(egui::Label::new(job));
-                    ui.label(RichText::new(artist).size(16.0).color(TEXT2));
+                    let artist_resp = ui.add(egui::Label::new(RichText::new(&artist).size(16.0).color(TEXT2)).sense(Sense::click()));
+                    if !t.is_radio() && !artist.trim().is_empty() && artist_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.set_view(View::Artist(artist));
+                    }
                     if let Some(now) = self.radio_now.clone().filter(|_| t.is_radio()) {
                         ui.add_space(16.0);
                         ui.label(RichText::new("On air").font(FontId::monospace(12.0)).color(MUTED));
@@ -1750,8 +2562,7 @@ impl App {
                         ui.add_space(8.0);
                         if pill(ui, &format!("{}  Find on YouTube", icon::YOUTUBE_LOGO), white(26), TEXT).clicked() {
                             self.yt_query = now;
-                            self.search_youtube();
-                            self.set_view(View::YouTube);
+                            self.run_search();
                         }
                     }
                 }
@@ -1780,39 +2591,244 @@ impl App {
         });
     }
 
-    /// Back and forward, the search box, and Settings, above every page.
-    fn top_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (ic, forward, tip) in [(icon::CARET_LEFT, false, "Back  Alt ←"), (icon::CARET_RIGHT, true, "Forward  Alt →")] {
-                let can = if forward { !self.fwd.is_empty() } else { !self.back.is_empty() };
-                if ui.add_enabled_ui(can, |ui| icon_btn(ui, ic, None, 36.0)).inner.on_hover_text(tip).clicked() {
-                    self.go(forward);
-                }
-            }
+    /// Search before a query: genres and what Search covers until your first search, then your recent searches
+    /// beside the songs you played last.
+    fn search_start(&mut self, ui: &mut Ui) {
+        let searches: Vec<String> = self.lib.searches.iter().take(8).cloned().collect();
+        let accent = self.aura.accent;
+        if searches.is_empty() {
+            ui.label(RichText::new("Browse by genre").font(FontId::new(22.0, semibold())).color(TEXT));
             ui.add_space(12.0);
-            let hint = format!("{}  Search songs, stations and your files", icon::MAGNIFYING_GLASS);
-            let w = (ui.available_width() - 60.0).min(480.0);
-            let r = ui.add(input(&mut self.yt_query, &hint, w, 14.0).id(egui::Id::new(SEARCH)));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if let Some(tag) = genre_tiles(ui) {
+                self.yt_query = tag.to_owned();
                 self.run_search();
             }
-            if r.has_focus() || self.yt_query.is_empty() {
-                let at = r.rect.right_center() - vec2(14.0, 0.0);
-                ui.painter().text(at, egui::Align2::RIGHT_CENTER, "Ctrl K", FontId::monospace(11.0), MUTED);
+            ui.add_space(20.0);
+            if sources_reel(ui, ui.available_width() - 12.0) {
+                ui.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH)));
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let update = matches!(self.update, Update::Available(_) | Update::Ready(_));
-                let r = icon_btn(ui, icon::GEAR_SIX, (self.view == View::Settings).then_some(TEXT), 36.0);
-                if update {
-                    ui.painter().circle_filled(r.rect.right_top() + vec2(-8.0, 8.0), 4.0, self.aura.accent);
+            ui.add_space(24.0);
+            return;
+        }
+        let recent: Vec<Track> = self.lib.recent.iter().filter(|t| !t.is_radio()).take(8).cloned().collect();
+        let cur = self.current.as_ref().map(Track::key);
+        let art = &mut self.art;
+        let (mut again, mut remove, mut play) = (None, None, None);
+        ui.spacing_mut().item_spacing.x = 40.0;
+        ui.columns(2, |cols| {
+            let ui = &mut cols[0];
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent searches").font(FontId::new(18.0, semibold())).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Clear").clicked() {
+                        remove = Some(usize::MAX);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, q) in searches.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(vec2(ui.available_width() - 44.0, 38.0), |ui| {
+                        if nav_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, q, None, false, None, accent) {
+                            again = Some(q.clone());
+                        }
+                    });
+                    if icon_btn(ui, icon::X, None, 32.0).on_hover_text("Remove search").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            let ui = &mut cols[1];
+            if recent.is_empty() {
+                return;
+            }
+            // as tall as the Clear button beside Recent searches, so both lists start on one line
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Recently played").font(FontId::new(18.0, semibold())).color(TEXT));
+            });
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for t in &recent {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 52.0), Sense::click());
+                let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+                let p = ui.painter();
+                p.rect_filled(r, 10, white((13.0 * hover) as u8));
+                let cover = Rect::from_center_size(r.left_center() + vec2(30.0, 0.0), Vec2::splat(40.0));
+                art_img(p, art, t, cover, 6);
+                let (title, artist) = shown(t);
+                let w = r.width() - 140.0;
+                let color = if cur.as_ref() == Some(&t.key()) { accent } else { TEXT };
+                text(p, cover.right_top() + vec2(14.0, 2.0), &title, 14.5, color, w, semibold());
+                text(p, cover.right_top() + vec2(14.0, 22.0), &artist, 12.5, TEXT2, w, FontFamily::Proportional);
+                if let Some(d) = t.duration {
+                    p.text(r.right_center() - vec2(16.0, 0.0), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
                 }
-                if r.on_hover_text(if update { "Settings: an update is ready" } else { "Settings" }).clicked() {
-                    self.set_view(View::Settings);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    play = Some(t.clone());
+                }
+            }
+        });
+        ui.add_space(24.0);
+        match remove {
+            Some(usize::MAX) => self.lib.searches.clear(),
+            Some(i) => {
+                self.lib.searches.remove(i);
+            }
+            None => {}
+        }
+        if remove.is_some() {
+            self.lib.save();
+        }
+        if let Some(q) = again {
+            self.yt_query = q;
+            self.run_search();
+        }
+        if let Some(t) = play {
+            self.play_now(t);
+        }
+    }
+
+    fn search_field(&mut self, ui: &mut Ui) {
+        let id = egui::Id::new(SEARCH);
+        let accent = self.aura.accent;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(760.0), 52.0), Sense::hover());
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let mut edit_rect = r.shrink2(vec2(48.0, 0.0));
+        if r.width() >= 340.0 {
+            edit_rect.max.x -= 48.0;
+        }
+        let edit = egui::TextEdit::singleline(&mut self.yt_query)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .font(FontId::proportional(17.0))
+            .vertical_align(Align::Center)
+            .desired_width(f32::INFINITY);
+        let response = ui.place(edit_rect, edit);
+        let focused = response.has_focus();
+        let anim = if self.lib.settings.search_motion { 0.16 } else { 0.0 };
+        let f = ui.ctx().animate_bool_with_time(id.with("focus"), focused, anim);
+        let h = ui.ctx().animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(r), anim);
+        let p = ui.painter();
+        p.set(bg, egui::Shape::rect_filled(r, 16, white((17.0 + h * 6.0 + f * 5.0) as u8)));
+        p.rect_stroke(r, 16, Stroke::new(1.0 + f * 0.5, lerp(white(32), accent, f)), egui::StrokeKind::Inside);
+        p.text(
+            r.left_center() + vec2(24.0, 0.0),
+            egui::Align2::CENTER_CENTER,
+            icon::MAGNIFYING_GLASS,
+            FontId::proportional(20.0 + 2.0 * f),
+            lerp(TEXT2, accent, f),
+        );
+        if self.yt_query.is_empty() {
+            let t = ui.input(|i| i.time) - self.view_since;
+            let animate = self.lib.settings.search_motion && !focused;
+            let hint = if animate {
+                search_hint(t)
+            } else if edit_rect.width() < 260.0 {
+                "Search"
+            } else {
+                "Search songs, stations and files"
+            };
+            let p = p.with_clip_rect(edit_rect);
+            let label = p.text(edit_rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, hint, FontId::proportional(17.0), TEXT2);
+            if animate {
+                let x = label.right() + 3.0;
+                p.vline(x, r.center().y - 9.0..=r.center().y + 9.0, Stroke::new(1.5, accent.gamma_multiply(0.65 + 0.35 * (t as f32 * 5.0).cos())));
+                ui.ctx().request_repaint_after(Duration::from_millis(32));
+            }
+            let search_key = self.lib.settings.shortcuts.label(Action::Search);
+            if !focused && !search_key.is_empty() && r.width() >= 340.0 {
+                let text = ui.painter().layout_no_wrap(search_key, FontId::monospace(12.0), TEXT2);
+                let w = (text.size().x + 16.0).max(32.0);
+                let key = Rect::from_center_size(r.right_center() - vec2(16.0 + w / 2.0, 0.0), vec2(w, 26.0));
+                ui.painter().rect_filled(key, 7, white(16));
+                ui.painter().galley(key.center() - text.size() / 2.0, text, TEXT2);
+            }
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.run_search();
+        }
+        let button = |ui: &mut Ui, offset, symbol, tip| {
+            let rect = Rect::from_center_size(r.right_center() - vec2(offset, 0.0), Vec2::splat(36.0));
+            ui.place(rect, egui::Button::new(RichText::new(symbol).size(18.0).color(TEXT)).frame(false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+        };
+        if !self.yt_query.is_empty() {
+            if button(ui, if r.width() >= 340.0 { 68.0 } else { 24.0 }, icon::X, "Clear search") {
+                self.yt_query.clear();
+                response.request_focus();
+            }
+            if r.width() >= 340.0 && button(ui, 24.0, icon::ARROW_RIGHT, "Search") {
+                self.run_search();
+            }
+        }
+        if ui.interact(Rect::from_min_max(r.min, pos2(edit_rect.left(), r.bottom())), id.with("icon"), Sense::click()).clicked()
+            || (self.yt_query.is_empty()
+                && ui.interact(Rect::from_min_max(pos2(edit_rect.right(), r.top()), r.max), id.with("shortcut"), Sense::click()).clicked())
+        {
+            response.request_focus();
+        }
+        ui.add_space(24.0);
+    }
+
+    fn searching(&self, ui: &mut Ui) {
+        let area = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(area, Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Searching"));
+        let moving = self.lib.settings.search_motion;
+        let t = if moving { ui.input(|i| i.time) as f32 } else { 0.0 };
+        let p = ui.painter();
+        let color = self.aura.accent;
+        let center = area.center();
+        let lens = center + vec2((t * 2.4).sin() * 42.0, 0.0);
+        // Magnify the part of the waveform under the moving lens.
+        for i in -12i32..=12 {
+            let x = center.x + i as f32 * 7.0;
+            let d = ((x - lens.x).abs() / 24.0).min(1.0);
+            let wave = (t * 4.0 + i as f32 * 0.88).sin().abs();
+            let height = 4.0 + (7.0 + 20.0 * (1.0 - d)) * wave;
+            let bar = Rect::from_center_size(pos2(x, center.y), vec2(3.5, height));
+            p.rect_filled(bar, 2, lerp(color, TEXT2, d).gamma_multiply(1.0 - i.unsigned_abs() as f32 / 18.0));
+        }
+        p.circle_stroke(lens, 24.0, Stroke::new(3.0, color));
+        p.line_segment([lens + Vec2::splat(17.0), lens + Vec2::splat(30.0)], Stroke::new(4.0, color));
+        if moving {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn save_queue_button(&mut self, ui: &mut Ui) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let button = icon_btn(ui, icon::FLOPPY_DISK, None, 32.0).on_hover_text("Save queue as playlist");
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(264.0);
+            ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                ui.label(RichText::new("Save queue as playlist").font(FontId::new(16.0, semibold())).color(TEXT));
+                let r = ui.add(input(&mut self.queue_name, "Playlist name", f32::INFINITY, 14.0));
+                if button.clicked() {
+                    r.request_focus();
+                }
+                let name = self.queue_name.trim();
+                let taken = self.lib.playlists.contains_key(name);
+                if taken {
+                    ui.label(RichText::new("That name is already in use").color(TEXT2));
+                }
+                let valid = !taken && !name.is_empty();
+                let save = ui.add_enabled_ui(valid, |ui| pill(ui, "Save", self.aura.accent, INK)).inner.clicked();
+                if valid && (save || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) {
+                    self.lib.playlists.insert(name.to_owned(), self.queue.clone());
+                    self.lib.save();
+                    self.toast(format!("Saved to {name}"));
+                    self.queue_name.clear();
+                    ui.close();
                 }
             });
         });
-        ui.add_space(20.0);
     }
 
     /// The queue beside the page: what's playing, then what's next. Drag to reorder.
@@ -1823,6 +2839,7 @@ impl App {
                 if icon_btn(ui, icon::X, None, 32.0).on_hover_text("Close").clicked() {
                     self.panel = false;
                 }
+                self.save_queue_button(ui);
                 if self.qpos + 1 < self.queue.len() && icon_btn(ui, icon::BROOM, None, 32.0).on_hover_text("Clear what's next").clicked() {
                     self.queue.truncate(self.qpos + 1);
                 }
@@ -1872,16 +2889,145 @@ impl App {
         }
     }
 
+    fn radio_filters(&mut self, ui: &mut Ui) {
+        let busy = self.busy.contains("radio");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(RichText::new("Radio").font(FontId::new(34.0, semibold())).color(TEXT));
+            if busy {
+                ui.add(egui::Spinner::new().size(16.0));
+            }
+        });
+        ui.add_space(12.0);
+
+        let width = ui.available_width();
+        let compact = width < 600.0;
+        let icons = width >= 380.0;
+        let accent = self.aura.accent;
+        let mut picks = false;
+        let tabs = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(if icons { 24.0 } else { 12.0 }, 4.0);
+            ui.spacing_mut().button_padding = vec2(0.0, 4.0);
+            let tab = |ui: &mut Ui, symbol: &str, title: &str, selected: bool| {
+                let label = if icons { format!("{symbol}  {title}") } else { title.to_string() };
+                let label = RichText::new(label).font(FontId::new(15.0, semibold())).color(if selected { accent } else { TEXT2 });
+                let resp = ui.add(egui::Button::new(label).frame(false).min_size(vec2(0.0, 44.0)));
+                let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+                let r = resp.rect;
+                let bar = Rect::from_min_size(r.left_bottom() - vec2(0.0, 3.0), vec2(r.width(), 3.0));
+                ui.painter().rect_filled(bar, 2, if selected { accent } else { TEXT2.gamma_multiply(hover) });
+                resp
+            };
+            picks = tab(ui, icon::SPARKLE, "Our picks", self.radio_label == "Our picks").clicked();
+            if tab(ui, icon::HEART, "Most loved", self.radio_label == "Most loved").clicked() {
+                self.search_radio(String::new(), false, "Most loved".into());
+            }
+            let genre = GENRES.iter().find(|(tag, _)| *tag == self.radio_label);
+            let title = format!("{}  {}", genre.map_or("Genres", |g| g.1), icon::CARET_DOWN);
+            let button = tab(ui, icon::SQUARES_FOUR, &title, genre.is_some());
+            let open_id = ui.id().with("genres-open");
+            let shown = egui::Popup::menu(&button).gap(8.0).show(|ui| {
+                let now = ui.input(|i| i.time);
+                let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(open_id, || now));
+                if let Some(tag) = genre_menu(ui, &self.radio_label, since, accent) {
+                    self.search_radio(tag.into(), true, tag.into());
+                    ui.close();
+                }
+            });
+            if shown.is_none() {
+                ui.ctx().data_mut(|d| d.remove::<f64>(open_id));
+            }
+            if !compact {
+                let remaining = ui.available_size_before_wrap().x;
+                let w = remaining.min(280.0);
+                ui.add_space(remaining - w);
+                picks |= self.station_search(ui, w);
+            }
+        });
+        ui.painter().hline(ui.max_rect().x_range(), tabs.response.rect.bottom(), Stroke::new(1.0, HAIR));
+        if compact {
+            ui.add_space(8.0);
+            picks |= self.station_search(ui, width);
+        }
+        if picks {
+            self.busy.remove("radio");
+            self.radio_label = "Our picks".into();
+            self.radio_query.clear();
+            self.load_picks();
+        }
+    }
+
+    /// Our picks, put together off the UI thread from the saved station lists.
+    fn load_picks(&mut self) {
+        if self.lib.settings.picks_seed == 0 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+            self.lib.settings.picks_seed = nanos | 1;
+            self.lib.save();
+        }
+        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400);
+        let seed = self.lib.settings.picks_seed ^ day.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let played: Vec<Track> = self.lib.recent.iter().chain(&self.lib.favorites).filter(|t| t.is_radio()).cloned().collect();
+        let suggested = self.home.shelves.iter().find(|s| s.title == "Stations").cloned();
+        self.spawn("radio", move || {
+            let (list, why) = radio_picks(&played, suggested.as_ref(), seed, |tag| sources::radio_cached(tag, !tag.is_empty()));
+            Msg::Picks(list, why)
+        });
+    }
+
+    /// A new station list; its cards come in again only if it holds different stations.
+    fn set_radios(&mut self, v: Vec<Track>) {
+        if v.len() != self.radios.len() || v.iter().zip(&self.radios).any(|(a, b)| a.source != b.source) {
+            self.radio_since = self.ctx.input(|i| i.time);
+        }
+        self.radios = v;
+    }
+
+    fn station_search(&mut self, ui: &mut Ui, width: f32) -> bool {
+        let (r, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+        let frame = ui.painter().rect_filled(r, 10, white(16));
+        ui.painter().text(r.left_center() + vec2(20.0, 0.0), egui::Align2::CENTER_CENTER, icon::MAGNIFYING_GLASS, FontId::proportional(17.0), TEXT2);
+        let edit = egui::TextEdit::singleline(&mut self.radio_query)
+            .hint_text(RichText::new("Search stations").color(TEXT2))
+            .frame(egui::Frame::NONE)
+            .vertical_align(Align::Center);
+        let response = ui.place(r.shrink2(vec2(36.0, 0.0)), edit);
+        if response.has_focus() {
+            ui.painter().set(frame, egui::Shape::rect_filled(r, 10, white(26)));
+            ui.painter().rect_stroke(r, 10, Stroke::new(1.0, self.aura.accent), egui::StrokeKind::Inside);
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let q = self.radio_query.trim().to_string();
+            if q.is_empty() {
+                return true;
+            }
+            if !self.private {
+                self.lib.searched(&q);
+            }
+            self.search_radio(q.clone(), false, format!("“{q}”"));
+        }
+        !self.radio_query.is_empty()
+            && ui
+                .place(Rect::from_center_size(r.right_center() - vec2(18.0, 0.0), Vec2::splat(32.0)), egui::Button::new(icon::X).frame(false))
+                .on_hover_text("Clear station search")
+                .clicked()
+    }
+
     fn central(&mut self, ui: &mut Ui) {
-        self.top_bar(ui);
         let now = ui.input(|i| i.time);
-        // a short fade: long enough to see the page change, short enough not to feel slow
-        let a = ease(((now - self.view_since) / 0.12).clamp(0.0, 1.0) as f32);
+        // Short fade and subtle settle so each view switch feels like a distinct screen.
+        let a = ease(((now - self.view_since) / 0.18).clamp(0.0, 1.0) as f32);
         if a < 1.0 {
             ui.ctx().request_repaint();
+            ui.add_space((1.0 - a) * 10.0);
         }
         ui.set_opacity(a);
+        self.backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
+        // each kind of page keeps its own scroll position instead of opening where the last one was left
+        let id = std::mem::discriminant(&self.view);
+        ui.push_id(id, |ui| self.page(ui));
+    }
 
+    fn page(&mut self, ui: &mut Ui) {
         match self.view.clone() {
             View::Home => self.home_page(ui),
             View::NowPlaying => self.now_playing(ui),
@@ -1890,14 +3036,19 @@ impl App {
                 self.cover_header(
                     ui,
                     (icon::FOLDER_SIMPLE, white(24)),
-                    None,
+                    &[],
                     "Folder",
                     "Your files",
-                    &format!("{} songs · {}", self.local.len(), self.lib.music_dir),
+                    &match self.lib.music_dir.as_str() {
+                        "" => count(self.local.len(), "song"),
+                        dir => format!("{} · {dir}", count(self.local.len(), "song")),
+                    },
                 );
                 ui.horizontal(|ui| {
-                    self.play_buttons(ui, View::Local);
-                    ui.add_space(12.0);
+                    if !self.local.is_empty() {
+                        self.play_buttons(ui, View::Local);
+                        ui.add_space(12.0);
+                    }
                     let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Music folder", icon::FOLDER_SIMPLE), 280.0, 14.0));
                     if ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                         self.lib.save();
@@ -1912,47 +3063,26 @@ impl App {
                 self.list(ui, View::Local);
             }
             View::YouTube => {
-                let q = self.yt_query.trim().to_string();
                 self.header(ui, "Search", "");
-                if q.is_empty() {
-                    if self.lib.searches.is_empty() {
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.set_max_width(480.0);
-                        ui.label(RichText::new("Recent searches").font(FontId::new(22.0, semibold())).color(TEXT));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Clear").clicked() {
-                                self.lib.searches.clear();
-                                self.lib.save();
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    ui.set_max_width(480.0);
-                    let mut again = None;
-                    for s in &self.lib.searches {
-                        if nav_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, s, None, false, None) {
-                            again = Some(s.clone());
-                        }
-                    }
-                    if let Some(s) = again {
-                        self.yt_query = s;
-                        self.run_search();
-                    }
+                self.search_field(ui);
+                let q = self.yt_query.trim().to_string();
+                if q.is_empty() || q != self.submitted {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.search_start(ui));
                     return;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for (tab, label, n) in
-                        [(Tab::Songs, "Songs", self.yt.len()), (Tab::Stations, "Stations", self.radios.len()), (Tab::Library, "Your library", self.found.len())]
-                    {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                    for (tab, label, n) in [
+                        (Tab::Songs, "Songs", self.yt.len()),
+                        (Tab::Stations, "Stations", self.found_stations.len()),
+                        (Tab::Library, "Your library", self.found.len()),
+                    ] {
                         let label = if n > 0 { format!("{label}  {n}") } else { label.to_string() };
                         if chip(ui, &label, self.tab == tab) {
                             self.tab = tab;
                         }
                     }
-                    if self.busy.contains("yt") || self.busy.contains("resolve") || self.busy.contains("import") {
+                    if self.busy.contains("resolve") || self.busy.contains("import") {
                         ui.spinner();
                     }
                     // a pasted playlist link: keep it as a Sonavelt playlist
@@ -1968,6 +3098,8 @@ impl App {
                 });
                 ui.add_space(24.0);
                 match self.tab {
+                    Tab::Songs if self.busy.contains("yt") => self.searching(ui),
+                    Tab::Stations if self.busy.contains("search-stations") => self.searching(ui),
                     Tab::Songs => self.list(ui, View::YouTube),
                     Tab::Stations => self.list(ui, View::Radio),
                     Tab::Library => self.list(ui, View::Found),
@@ -1975,35 +3107,12 @@ impl App {
             }
             View::Found => self.set_view(View::YouTube),
             View::Radio => {
-                self.header(ui, "Radio", &format!("{} stations", self.radios.len()));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if chip(ui, "Our picks", self.radio_label == "Our picks") {
-                        self.radios = sources::curated_radios();
-                        self.radio_label = "Our picks".into();
-                    }
-                    if chip(ui, "Most loved", self.radio_label == "Most loved") {
-                        self.search_radio(String::new(), false, "Most loved".into());
-                    }
-                    for g in GENRES {
-                        if chip(ui, g, self.radio_label == *g) {
-                            self.search_radio(g.to_string(), true, g.to_string());
-                        }
-                    }
-                    let r = ui.add(input(&mut self.radio_query, &format!("{}  Station", icon::MAGNIFYING_GLASS), 180.0, 13.0));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.radio_query.trim().is_empty() {
-                        let q = self.radio_query.trim().to_string();
-                        self.search_radio(q.clone(), false, format!("“{q}”"));
-                    }
-                    if self.busy.contains("radio") {
-                        ui.spinner();
-                    }
-                });
-                ui.add_space(28.0);
+                self.radio_filters(ui);
+                ui.add_space(20.0);
                 self.list(ui, View::Radio);
             }
             View::Favorites => {
-                self.cover_header(ui, (icon::HEART, FAVORITES_TILE), None, "Playlist", "Favorites", &format!("{} songs", self.lib.favorites.len()));
+                self.cover_header(ui, (icon::HEART, FAVORITES_TILE), &[], "Playlist", "Favorites", &count(self.lib.favorites.len(), "song"));
                 ui.horizontal(|ui| {
                     self.play_buttons(ui, View::Favorites);
                     filter_box(ui, &mut self.filter);
@@ -2011,15 +3120,17 @@ impl App {
                 ui.add_space(20.0);
                 self.list(ui, View::Favorites);
             }
+            View::Artist(name) => self.artist_page(ui, &name),
             View::Recent => {
-                self.cover_header(ui, (icon::CLOCK_COUNTER_CLOCKWISE, white(24)), None, "History", "Recently played", "");
+                self.cover_header(ui, (icon::CLOCK_COUNTER_CLOCKWISE, white(24)), &[], "History", "Recently played", "");
                 self.list(ui, View::Recent);
             }
             View::Heard => self.heard_page(ui),
             View::Queue => {
-                let meta = if self.shuffle { format!("{} tracks · shuffle on", self.queue.len()) } else { format!("{} tracks", self.queue.len()) };
+                let meta = format!("{} tracks", self.queue.len());
                 self.header(ui, "Queue", &meta);
                 ui.horizontal(|ui| {
+                    self.save_queue_button(ui);
                     if ui.button("Clear upcoming").clicked() {
                         self.queue.truncate(self.qpos + 1);
                     }
@@ -2029,49 +3140,31 @@ impl App {
             }
             View::Playlist(name) => {
                 let count = self.lib.playlists.get(&name).map_or(0, Vec::len);
-                let first = self.lib.playlists.get(&name).and_then(|v| v.first().cloned());
+                let covers: Vec<Track> = self.lib.playlists.get(&name).map_or_else(Vec::new, |v| v.iter().take(4).cloned().collect());
                 let total: f64 = self.lib.playlists.get(&name).map_or(0.0, |v| v.iter().filter_map(|t| t.duration).sum());
-                let meta = if total > 0.0 { format!("{count} songs · {} min", (total / 60.0).round()) } else { format!("{count} songs") };
-                self.cover_header(ui, (icon::PLAYLIST, white(24)), first, "Playlist", &name, &meta);
-                ui.horizontal(|ui| {
+                let mut meta = if count == 1 { "1 song".into() } else { format!("{count} songs") };
+                if total > 0.0 {
+                    meta.push_str(&format!(" · {} min", (total / 60.0).round()));
+                }
+                let kind = if self.lib.pinned.contains(&name) { "Pinned playlist" } else { "Playlist" };
+                let head = self.cover_header(ui, (icon::PLAYLIST, white(24)), &covers, kind, &name, &meta);
+                self.playlist_menu(&head, &name);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     self.play_buttons(ui, View::Playlist(name.clone()));
-                    if pill(ui, &format!("{}  Add songs", icon::PLUS), white(26), TEXT).clicked() {
+                    if icon_btn(ui, icon::PLUS, None, 36.0).on_hover_text("Add songs").clicked() {
                         self.picker = Some(name.clone());
                         self.pick_query.clear();
                     }
-                    if count > 0 && icon_btn(ui, icon::EXPORT, None, 40.0).on_hover_text("Export as M3U").clicked() {
-                        let list = self.lib.playlists.get(&name).cloned().unwrap_or_default();
-                        let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
-                        // characters Windows doesn't allow in file names, not only path separators
-                        let stem = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
-                        // never overwrite a file that's already there
-                        let path =
-                            (1..).map(|n| dir.join(if n == 1 { format!("{stem}.m3u") } else { format!("{stem} {n}.m3u") })).find(|p| !p.exists()).unwrap();
-                        match std::fs::write(&path, library::to_m3u(&list)) {
-                            Ok(()) => self.toast(format!("Exported to {}", path.display())),
-                            Err(e) => self.toast(format!("Couldn't export: {e}")),
-                        }
-                    }
-                    ui.add_space(4.0);
-                    if icon_btn(ui, icon::TRASH, None, 40.0).on_hover_text("Delete playlist").clicked() {
-                        self.lib.playlists.remove(&name);
-                        self.lib.save();
-                        self.set_view(View::Favorites);
-                    }
                 });
                 ui.add_space(20.0);
-                self.list(ui, View::Playlist(name));
+                self.list(ui, View::Playlist(name.clone()));
+                self.suggestions(ui, &name);
             }
             View::Mix(i) => {
                 let Some(mix) = self.home.mixes.get(i).cloned() else { return self.set_view(View::Home) };
-                self.cover_header(
-                    ui,
-                    (icon::SPARKLE, white(24)),
-                    mix.tracks.first().cloned(),
-                    "Made for you",
-                    &mix.title,
-                    &format!("{} songs", mix.tracks.len()),
-                );
+                let covers: Vec<Track> = mix.tracks.iter().take(4).cloned().collect();
+                self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
                 ui.horizontal(|ui| {
                     self.play_buttons(ui, View::Mix(i));
                     if self.lib.playlists.contains_key(&mix.title) {
@@ -2098,24 +3191,52 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.keys(&ctx);
         self.paint_background(ui);
+        if self.lib.setup_pending {
+            self.setup(&ctx);
+            return;
+        }
+        self.keys(&ctx);
         self.picker_modal(&ctx);
+        self.rename_modal(&ctx);
+        self.path_modals(&ctx);
         self.tools_modal(&ctx);
         if self.keys_open {
+            let mut open_settings = false;
             let m = egui::Modal::new("shortcuts".into()).show(&ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(RichText::new("Keyboard shortcuts").font(FontId::new(20.0, semibold())).color(TEXT));
-                ui.add_space(12.0);
-                for (keys, what) in SHORTCUTS {
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for action in Action::ALL {
+                    let key = self.lib.settings.shortcuts.get(action).map(Binding::label).unwrap_or_else(|| "Not set".into());
+                    let key_color = if self.lib.settings.shortcuts.get(action).is_some() { TEXT } else { MUTED };
                     ui.horizontal(|ui| {
-                        ui.add_sized([110.0, 26.0], egui::Label::new(RichText::new(keys).font(FontId::monospace(12.0)).color(TEXT)).halign(Align::Min));
-                        ui.label(RichText::new(what).color(TEXT2));
+                        ui.allocate_ui_with_layout(vec2(104.0, 24.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(104.0);
+                            ui.label(RichText::new(key).font(FontId::monospace(12.0)).color(key_color));
+                        });
+                        ui.label(RichText::new(action.label()).color(TEXT2));
                     });
                 }
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(104.0, 24.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(104.0);
+                        ui.label(RichText::new("Esc").font(FontId::monospace(12.0)).color(TEXT));
+                    });
+                    ui.label(RichText::new("Close a menu or this sheet").color(TEXT2));
+                });
+                ui.add_space(10.0);
+                if ui.button("Edit in Settings").clicked() {
+                    open_settings = true;
+                }
             });
-            if m.should_close() {
+            if m.should_close() || open_settings {
                 self.keys_open = false;
+            }
+            if open_settings {
+                self.category = Category::Shortcuts;
+                self.set_view(View::Settings);
             }
         }
 
@@ -2142,7 +3263,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.queue_panel(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(Margin { left: 32, right: 32, top: 16, bottom: 8 }))
+            .frame(egui::Frame::new().inner_margin(Margin { left: 32, right: 32, top: 24, bottom: 8 }))
             .show(ui, |ui| self.central(ui));
 
         if let Some((msg, t0)) = self.toast.clone() {
@@ -2187,12 +3308,25 @@ fn track_source<'a>(
         View::Radio => radios,
         View::Favorites => &lib.favorites,
         View::Recent | View::NowPlaying => &lib.recent,
-        View::Settings | View::Home | View::Heard => &[],
+        View::Settings | View::Home | View::Heard | View::Artist(_) => &[],
         View::Queue => queue,
         View::Playlist(n) => lib.playlists.get(n).map_or(&[][..], Vec::as_slice),
         View::Mix(i) => home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
         View::Found => found,
     }
+}
+
+/// Offline: the songs of `list` that can play, and where the one asked for (or the next playable one) is among them.
+fn playable(list: Vec<Track>, i: usize, ok: impl Fn(&Track) -> bool) -> Option<(Vec<Track>, usize)> {
+    let at = list.iter().skip(i).filter(|t| ok(t)).map(Track::key).next()?;
+    let kept: Vec<Track> = list.into_iter().filter(|t| ok(t)).collect();
+    let i = kept.iter().position(|t| t.key() == at)?;
+    Some((kept, i))
+}
+
+fn new_downloads<'a>(tracks: &[Track], saved: impl Iterator<Item = &'a Track>) -> Vec<Track> {
+    let mut known: HashSet<_> = saved.map(Track::key).collect();
+    tracks.iter().filter(|t| matches!(t.source, Source::YouTube(_)) && known.insert(t.key())).cloned().collect()
 }
 
 /// Songs whose title and artist hold every word of the query, each once, at most 200.
@@ -2225,6 +3359,10 @@ struct RowCtx<'a> {
     playing: bool,
     level: f32,
     accent: Color32,
+    selected: &'a HashSet<String>,
+    reorderable: bool,
+    /// Offline: songs that can't play are greyed out.
+    offline: bool,
 }
 
 impl RowCtx<'_> {
@@ -2264,10 +3402,18 @@ fn shown(t: &Track) -> (String, String) {
     }
 }
 
-/// One quick tile per station network or artist: six "Sunshine Live - …" stations say less than six different things.
-fn tile_group(t: &Track) -> String {
-    let name = if t.is_radio() { t.title.split(" - ").next().unwrap_or_default().to_string() } else { shown(t).1 };
-    if name.trim().is_empty() { t.key() } else { library::artist_key(&name) }
+fn collage_art(p: &egui::Painter, cache: &mut ArtCache, tracks: &[Track], r: Rect, radius: u8) {
+    if tracks.len() >= 4 {
+        let gap = 2.0_f32.min(r.width() * 0.04);
+        let half = (r.width() - gap) / 2.0;
+        let cell_r = (radius as f32 * 0.5).max(2.0) as u8;
+        for (k, t) in tracks.iter().take(4).enumerate() {
+            let cell = Rect::from_min_size(r.min + vec2((k % 2) as f32 * (half + gap), (k / 2) as f32 * (half + gap)), Vec2::splat(half));
+            art_img(p, cache, t, cell, cell_r);
+        }
+    } else if let Some(first) = tracks.first() {
+        art_img(p, cache, first, r, radius);
+    }
 }
 
 fn art_img(p: &egui::Painter, cache: &mut ArtCache, t: &Track, r: Rect, radius: u8) {
@@ -2279,18 +3425,19 @@ fn art_img(p: &egui::Painter, cache: &mut ArtCache, t: &Track, r: Rect, radius: 
 }
 
 fn draw_art(p: &egui::Painter, a: &art::Art, r: Rect, radius: u8) {
-    if a.small {
-        // a tiny favicon stretched looks smeared: center it on a tile of its own color
-        p.rect_filled(r, radius, a.grid[5].gamma_multiply(0.6));
-        let side = (r.width() * 0.42).min(a.tex.size_vec2().x * 3.0);
-        let icon = Rect::from_center_size(r.center(), Vec2::splat(side));
-        p.add(egui::epaint::RectShape::filled(icon, (side * 0.18) as u8, Color32::WHITE).with_texture(a.tex.id(), art::cover_uv(a.aspect, icon)));
+    if a.clear {
+        // a drawn logo with see-through parts: whole on a quiet tile, with a small margin
+        p.rect_filled(r, radius, white(14));
+        let inner = r.shrink(r.width() * 0.05);
+        let fit = if a.aspect > 1.0 { vec2(inner.width(), inner.width() / a.aspect) } else { vec2(inner.height() * a.aspect, inner.height()) };
+        p.image(a.tex.id(), Rect::from_center_size(inner.center(), fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     } else {
+        // everything with its own background fills the card, small favicons included
         p.add(egui::epaint::RectShape::filled(r, radius, Color32::WHITE).with_texture(a.tex.id(), art::cover_uv(a.aspect, r)));
     }
 }
 
-fn context_menu(resp: &egui::Response, i: usize, fav: bool, c: &RowCtx, act: &mut Option<RowAct>) {
+fn context_menu(resp: &egui::Response, i: usize, t: &Track, fav: bool, c: &RowCtx, act: &mut Option<RowAct>) {
     resp.context_menu(|ui| {
         if ui.button(format!("{}  Play", icon::PLAY)).clicked() {
             *act = Some(RowAct::Play(i));
@@ -2303,6 +3450,12 @@ fn context_menu(resp: &egui::Response, i: usize, fav: bool, c: &RowCtx, act: &mu
         }
         if ui.button(format!("{}  {}", icon::HEART, if fav { "Remove from favorites" } else { "Add to favorites" })).clicked() {
             *act = Some(RowAct::Fav(i));
+        }
+        if matches!(t.source, Source::YouTube(_)) {
+            let label = if c.lib.download_path(t).is_some() { "Remove download" } else { "Download for offline listening" };
+            if ui.button(format!("{}  {label}", icon::DOWNLOAD_SIMPLE)).clicked() {
+                *act = Some(RowAct::Download(i));
+            }
         }
         ui.menu_button(format!("{}  Add to playlist", icon::PLAYLIST), |ui| {
             let id = ui.id().with("new-playlist");
@@ -2320,6 +3473,9 @@ fn context_menu(resp: &egui::Response, i: usize, fav: bool, c: &RowCtx, act: &mu
                 }
             }
         });
+        if !t.is_radio() && !t.artist.trim().is_empty() && ui.button(format!("{}  Go to artist", icon::USER)).clicked() {
+            *act = Some(RowAct::Artist(i));
+        }
         if c.removable && ui.button(format!("{}  Remove", icon::X)).clicked() {
             *act = Some(RowAct::Remove(i));
         }
@@ -2335,74 +3491,44 @@ fn context_menu(resp: &egui::Response, i: usize, fav: bool, c: &RowCtx, act: &mu
     });
 }
 
-/// "#  Title  Artist ... Time": click a column to sort by it, again to reverse, a third time for the list's own order.
-fn column_header(ui: &mut Ui, sort: Option<(Sort, bool)>) -> Option<(Sort, bool)> {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let mut out = sort;
-    let p = ui.painter().clone();
-    p.text(r.left_center() + vec2(26.0, 0.0), egui::Align2::RIGHT_CENTER, "#", FontId::proportional(13.0), MUTED);
-    let cols =
-        [(Sort::Title, "Title", r.left() + 98.0, false), (Sort::Artist, "Artist", r.left() + 158.0, false), (Sort::Time, icon::CLOCK, r.right() - 88.0, true)];
-    for (col, label, x, right) in cols {
-        let arrow = match sort {
-            Some((c, true)) if c == col => icon::CARET_UP,
-            Some((c, false)) if c == col => icon::CARET_DOWN,
-            _ => "",
-        };
-        let label = if arrow.is_empty() { label.to_string() } else { format!("{label} {arrow}") };
-        let g = p.layout_no_wrap(label, FontId::proportional(13.0), MUTED);
-        let at = if right { pos2(x - g.size().x, r.center().y - g.size().y / 2.0) } else { pos2(x, r.center().y - g.size().y / 2.0) };
-        let hit = Rect::from_min_size(at, g.size()).expand(4.0);
-        let resp = ui.interact(hit, ui.id().with(("sort", col as u8)), Sense::click());
-        p.galley(at, g, if resp.hovered() || sort.is_some_and(|(c, _)| c == col) { TEXT } else { MUTED });
-        if resp.clicked() {
-            out = match sort {
-                Some((c, true)) if c == col => Some((col, false)),
-                Some((c, false)) if c == col => None,
-                _ => Some((col, true)),
-            };
-        }
-    }
-    p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, HAIR));
-    ui.add_space(8.0);
-    out
-}
-
-/// Order the shown rows by a column; songs without a length go last either way.
-fn sort_idx(list: &[Track], idx: &mut [usize], col: Sort, asc: bool) {
-    match col {
-        Sort::Time => idx.sort_by(|&a, &b| match (list[a].duration, list[b].duration) {
-            (Some(x), Some(y)) if asc => x.total_cmp(&y),
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (x, y) => x.is_none().cmp(&y.is_none()),
-        }),
-        _ => {
-            let key = |i: &usize| {
-                let (title, artist) = shown(&list[*i]);
-                if col == Sort::Title { title } else { artist }.to_lowercase()
-            };
-            idx.sort_by_cached_key(key);
-            if !asc {
-                idx.reverse();
-            }
-        }
-    }
-}
-
-fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mut ArtCache) -> Option<RowAct> {
+fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mut ArtCache, moved: &mut Option<(usize, usize)>) -> Option<RowAct> {
     let mut act = None;
     let t_now = ui.input(|i| i.time) as f32;
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, idx.len(), |ui, range| {
+    // shrinks to a short list's height, so what follows the list (a playlist's suggestions) sits right under it
+    egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let first = range.start;
         for (n, &i) in idx[range].iter().enumerate() {
             let t = &list[i];
             let is_cur = c.is_current(i, t);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+            let is_sel = c.selected.contains(&t.key());
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+            let drag_tracks =
+                if is_sel && c.selected.len() > 1 { list.iter().filter(|x| c.selected.contains(&x.key())).cloned().collect() } else { vec![t.clone()] };
+            resp.dnd_set_drag_payload(DragTracks { tracks: drag_tracks, from: c.reorderable.then_some(i) });
+            if c.reorderable {
+                if let Some(payload) = resp.dnd_hover_payload::<DragTracks>()
+                    && let Some(from) = payload.from.filter(|&f| f != i)
+                {
+                    let y = if from < i { r.bottom() } else { r.top() };
+                    ui.painter().hline(r.x_range(), y, Stroke::new(2.0, c.accent));
+                }
+                if let Some(payload) = resp.dnd_release_payload::<DragTracks>()
+                    && let Some(from) = payload.from
+                {
+                    *moved = Some((from, i));
+                }
+            }
             let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
             warm_on_rest(ui, t, hover);
-            let p = ui.painter();
-            if is_cur {
+            let mut dim = ui.painter().clone();
+            if c.offline && !c.lib.offline_ok(t) {
+                dim.multiply_opacity(0.35);
+            }
+            let p = &dim;
+            if is_sel {
+                p.rect_filled(r, 12, c.accent.gamma_multiply(0.18));
+            } else if is_cur {
                 p.rect_filled(r, 12, SELECTED);
             } else if hover > 0.0 {
                 p.rect_filled(r, 12, white((13.0 * hover) as u8));
@@ -2417,19 +3543,26 @@ fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mu
             }
             let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
             art_img(p, cache, t, thumb, 8);
-            let text_w = r.width() - 240.0;
+            let online = matches!(t.source, Source::YouTube(_));
+            let saved = online && c.lib.downloads.iter().any(|d| d.source == t.source);
+            let download = Rect::from_center_size(pos2(r.right() - 160.0, r.center().y), Vec2::splat(28.0));
+            let text_w = r.width() - if online { 280.0 } else { 240.0 };
             let title_col = if is_cur { c.accent } else { TEXT };
             let (title, artist) = shown(t);
             text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
             text(p, thumb.right_top() + vec2(14.0, 21.0), &artist, 13.0, TEXT2, text_w, FontFamily::Proportional);
             if let Some(d) = t.duration {
-                p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::monospace(12.0), MUTED);
+                p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
             }
             let fav = c.lib.is_fav(t);
             let heart = Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), Vec2::splat(28.0));
             let plus = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), Vec2::splat(28.0));
             let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
             let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
+            if saved || (online && hover > 0.0) {
+                let (icon, color) = if saved { (icon::CHECK_CIRCLE, c.accent) } else { (icon::DOWNLOAD_SIMPLE, hl(download).gamma_multiply(hover)) };
+                p.text(download.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
+            }
             if fav || hover > 0.0 {
                 heart_icon(p, heart.center(), 17.0, fav, hl(heart).gamma_multiply(hover));
             }
@@ -2442,6 +3575,8 @@ fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mu
                     RowAct::Fav(i)
                 } else if plus.contains(at) {
                     RowAct::Enqueue(i)
+                } else if online && !saved && download.contains(at) {
+                    RowAct::Download(i)
                 } else {
                     RowAct::Play(i)
                 });
@@ -2450,17 +3585,20 @@ fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mu
                 resp.on_hover_text(if fav { "Remove from favorites" } else { "Add to favorites" })
             } else if plus.contains(pointer) {
                 resp.on_hover_text("Add to queue")
+            } else if online && download.contains(pointer) {
+                resp.on_hover_text(if saved { "Available offline" } else { "Download for offline listening" })
             } else {
                 resp
             };
-            context_menu(&resp, i, fav, c, &mut act);
+            context_menu(&resp, i, t, fav, c, &mut act);
         }
     });
     act
 }
 
 /// Artwork cards: 16:9 for YouTube videos, square for radio stations.
-fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool) -> Option<RowAct> {
+/// `since`: when this list arrived; its cards fade and rise in, row by row.
+fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64) -> Option<RowAct> {
     let mut act = None;
     let gap = 20.0;
     let width = ui.available_width() - 12.0;
@@ -2474,10 +3612,15 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
             for col in 0..cols {
                 let i = row * cols + col;
                 let Some(t) = list.get(i) else { break };
-                let rect = Rect::from_min_size(band.min + vec2(col as f32 * (cw + gap), 0.0), vec2(cw, ch));
+                let k = rise(ui, since, row + col);
+                let rect = Rect::from_min_size(band.min + vec2(col as f32 * (cw + gap), 12.0 * (1.0 - k)), vec2(cw, ch));
+                // opacity set and restored in place: a scope per card would add item spacing under every row
+                let o = ui.opacity();
+                ui.multiply_opacity(k);
                 if let Some(a) = card(ui, rect, ih, i, t, c, cache, "grid") {
                     act = Some(a);
                 }
+                ui.set_opacity(o);
             }
         }
     });
@@ -2495,19 +3638,40 @@ fn card_columns(width: f32, target: f32, gap: f32) -> (usize, f32) {
 const WARM: &str = "warm-youtube";
 const SEARCH: &str = "search-box";
 
-const SHORTCUTS: [(&str, &str); 11] = [
-    ("Space", "Play or pause"),
-    ("← →", "Back or forward 5 seconds"),
-    ("↑ ↓", "Volume"),
-    ("N  P", "Next, previous"),
-    ("F", "Favorite the current song"),
-    ("L", "Lyrics"),
-    ("Q", "Queue"),
-    ("Ctrl K  /", "Search"),
-    ("Alt ← →", "Back or forward a page"),
-    ("Esc", "Close a menu or this sheet"),
-    ("?", "These shortcuts"),
-];
+fn search_hint(time: f64) -> &'static str {
+    let words = ["Search Songs", "Search Stations", "Search Files"];
+    let step = time.max(0.0) / 3.2;
+    let word = words[step as usize % words.len()];
+    let t = step.fract() * 3.2;
+    let letters = (t / 0.095).min((3.2 - t) / 0.065) as usize;
+    &word[..("Search ".len() + letters).min(word.len())]
+}
+
+fn with_key(label: &str, key: &str) -> String {
+    if key.is_empty() { label.to_owned() } else { format!("{label}  {key}") }
+}
+
+fn consume_binding(ctx: &egui::Context, binding: &Binding, allow_repeat: bool) -> bool {
+    let Some(target) = Key::from_name(&binding.key) else { return false };
+    ctx.input_mut(|i| {
+        let Some(pos) = i.events.iter().position(|e| {
+            matches!(
+                e,
+                egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                    if *key == target
+                        && (allow_repeat || !repeat)
+                        && binding.matches_mods(modifiers.ctrl || modifiers.command, modifiers.alt, modifiers.shift)
+            )
+        }) else {
+            return false;
+        };
+        i.events.remove(pos);
+        if target == Key::Slash && !binding.has_mods() && !binding.shift {
+            i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/"));
+        }
+        true
+    })
+}
 
 /// Once the hover has fully faded in, the pointer is resting on a song, not passing over it:
 /// ask the app to look up its audio address so a click plays at once.
@@ -2528,13 +3692,17 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
     warm_on_rest(ui, t, hover);
     let is_cur = c.is_current(i, t);
     let img = Rect::from_min_size(card.min, vec2(cw, ih));
-    let p = ui.painter();
+    let mut dim = ui.painter().clone();
+    if c.offline && !c.lib.offline_ok(t) {
+        dim.multiply_opacity(0.35);
+    }
+    let p = &dim;
     art_img(p, cache, t, img, 14);
     if hover > 0.0 {
         p.rect_filled(img, 14, black((70.0 * hover) as u8));
         let btn = img.right_bottom() - vec2(30.0, 30.0) + vec2(0.0, 6.0 * (1.0 - hover));
         p.circle_filled(btn, 22.0, c.accent.gamma_multiply(hover));
-        p.text(btn + vec2(1.0, 0.0), egui::Align2::CENTER_CENTER, icon::PLAY, FontId::proportional(18.0), INK.gamma_multiply(hover));
+        play_glyph(p, btn, 22.0, INK.gamma_multiply(hover), is_cur && c.playing);
     }
     if is_cur {
         p.rect_stroke(img, 14, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside);
@@ -2546,7 +3714,7 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
         let s = fmt_time(d);
         let tag = Rect::from_min_size(img.min + vec2(10.0, ih - 30.0), vec2(8.0 + 7.0 * s.len() as f32, 20.0));
         p.rect_filled(tag, 6, black(170));
-        p.text(tag.center(), egui::Align2::CENTER_CENTER, s, FontId::monospace(11.0), TEXT);
+        p.text(tag.center(), egui::Align2::CENTER_CENTER, s, FontId::proportional(12.0), TEXT);
     }
     let fav = c.lib.is_fav(t);
     let heart = Rect::from_center_size(img.right_top() + vec2(-24.0, 24.0), Vec2::splat(32.0));
@@ -2554,6 +3722,12 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
         let a = if fav { 1.0 } else { hover };
         p.circle_filled(heart.center(), 16.0, black((150.0 * a) as u8));
         heart_icon(p, heart.center(), 16.0, fav, TEXT.gamma_multiply(a));
+    }
+    if t.is_radio() && c.why.is_some_and(|w| w.contains_key(&t.key())) {
+        let g = p.layout_no_wrap("For you".into(), FontId::proportional(11.5), TEXT);
+        let tag = Rect::from_min_size(img.min + vec2(10.0, if is_cur { 42.0 } else { 10.0 }), g.size() + vec2(16.0, 8.0));
+        p.rect_filled(tag, 8, black(170));
+        p.galley(tag.min + vec2(8.0, 4.0), g, TEXT);
     }
     let (title, artist) = shown(t);
     text(p, img.left_bottom() + vec2(2.0, 12.0), &title, 15.0, if is_cur { c.accent } else { TEXT }, cw - 4.0, semibold());
@@ -2566,7 +3740,7 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
         Some(reason) if !heart.contains(resp.hover_pos().unwrap_or_default()) => resp.on_hover_text(reason),
         _ => resp,
     };
-    context_menu(&resp, i, fav, c, &mut act);
+    context_menu(&resp, i, t, fav, c, &mut act);
     act
 }
 
@@ -2576,23 +3750,29 @@ fn text(p: &egui::Painter, pos: egui::Pos2, s: &str, size: f32, color: Color32, 
     p.galley(pos, p.layout_job(job), color);
 }
 
-fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: bool, dot: Option<Color32>) -> bool {
+fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: bool, dot: Option<Color32>, accent: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
-    p.rect_filled(r, 12, white((13.0 * hov + 14.0 * sel) as u8));
+    p.rect_filled(r, 10, white((13.0 * hov + 16.0 * sel) as u8));
+    if sel > 0.01 {
+        let h = 16.0 * sel;
+        let bar = Rect::from_center_size(pos2(r.left() + 3.0, r.center().y), vec2(3.0, h));
+        p.rect_filled(bar, 2, accent.gamma_multiply(sel));
+    }
     let col = lerp(TEXT2, TEXT, sel.max(hov));
-    p.text(r.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, ic, FontId::proportional(18.0), col);
+    let ic_col = if selected { accent } else { col };
+    p.text(r.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, ic, FontId::proportional(18.0), ic_col);
     let right_pad = if count.is_some() || dot.is_some() { 44.0 } else { 12.0 };
     let family = if selected { semibold() } else { FontFamily::Proportional };
-    text(p, r.left_center() + vec2(42.0, -10.0), label, 15.0, col, r.width() - 42.0 - right_pad, family);
+    text(p, r.left_center() + vec2(44.0, -10.0), label, 15.0, col, r.width() - 44.0 - right_pad, family);
     if let Some(c) = dot {
         p.circle_filled(r.right_center() - vec2(16.0, 0.0), 4.0, c);
     } else if let Some(n) = count.filter(|&n| n > 0) {
         p.text(r.right_center() - vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(11.0), MUTED);
     }
-    resp.clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// A compact song row for the queue panel; `current` paints it as playing, in that color.
@@ -2611,34 +3791,53 @@ fn queue_row(ui: &mut Ui, cache: &mut ArtCache, t: &Track, current: Option<Color
 }
 
 /// A row in Your library: a cover (the first song's art, or an icon on a tile), the name, and what it is.
-fn lib_item(ui: &mut Ui, cache: &mut ArtCache, tile: (&str, Color32), cover: Option<&Track>, name: &str, meta: &str, selected: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn lib_item(
+    ui: &mut Ui,
+    cache: &mut ArtCache,
+    tile: (&str, Color32),
+    covers: &[Track],
+    name: &str,
+    meta: &str,
+    selected: bool,
+    pinned: bool,
+    accent: Color32,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
     let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
-    p.rect_filled(r, 8, white((12.0 * hov + 18.0 * selected as u8 as f32) as u8));
-    let art = Rect::from_min_size(r.min + vec2(8.0, 8.0), Vec2::splat(40.0));
-    match cover {
-        Some(t) => art_img(p, cache, t, art, 6),
-        None => {
-            p.rect_filled(art, 6, tile.1);
-            p.text(art.center(), egui::Align2::CENTER_CENTER, tile.0, FontId::proportional(18.0), TEXT);
-        }
+    p.rect_filled(r, 8, white((12.0 * hov + 18.0 * sel) as u8));
+    if sel > 0.01 {
+        let bar = Rect::from_center_size(pos2(r.left() + 3.0, r.center().y), vec2(3.0, 20.0 * sel));
+        p.rect_filled(bar, 2, accent.gamma_multiply(sel));
     }
-    let w = r.right() - art.right() - 20.0;
+    let art = Rect::from_min_size(r.min + vec2(10.0, 8.0), Vec2::splat(40.0));
+    if !covers.is_empty() {
+        collage_art(p, cache, covers, art, 6);
+    } else {
+        p.rect_filled(art, 6, tile.1);
+        p.text(art.center(), egui::Align2::CENTER_CENTER, tile.0, FontId::proportional(18.0), TEXT);
+    }
+    let right_pad = if pinned { 32.0 } else { 14.0 };
+    let w = r.right() - art.right() - right_pad;
     text(p, art.right_top() + vec2(12.0, 2.0), name, 14.0, TEXT, w, if selected { semibold() } else { FontFamily::Proportional });
     text(p, art.right_top() + vec2(12.0, 22.0), meta, 12.0, MUTED, w, FontFamily::Proportional);
-    resp.clicked()
+    if pinned {
+        p.text(r.right_center() - vec2(14.0, 0.0), egui::Align2::CENTER_CENTER, icon::PUSH_PIN, FontId::proportional(13.0), accent.gamma_multiply(0.85));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn pill(ui: &mut Ui, label: &str, fill: Color32, color: Color32) -> egui::Response {
-    let font = FontId::new(15.0, semibold());
+    let font = FontId::new(14.0, semibold());
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), color);
-    let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 40.0, 44.0), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 36.0), Sense::click());
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let r2 = if resp.is_pointer_button_down_on() { r.shrink(1.0) } else { r };
     let p = ui.painter();
-    p.rect_filled(r2, 10, fill);
-    p.rect_filled(r2, 10, white((16.0 * h) as u8));
+    p.rect_filled(r2, 8, fill);
+    p.rect_filled(r2, 8, white((16.0 * h) as u8));
     p.text(r2.center(), egui::Align2::CENTER_CENTER, label, font, color);
     resp
 }
@@ -2679,14 +3878,60 @@ fn heart_btn(ui: &mut Ui, fav: bool) -> egui::Response {
     resp
 }
 
+/// A quiet line above Settings: an icon, a few words, more on hover.
+fn status_line(ui: &mut Ui, ic: &str, label: &str, more: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let p = ui.painter();
+    p.text(r.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, ic, FontId::proportional(16.0), TEXT2);
+    text(p, r.left_center() + vec2(42.0, -9.0), label, 13.0, TEXT2, r.width() - 50.0, FontFamily::Proportional);
+    resp.on_hover_text(more)
+}
+
+/// The large round play button of a collection page.
+fn round_play(ui: &mut Ui, accent: Color32, pause: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let rad = if resp.is_pointer_button_down_on() { 25.0 } else { 26.0 + 1.5 * h };
+    let p = ui.painter();
+    p.circle_filled(r.center(), rad, accent);
+    play_glyph(p, r.center(), 20.0, INK, pause);
+    resp
+}
+
+/// The wash behind a collection header: `tex` (or plain `tint`) over the top of the page, fading out downwards.
+fn backdrop_mesh(tex: egui::TextureId, uv: Rect, tint: Color32, band: Rect) -> egui::Shape {
+    let mut m = egui::Mesh::with_texture(tex);
+    // strength at the top, two thirds down and the bottom: a soft fall-off instead of a hard edge
+    for (k, (t, strength)) in [(0.0, 0.5), (0.6, 0.3), (1.0, 0.0)].into_iter().enumerate() {
+        let y = band.top() + band.height() * t;
+        let v = uv.top() + uv.height() * t;
+        let c = tint.gamma_multiply(strength);
+        m.vertices.push(egui::epaint::Vertex { pos: pos2(band.left(), y), uv: pos2(uv.left(), v), color: c });
+        m.vertices.push(egui::epaint::Vertex { pos: pos2(band.right(), y), uv: pos2(uv.right(), v), color: c });
+        if k > 0 {
+            let i = (k as u32) * 2;
+            m.add_triangle(i - 2, i - 1, i);
+            m.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    egui::Shape::mesh(m)
+}
+
 fn icon_btn(ui: &mut Ui, ic: &str, active: Option<Color32>, size: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let p = ui.painter();
     p.circle_filled(r.center(), size / 2.0, white((18.0 * h) as u8));
     let col = active.unwrap_or(lerp(TEXT2, TEXT, h));
     let press = if resp.is_pointer_button_down_on() { 0.94 } else { 1.0 };
-    p.text(r.center(), egui::Align2::CENTER_CENTER, ic, FontId::proportional(19.0 * press), col);
+    let transport = matches!(ic, icon::SKIP_BACK | icon::SKIP_FORWARD);
+    let font = if transport { FontId::new(19.0 * press, filled()) } else { FontId::proportional(19.0 * press) };
+    p.text(r.center(), egui::Align2::CENTER_CENTER, ic, font, if transport { TEXT } else { col });
+    if active.is_some() && matches!(ic, icon::REPEAT | icon::REPEAT_ONCE) {
+        p.circle_filled(r.center() + vec2(0.0, 12.0), 1.6, col);
+    }
     resp
 }
 
@@ -2703,14 +3948,14 @@ fn play_btn(ui: &mut Ui, playing: bool, loading: bool) -> egui::Response {
     } else {
         let ic = if playing { icon::PAUSE } else { icon::PLAY };
         let nudge = if playing { 0.0 } else { 1.0 }; // optical centering of the triangle
-        p.text(r.center() + vec2(nudge, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::proportional(20.0), INK);
+        p.text(r.center() + vec2(nudge, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::new(20.0, filled()), INK);
     }
-    resp.on_hover_text("Play / pause  Space")
+    resp
 }
 
 /// Thin slider. Reports while dragging if `live`, otherwise only on click / release
 /// (used for seeking, which restarts the decoder).
-fn slider(ui: &mut Ui, w: f32, value: f32, live: bool, fill_col: Color32) -> Option<f32> {
+fn slider(ui: &mut Ui, w: f32, value: f32, live: bool, fill_col: Color32) -> (egui::Response, Option<f32>) {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::click_and_drag());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.dragged(), 0.15);
     let pointer = resp.interact_pointer_pos().map(|p| ((p.x - r.left()) / r.width()).clamp(0.0, 1.0));
@@ -2723,7 +3968,8 @@ fn slider(ui: &mut Ui, w: f32, value: f32, live: bool, fill_col: Color32) -> Opt
     if h > 0.0 {
         p.circle_filled(pos2(fill.right(), track.center().y), 6.0 * h, TEXT);
     }
-    if live && resp.dragged() || resp.clicked() || resp.drag_stopped() { pointer } else { None }
+    let changed = live && resp.dragged() || resp.clicked() || resp.drag_stopped();
+    (resp, if changed { pointer } else { None })
 }
 
 fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit<'a> {
@@ -2779,6 +4025,246 @@ fn install_desktop_entry() {
 fn desktop_exec(path: &str) -> String {
     let inner: String = path.chars().flat_map(|c| if matches!(c, '"' | '$' | '`' | '\\') { vec!['\\', c] } else { vec![c] }).collect();
     format!("\"{}\"", inner.replace('\\', "\\\\"))
+}
+
+/// A solid play triangle, or pause bars, centered by eye in a round button of radius `r`: the icon
+/// font's outline triangle sits off-center and reads thin at this size.
+fn play_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, color: Color32, pause: bool) {
+    let h = r * 0.72;
+    if pause {
+        for dx in [-0.2, 0.2] {
+            p.rect_filled(Rect::from_center_size(c + vec2(dx * r, 0.0), vec2(r * 0.17, h)), 2, color);
+        }
+    } else {
+        // a triangle's middle is a third of its width from the flat side
+        let w = h * 0.87;
+        let x = c.x - w / 3.0;
+        p.add(egui::Shape::convex_polygon(vec![pos2(x, c.y - h / 2.0), pos2(x + w, c.y), pos2(x, c.y + h / 2.0)], color, Stroke::NONE));
+    }
+}
+
+fn genre_seed(tag: &str) -> u32 {
+    tag.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+/// How far element `i` is into its entrance, 0 to 1; each one starts a little after the last.
+fn rise(ui: &Ui, since: f64, i: usize) -> f32 {
+    let t = ui.input(|i| i.time) - since - i as f64 * 0.04;
+    let k = (t / 0.35).clamp(0.0, 1.0) as f32;
+    if k < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    ease(k)
+}
+
+/// The Radio genres in two columns split by a hairline; items cascade in from the top when it opens.
+fn genre_menu(ui: &mut Ui, selected: &str, since: f64, accent: Color32) -> Option<&'static str> {
+    let (cw, rh, gap) = (156.0, 36.0, 12.0);
+    let rows = GENRES.len().div_ceil(2);
+    let (r, _) = ui.allocate_exact_size(vec2(cw * 2.0 + gap * 2.0 + 1.0, rows as f32 * rh), Sense::hover());
+    let mid = r.center().x;
+    let a = rise(ui, since, 0);
+    ui.painter().vline(mid, r.top() + 4.0..=r.top() + 4.0 + (r.height() - 8.0) * a, Stroke::new(1.0, HAIR));
+    let mut picked = None;
+    for (i, &(tag, name)) in GENRES.iter().enumerate() {
+        let (col, row) = (i % 2, i / 2);
+        let k = rise(ui, since, row + col);
+        let x = if col == 0 { r.left() } else { mid + 1.0 + gap };
+        let cell = Rect::from_min_size(pos2(x, r.top() + row as f32 * rh), vec2(cw + gap - 4.0, rh - 4.0));
+        let resp = ui.interact(cell, ui.id().with(("genre-item", tag)), Sense::click());
+        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+        let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+        let on = selected == tag;
+        let mut p = ui.painter().clone();
+        p.multiply_opacity(k);
+        let cell = cell.translate(vec2(0.0, 6.0 * (1.0 - k))).shrink(1.5 * press);
+        p.rect_filled(cell, 8, white((14.0 * hover + if on { 10.0 } else { 0.0 }) as u8));
+        p.text(cell.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, name, FontId::new(14.0, semibold()), if on { accent } else { TEXT });
+        if on {
+            p.text(cell.right_center() - vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, icon::CHECK, FontId::proportional(15.0), accent);
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            picked = Some(tag);
+        }
+    }
+    picked
+}
+
+/// Each genre's mark on its tile.
+fn genre_icon(tag: &str) -> &'static str {
+    match tag {
+        "afrobeat" => icon::GLOBE_HEMISPHERE_EAST,
+        "ambient" => icon::CLOUD,
+        "chillout" => icon::COFFEE,
+        "classical" => icon::PIANO_KEYS,
+        "hiphop" => icon::MICROPHONE_STAGE,
+        "house" => icon::DISCO_BALL,
+        "jazz" => icon::MUSIC_NOTES,
+        "kpop" => icon::HEART,
+        "lofi" => icon::CASSETTE_TAPE,
+        "metal" => icon::SKULL,
+        "reggae" => icon::TREE_PALM,
+        "rock" => icon::GUITAR,
+        "synthwave" => icon::SUN_HORIZON,
+        "techno" => icon::WAVEFORM,
+        _ => icon::MUSIC_NOTE,
+    }
+}
+
+/// A large mark tilted into the bottom-right corner of `r`, cut off by its edge.
+fn corner_mark(p: &egui::Painter, r: Rect, glyph: &str, size: f32, tilt: f32, color: Color32) {
+    let g = p.layout_no_wrap(glyph.to_owned(), FontId::proportional(size), color);
+    let at = r.right_bottom() - vec2(size * 1.02, size * 1.08);
+    p.with_clip_rect(r).add(egui::epaint::TextShape::new(at, g, color).with_angle(tilt));
+}
+
+/// Genres as tiles, each with its mark: a click searches it.
+fn genre_tiles(ui: &mut Ui) -> Option<&'static str> {
+    let gap = 12.0;
+    let width = ui.available_width() - 12.0;
+    let (cols, w) = card_columns(width, 200.0, gap);
+    let rows = GENRES.len().div_ceil(cols);
+    let h = 96.0;
+    let (band, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (h + gap)), Sense::hover());
+    let mut picked = None;
+    for (i, &(tag, name)) in GENRES.iter().enumerate() {
+        let r = Rect::from_min_size(band.min + vec2((i % cols) as f32 * (w + gap), (i / cols) as f32 * (h + gap)), vec2(w, h));
+        let resp = ui.interact(r, ui.id().with(("genre", tag)), Sense::click());
+        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+        let p = ui.painter();
+        p.rect_filled(r, 12, white((14.0 + 10.0 * hover) as u8));
+        text(p, r.min + vec2(16.0, 14.0), name, 17.0, TEXT, w - 32.0, semibold());
+        corner_mark(p, r, genre_icon(tag), 56.0 + 4.0 * hover, 0.3 - 0.15 * hover, white((60.0 + 50.0 * hover) as u8));
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            picked = Some(tag);
+        }
+    }
+    picked
+}
+
+/// What Search looks through, one at a time: the name rolls up to the next every few seconds.
+/// True when the panel is clicked (to put the cursor in the search field); the dots pick one.
+fn sources_reel(ui: &mut Ui, width: f32) -> bool {
+    const SOURCES: [(&str, &str, &str); 3] = [
+        (icon::YOUTUBE_LOGO, "YouTube", "Songs, albums, live sets and mixes"),
+        (icon::RADIO, "Stations", "Live radio from around the world"),
+        (icon::FOLDER_SIMPLE, "Your files", "The music on this computer"),
+    ];
+    const HOLD: f64 = 3.6;
+    const ROLL: f64 = 0.45;
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 160.0), Sense::click());
+    let shift_id = ui.id().with("reel-shift");
+    let shift: f64 = ui.data(|d| d.get_temp(shift_id)).unwrap_or(0.0);
+    let t = ui.input(|i| i.time) + shift;
+    let step = (t / HOLD).floor();
+    let at = t - step * HOLD;
+    let cur = step as usize % SOURCES.len();
+    let k = ease((((at - (HOLD - ROLL)) / ROLL).clamp(0.0, 1.0)) as f32);
+    if k > 0.0 {
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD - ROLL - at));
+    }
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let p = ui.painter();
+    p.rect_filled(r, 16, white((10.0 + 6.0 * hover) as u8));
+    let clip = p.with_clip_rect(r.shrink(1.0));
+    let line = 96.0;
+    for (n, (y, a)) in [(cur, (-k * line, 1.0 - k)), ((cur + 1) % SOURCES.len(), ((1.0 - k) * line, k))] {
+        if a <= 0.0 {
+            continue;
+        }
+        let (glyph, name, sub) = SOURCES[n];
+        let fade = |c: Color32| c.gamma_multiply(a);
+        corner_mark(&clip, r.translate(vec2(0.0, y)), glyph, 150.0, 0.25, fade(white(16)));
+        let top = pos2(r.left() + 32.0, r.center().y - 36.0 + y);
+        clip.text(top, egui::Align2::LEFT_TOP, glyph, FontId::proportional(30.0), fade(TEXT));
+        text(&clip, top + vec2(44.0, -2.0), name, 30.0, fade(TEXT), r.width() - 120.0, semibold());
+        text(&clip, top + vec2(0.0, 52.0), sub, 15.0, fade(TEXT2), r.width() - 64.0, FontFamily::Proportional);
+    }
+    for i in 0..SOURCES.len() {
+        let c = pos2(r.right() - 32.0 - (SOURCES.len() - 1 - i) as f32 * 16.0, r.bottom() - 32.0);
+        let dot = ui.interact(Rect::from_center_size(c, Vec2::splat(16.0)), ui.id().with(("reel-dot", i)), Sense::click());
+        let on = if i == cur {
+            1.0 - k
+        } else if i == (cur + 1) % SOURCES.len() {
+            k
+        } else {
+            0.0
+        };
+        ui.painter().circle_filled(c, 3.0 + on, white((60.0 + 140.0 * on) as u8));
+        if dot.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            // jump so that dot `i` is the one held, at the start of its turn
+            let base = (step - cur as f64 + i as f64) * HOLD;
+            ui.data_mut(|d| d.insert_temp(shift_id, shift + base - t));
+            ui.ctx().request_repaint();
+            return false;
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Text).clicked()
+}
+
+/// Shuffle in place from a seed (xorshift): the same seed gives the same order.
+fn shuffle<T>(v: &mut [T], mut seed: u64) {
+    for i in (1..v.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        v.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+}
+
+/// Our picks: stations for you first, from the genres of the stations you play and the recommender's
+/// station shelf, then hand-picked and well-loved stations in an order of your own that changes daily.
+/// `cached` reads a saved list: a genre tag, or "" for the most loved.
+fn radio_picks(
+    played: &[Track],
+    suggested: Option<&recommend::Shelf>,
+    seed: u64,
+    cached: impl Fn(&str) -> Option<Vec<Track>>,
+) -> (Vec<Track>, HashMap<String, String>) {
+    let mut seen: HashSet<String> = played.iter().map(Track::key).collect();
+    let mut why = HashMap::new();
+    let mut for_you: Vec<Track> = Vec::new();
+    if let Some(shelf) = suggested {
+        for t in &shelf.tracks {
+            if seen.insert(t.key()) {
+                why.insert(t.key(), shelf.subtitle.clone());
+                for_you.push(t.clone());
+            }
+        }
+    }
+    // the genres your stations are tagged with, most played first
+    let mut tags: Vec<(&str, &str, usize)> = GENRES
+        .iter()
+        .map(|&(tag, name)| (tag, name, played.iter().filter(|t| t.artist.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == tag)).count()))
+        .filter(|g| g.2 > 0)
+        .collect();
+    tags.sort_by_key(|g| std::cmp::Reverse(g.2));
+    for (tag, name, _) in tags.into_iter().take(2) {
+        let mut list = cached(tag).unwrap_or_default();
+        list.truncate(24);
+        shuffle(&mut list, seed ^ genre_seed(tag) as u64);
+        for t in list.into_iter().filter(|t| seen.insert(t.key())).take(6) {
+            why.insert(t.key(), format!("Because you listen to {}", name.to_lowercase()));
+            for_you.push(t);
+        }
+    }
+    shuffle(&mut for_you, seed);
+    for_you.truncate(10);
+    why.retain(|k, _| for_you.iter().any(|t| t.key() == *k));
+    let mut pool = sources::curated_radios();
+    pool.extend(cached("").unwrap_or_default());
+    shuffle(&mut pool, seed.rotate_left(17));
+    let mut list = for_you;
+    list.extend(pool.into_iter().filter(|t| seen.insert(t.key())));
+    list.truncate(40);
+    (list, why)
+}
+
+/// "1 song", "3 songs".
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn ease(t: f32) -> f32 {
@@ -2848,6 +4334,8 @@ fn style(ctx: &egui::Context) {
         s.spacing.button_padding = vec2(16.0, 10.0);
         s.spacing.interact_size.y = 36.0;
         s.spacing.menu_margin = Margin::same(8);
+        // text you can select and an I-beam over every label is what makes a window feel like a web page
+        s.interaction.selectable_labels = false;
         // egui's default draws a bright bar plus a full-height track whenever the pointer is over a page
         s.spacing.scroll.foreground_color = false;
         s.spacing.scroll.active_background_opacity = 0.0;
@@ -2872,7 +4360,7 @@ impl App {
     fn paint_background(&mut self, ui: &mut Ui) {
         let s = self.lib.settings.clone();
         let t = if s.motion { ui.input(|i| i.time) as f32 } else { 0.0 };
-        let gain = s.brightness + 0.12 * self.level;
+        let gain = s.brightness;
         let r = ui.max_rect();
         let p = ui.painter();
         match s.background {
@@ -2887,27 +4375,11 @@ impl App {
         }
     }
 
-    /// Songs without lyrics: a big heading and a spectrum analyzer of what's playing, bass to
-    /// treble, with peak caps that hang a moment and fall, like on a hi-fi.
     fn no_lyrics(&mut self, ui: &mut Ui) {
-        let Some(t) = self.current.clone() else { return };
-        let (heading, sub) = if t.is_radio() {
-            ("Live radio", self.radio_now.clone().map_or_else(|| t.title.clone(), |s| format!("On air: {s}")))
-        } else if t.title.to_lowercase().contains("instrumental") {
-            ("Instrumental", "The music by pitch: bass on the left, treble on the right".to_string())
-        } else if self.busy.contains("lyrics") {
-            ("Looking for lyrics", "The music by pitch: bass on the left, treble on the right".to_string())
-        } else {
-            ("No lyrics for this one", "The music by pitch: bass on the left, treble on the right".to_string())
-        };
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
         let h = (area.height() * 0.42).clamp(120.0, 300.0);
-        let top = area.center().y - (h * 1.4 + 120.0) / 2.0;
-        let p = ui.painter().clone();
-        text(&p, pos2(area.left(), top), heading, 56.0, TEXT, area.width(), serif());
-        text(&p, pos2(area.left(), top + 72.0), &sub, 14.0, TEXT2, area.width() - 16.0, FontFamily::Proportional);
-
+        let p = ui.painter();
         let width = area.width() - 16.0;
         let n = (((width + 4.0) / 16.0).floor() as usize).clamp(12, 64);
         let live = match &self.engine {
@@ -2918,36 +4390,28 @@ impl App {
             _ => vec![0.0; n],
         };
         self.bars.resize(n, 0.0);
-        self.peaks.resize(n, (0.0, 0.0));
         let dt = ui.input(|i| i.stable_dt).min(0.1);
-        for ((bar, peak), v) in self.bars.iter_mut().zip(self.peaks.iter_mut()).zip(live) {
+        for (bar, v) in self.bars.iter_mut().zip(live) {
             // up at once, down smoothly, so beats punch and the rest settles
             *bar = if v > *bar { v } else { *bar + (v - *bar) * (1.0 - (-dt / 0.12).exp()) };
-            if *bar >= peak.0 {
-                *peak = (*bar, 0.5);
-            } else if peak.1 > 0.0 {
-                peak.1 -= dt;
-            } else {
-                peak.0 = (peak.0 - dt * 0.7).max(0.0);
-            }
         }
-
         let gap = 4.0;
         let bw = (width - gap * (n - 1) as f32) / n as f32;
-        let base = top + 120.0 + h;
+        let base = area.center().y + 0.35 * h;
         let accent = self.aura.accent;
-        for (i, (bar, peak)) in self.bars.iter().zip(&self.peaks).enumerate() {
+        for (i, bar) in self.bars.iter().enumerate() {
             let x = area.left() + i as f32 * (bw + gap);
-            let bh = 4.0 + (h - 4.0) * bar;
+            let bh = h * bar;
+            if bh < 3.0 {
+                // a quiet floor, so silence and pause still show where the music goes
+                p.rect_filled(Rect::from_min_max(pos2(x, base - 3.0), pos2(x + bw, base)), 2, white(28));
+                continue;
+            }
             p.rect_filled(Rect::from_min_max(pos2(x, base - bh), pos2(x + bw, base)), 3, accent);
             // the bars mirrored faintly below, as on a glossy shelf
             p.rect_filled(Rect::from_min_max(pos2(x, base + 4.0), pos2(x + bw, base + 4.0 + bh * 0.3)), 3, accent.gamma_multiply(0.16));
-            if peak.0 > 0.02 {
-                let y = base - 4.0 - (h - 4.0) * peak.0 - 8.0;
-                p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(bw, 4.0)), 2, TEXT.gamma_multiply(0.85));
-            }
         }
-        if self.bars.iter().chain(self.peaks.iter().map(|p| &p.0)).any(|v| *v > 0.001) {
+        if self.bars.iter().any(|v| *v > 0.001) {
             ui.ctx().request_repaint();
         }
     }
@@ -2978,6 +4442,7 @@ impl App {
 
     fn refresh_home(&mut self) {
         if !self.busy.contains("home") {
+            self.home_checked = Instant::now();
             let taste = recommend::taste(&self.lib);
             self.spawn("home", move || Msg::Home(recommend::build(taste)));
         }
@@ -2992,39 +4457,13 @@ impl App {
                 ui.add_space(8.0);
                 if self.busy.contains("home") {
                     ui.spinner();
-                } else if icon_btn(ui, icon::ARROWS_CLOCKWISE, None, 36.0).on_hover_text(format!("Find new picks ({})", self.home.age())).clicked() {
+                } else if icon_btn(ui, icon::ARROW_CLOCKWISE, None, 36.0).on_hover_text(format!("Find new picks ({})", self.home.age())).clicked() {
                     self.refresh_home();
                 }
             });
         });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.quick_tiles(ui);
-            let mut shelves = self.home.shelves.clone();
-            if !self.lib.recent.is_empty() {
-                // live, not cached: always your latest plays, right after the top picks
-                let jump_back = recommend::Shelf {
-                    title: "Jump back in".into(),
-                    subtitle: "What you played lately".into(),
-                    tracks: self.lib.recent.iter().take(12).cloned().collect(),
-                };
-                shelves.insert(shelves.len().min(1), jump_back);
-            }
-            // feedback applies at once, before the next rebuild
-            for shelf in &mut shelves {
-                shelf.tracks.retain(|t| !self.lib.dismissed(t));
-            }
-            let mixes_at = shelves.len().min(2);
-            for (n, shelf) in shelves.iter().enumerate() {
-                if n == mixes_at {
-                    self.mix_shelf(ui);
-                }
-                if !shelf.tracks.is_empty() {
-                    self.shelf(ui, n, shelf);
-                }
-            }
-            if mixes_at == shelves.len() {
-                self.mix_shelf(ui);
-            }
+            self.stage_page(ui);
             if self.home.shelves.is_empty() && self.busy.contains("home") {
                 ui.add_space(24.0);
                 ui.label(RichText::new("Updating picks").size(15.0).color(MUTED));
@@ -3033,85 +4472,13 @@ impl App {
         });
     }
 
-    /// One row of cards under a title, as many as fit the width.
-    fn shelf(&mut self, ui: &mut Ui, n: usize, shelf: &recommend::Shelf) {
-        ui.add_space(28.0);
-        ui.label(RichText::new(&shelf.title).font(FontId::new(22.0, semibold())).color(TEXT));
-        ui.add_space(12.0);
-        let gap = 20.0;
-        let width = ui.available_width() - 12.0;
-        let (cols, cw) = card_columns(width, 176.0, gap);
-        let (band, _) = ui.allocate_exact_size(vec2(width, cw + 64.0), Sense::hover());
-        let names: Vec<String> = self.lib.playlists.keys().cloned().collect();
-        let row = RowCtx {
-            lib: &self.lib,
-            current: self.current.as_ref(),
-            playing_idx: None,
-            names: &names,
-            removable: false,
-            suggested: true,
-            why: Some(&self.home.why),
-            playing: self.playing(),
-            level: self.level,
-            accent: self.aura.accent,
-        };
-        let mut act = None;
-        for (i, t) in shelf.tracks.iter().take(cols).enumerate() {
-            let rect = Rect::from_min_size(band.min + vec2(i as f32 * (cw + gap), 0.0), vec2(cw, cw + 64.0));
-            if let Some(a) = card(ui, rect, cw, i, t, &row, &mut self.art, &format!("shelf{n}")) {
-                act = Some(a);
-            }
-        }
-        if let Some(a) = act {
-            self.apply(a, &shelf.tracks);
-        }
-    }
-
-    /// Playlists made for you, as cards with a cover of their first four songs; a click opens one.
-    fn mix_shelf(&mut self, ui: &mut Ui) {
-        if self.home.mixes.is_empty() {
-            return;
-        }
-        ui.add_space(28.0);
-        ui.label(RichText::new("Playlists for you").font(FontId::new(22.0, semibold())).color(TEXT));
-        ui.add_space(12.0);
-        let gap = 20.0;
-        let width = ui.available_width() - 12.0;
-        let (cols, cw) = card_columns(width, 176.0, gap);
-        let (band, _) = ui.allocate_exact_size(vec2(width, cw + 64.0), Sense::hover());
-        let mut open = None;
-        for (i, mix) in self.home.mixes.iter().take(cols).enumerate() {
-            let rect = Rect::from_min_size(band.min + vec2(i as f32 * (cw + gap), 0.0), vec2(cw, cw + 64.0));
-            let resp = ui.interact(rect, ui.id().with(("mix", i)), Sense::click());
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-            let img = Rect::from_min_size(rect.min, vec2(cw, cw));
-            let p = ui.painter();
-            let half = (cw - 4.0) / 2.0;
-            for (k, t) in mix.tracks.iter().take(4).enumerate() {
-                let cell = Rect::from_min_size(img.min + vec2((k % 2) as f32 * (half + 4.0), (k / 2) as f32 * (half + 4.0)), Vec2::splat(half));
-                art_img(p, &mut self.art, t, cell, 8);
-            }
-            if hover > 0.0 {
-                p.rect_filled(img, 8, black((60.0 * hover) as u8));
-            }
-            text(p, img.left_bottom() + vec2(2.0, 12.0), &mix.title, 15.0, TEXT, cw - 4.0, semibold());
-            text(p, img.left_bottom() + vec2(2.0, 33.0), &format!("{} songs", mix.tracks.len()), 13.0, TEXT2, cw - 4.0, FontFamily::Proportional);
-            if resp.on_hover_text(&mix.subtitle).clicked() {
-                open = Some(i);
-            }
-        }
-        if let Some(i) = open {
-            self.set_view(View::Mix(i));
-        }
-    }
-
     /// Songs your stations played while you listened, ready to play or keep from YouTube.
     fn heard_page(&mut self, ui: &mut Ui) {
         let names: HashMap<String, String> =
             self.lib.recent.iter().chain(&self.lib.favorites).filter(|t| t.is_radio()).map(|t| (t.key(), t.title.clone())).collect();
         let mut seen = HashSet::new();
         let songs: Vec<(String, String)> = self.lib.radio_songs.iter().filter(|(_, s)| seen.insert(s.to_lowercase())).cloned().collect();
-        self.cover_header(ui, (icon::BROADCAST, white(24)), None, "From the radio", "Heard on radio", &format!("{} songs", songs.len()));
+        self.cover_header(ui, (icon::BROADCAST, white(24)), &[], "From the radio", "Heard on radio", &count(songs.len(), "song"));
         if songs.is_empty() {
             ui.label(RichText::new("Play a station and its songs show up here").size(15.0).color(MUTED));
             return;
@@ -3148,8 +4515,7 @@ impl App {
         match act {
             Some((song, 2)) => {
                 self.yt_query = song;
-                self.search_youtube();
-                self.set_view(View::YouTube);
+                self.run_search();
             }
             Some((song, n)) => {
                 let fav = n == 1;
@@ -3159,84 +4525,6 @@ impl App {
                     Msg::HeardFound(song, found, fav)
                 });
             }
-            None => {}
-        }
-    }
-
-    /// Spotify-style quick picks: favorites, playlists and recent plays as wide tiles.
-    fn quick_tiles(&mut self, ui: &mut Ui) {
-        enum Tile {
-            Favorites,
-            Playlist(String),
-            Track(Track),
-        }
-        let mut tiles = vec![];
-        if !self.lib.favorites.is_empty() {
-            tiles.push(Tile::Favorites);
-        }
-        tiles.extend(self.lib.playlists.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| Tile::Playlist(k.clone())).take(3));
-        let room = 8 - tiles.len();
-        let mut seen = HashSet::new();
-        tiles.extend(self.lib.recent.iter().filter(|t| !self.lib.dismissed(t) && seen.insert(tile_group(t))).take(room).cloned().map(Tile::Track));
-        if tiles.is_empty() {
-            return;
-        }
-        ui.add_space(8.0);
-        let gap = 12.0;
-        let width = ui.available_width() - 12.0;
-        let cols = if width > 760.0 { 4 } else { 2 };
-        let tw = (width - gap * (cols - 1) as f32) / cols as f32;
-        let th = 64.0;
-        let rows = tiles.len().div_ceil(cols);
-        let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (th + gap)), Sense::hover());
-        let mut go: Option<(&Tile, bool)> = None;
-        for (i, tile) in tiles.iter().enumerate() {
-            let r = Rect::from_min_size(area.min + vec2((i % cols) as f32 * (tw + gap), (i / cols) as f32 * (th + gap)), vec2(tw, th));
-            let resp = ui.interact(r, ui.id().with(("tile", i)), Sense::click());
-            let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-            let art = Rect::from_min_size(r.min, Vec2::splat(th));
-            let p = ui.painter();
-            p.rect_filled(r, 10, white((18.0 + 14.0 * h) as u8));
-            let label = match tile {
-                Tile::Favorites => {
-                    p.rect_filled(art, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, FAVORITES_TILE);
-                    p.text(art.center(), egui::Align2::CENTER_CENTER, egui_phosphor::fill::HEART, FontId::new(26.0, filled()), TEXT);
-                    "Favorites".to_string()
-                }
-                Tile::Playlist(name) => {
-                    match self.lib.playlists.get(name).and_then(|v| v.first()) {
-                        Some(first) => art_img(p, &mut self.art, first, art, 10),
-                        None => viz::fallback_cover(p, art, name, name, 10),
-                    }
-                    name.clone()
-                }
-                Tile::Track(t) => {
-                    art_img(p, &mut self.art, t, art, 10);
-                    shown(t).0
-                }
-            };
-            text(p, r.left_center() + vec2(th + 14.0, -10.0), &label, 15.0, TEXT, tw - th - 70.0, semibold());
-            let btn = r.right_center() - vec2(30.0, 0.0);
-            if h > 0.0 {
-                p.circle_filled(btn, 18.0, self.aura.accent.gamma_multiply(h));
-                p.text(btn + vec2(1.0, 0.0), egui::Align2::CENTER_CENTER, icon::PLAY, FontId::proportional(16.0), INK.gamma_multiply(h));
-            }
-            if resp.clicked() {
-                let on_play = resp.interact_pointer_pos().is_some_and(|at| at.distance(btn) < 20.0);
-                go = Some((tile, on_play));
-            }
-        }
-        // the play button plays; the rest of a tile opens it, like Spotify
-        match go {
-            Some((Tile::Favorites, true)) => self.play_list(self.lib.favorites.clone(), 0),
-            Some((Tile::Favorites, false)) => self.set_view(View::Favorites),
-            Some((Tile::Playlist(name), true)) => {
-                if let Some(list) = self.lib.playlists.get(name).cloned() {
-                    self.play_list(list, 0);
-                }
-            }
-            Some((Tile::Playlist(name), false)) => self.set_view(View::Playlist(name.clone())),
-            Some((Tile::Track(t), _)) => self.play_now(t.clone()),
             None => {}
         }
     }
@@ -3422,6 +4710,82 @@ impl App {
         }
     }
 
+    fn setup(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new().fill(MENU).corner_radius(20).inner_margin(28).stroke(Stroke::new(1.0, HAIR));
+        egui::Modal::new("setup".into()).frame(frame).show(ctx, |ui| {
+            ui.set_width(584.0);
+            ui.label(RichText::new("How should Sonavelt feel?").font(FontId::new(28.0, semibold())).color(TEXT));
+            ui.label(RichText::new("Pick a background. You can change everything in Settings later").color(TEXT2));
+            ui.add_space(16.0);
+            let accent = self.aura.accent;
+            let settings = &mut self.lib.settings;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (kind, label) in [(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")] {
+                    let (r, response) = ui.allocate_exact_size(vec2(186.0, 136.0), Sense::click());
+                    if response.clicked() {
+                        settings.background = kind;
+                    }
+                    let selected = settings.background == kind;
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label));
+                    let hover = ctx.animate_bool_with_time(response.id, response.hovered() || response.has_focus(), 0.15);
+                    let p = ui.painter();
+                    let preview = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(r.width() - 8.0, 92.0));
+                    p.rect_filled(r, 10, white((12.0 + 16.0 * hover) as u8));
+                    match kind {
+                        Background::Aura => self.aura.paint(p, preview, 0.0, 1.0),
+                        Background::BlurredCover => {
+                            let tex = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(response.id)).unwrap_or_else(|| {
+                                let image = egui::ColorImage::from_rgba_unmultiplied([5, 5], &logo::rgba(5));
+                                let tex = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
+                                ctx.data_mut(|d| d.insert_temp(response.id, tex.clone()));
+                                tex
+                            });
+                            viz::blurred_cover(&p.with_clip_rect(preview), preview, &tex, 0.0, 0.9);
+                        }
+                        Background::Solid => {
+                            p.rect_filled(preview, 0, INK);
+                        }
+                    }
+                    let origin = preview.left_top() + vec2(16.0, 16.0);
+                    p.image(self.logo.id(), Rect::from_min_size(origin, Vec2::splat(44.0)), Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), TEXT);
+                    for (width, y, color) in [(80.0, 12.0, TEXT), (52.0, 24.0, TEXT2)] {
+                        p.rect_filled(Rect::from_min_size(origin + vec2(56.0, y), vec2(width, 5.0)), 3, color);
+                    }
+                    for (width, color) in [(preview.width() - 32.0, white(56)), (56.0, accent)] {
+                        p.rect_filled(Rect::from_min_size(origin + vec2(0.0, 56.0), vec2(width, 3.0)), 2, color);
+                    }
+                    let at = r.left_bottom() + vec2(20.0, -20.0);
+                    p.circle_stroke(at, 7.0, Stroke::new(1.5, if selected { accent } else { TEXT2 }));
+                    if selected {
+                        p.circle_filled(at, 4.0, accent);
+                        p.rect_stroke(r, 10, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+                    }
+                    p.text(at + vec2(16.0, 0.0), egui::Align2::LEFT_CENTER, label, FontId::new(14.0, semibold()), TEXT);
+                }
+            });
+            ui.add_space(12.0);
+            row(ui, "Sound profile", "Choose an equalizer preset", |ui| {
+                segmented(ui, &mut settings.eq, &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright")]);
+            });
+            row(ui, "Even out loudness", "Keep song volumes similar", |ui| toggle(ui, &mut settings.level));
+            row(ui, "Moving background", "Let colors drift slowly", |ui| toggle(ui, &mut settings.motion));
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let start = pill(ui, "Start listening", accent, INK).clicked();
+                let defaults = ui.button("Use defaults").clicked();
+                if start || defaults {
+                    if defaults {
+                        self.lib.settings = Default::default();
+                    }
+                    self.lib.setup_pending = false;
+                    self.lib.save();
+                    self.apply_sound();
+                }
+            });
+        });
+    }
+
     /// Without ffmpeg and yt-dlp nothing plays: offer to download them, instead of a list of commands.
     fn tools_modal(&mut self, ctx: &egui::Context) {
         if self.tools_missing.is_empty() || self.tools_later {
@@ -3573,178 +4937,439 @@ impl App {
         }
     }
 
+    fn artist_page(&mut self, ui: &mut Ui, name: &str) {
+        let key = library::artist_key(name);
+        let mut owned = Vec::new();
+        let mut seen = HashSet::new();
+        for t in self.local.iter().chain(&self.lib.favorites).chain(&self.lib.recent).chain(self.lib.playlists.values().flatten()) {
+            if !t.is_radio() && library::artist_key(&shown(t).1) == key && seen.insert(t.key()) {
+                owned.push(t.clone());
+            }
+        }
+        let online = self.artist_tracks.get(&key).cloned().unwrap_or_default();
+        let mut all = owned.clone();
+        for t in &online {
+            if seen.insert(t.key()) {
+                all.push(t.clone());
+            }
+        }
+        let covers: Vec<Track> = all.iter().take(4).cloned().collect();
+        let meta = if self.busy.contains("artist") && online.is_empty() {
+            format!("{} in your library · Finding more…", owned.len())
+        } else {
+            count(all.len(), "song")
+        };
+        self.cover_header(ui, (icon::USER, white(24)), &covers, "Artist", name, &meta);
+        if !all.is_empty() && round_play(ui, self.aura.accent, false).on_hover_text("Play").clicked() {
+            self.play_list(all.clone(), 0);
+        }
+        ui.add_space(16.0);
+        if all.is_empty() {
+            if self.busy.contains("artist") {
+                self.searching(ui);
+            } else {
+                ui.label(RichText::new("No songs found for this artist").color(MUTED));
+            }
+            return;
+        }
+        let idx: Vec<usize> = (0..all.len()).collect();
+        let names = self.lib.playlist_names();
+        let empty_sel = HashSet::new();
+        let row = RowCtx {
+            lib: &self.lib,
+            current: self.current.as_ref(),
+            playing_idx: None,
+            names: &names,
+            removable: false,
+            suggested: false,
+            why: None,
+            playing: self.playing(),
+            level: self.level,
+            accent: self.aura.accent,
+            selected: &empty_sel,
+            reorderable: false,
+            offline: self.offline,
+        };
+        let mut moved = None;
+        if let Some(act) = track_list(ui, &all, &idx, &row, &mut self.art, &mut moved) {
+            self.apply(act, &all);
+        }
+    }
+
     fn settings(&mut self, ui: &mut Ui) {
         self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
         let before = self.lib.settings.clone();
         let accent = self.aura.accent;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(880.0));
-            group(ui, "Look");
-            let s = &mut self.lib.settings;
-            row(ui, "Background", "What fills the window behind everything", |ui| {
-                segmented(ui, &mut s.background, &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")]);
+        ui.set_max_width(ui.available_width().min(900.0));
+        let narrow = ui.available_width() < 760.0;
+        if narrow {
+            let (_, icon, name) = CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
+            egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
+                for (category, icon, name) in CATEGORIES {
+                    ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
+                }
             });
-            row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (pal, label) in [
-                        (Palette::Artwork, "Artwork"),
-                        (Palette::Midnight, "Midnight"),
-                        (Palette::Ember, "Ember"),
-                        (Palette::Forest, "Forest"),
-                        (Palette::Rose, "Rose"),
-                        (Palette::Mono, "Mono"),
-                    ] {
-                        let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
-                        if swatch(ui, label, dot, s.palette == pal) {
-                            s.palette = pal;
+        } else {
+            let tabs = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                ui.spacing_mut().button_padding = vec2(0.0, 6.0);
+                for (category, icon, name) in CATEGORIES {
+                    let selected = self.category == category;
+                    let label = RichText::new(format!("{icon}  {name}")).font(FontId::new(15.0, semibold())).color(if selected { accent } else { TEXT2 });
+                    let r = ui.add(egui::Button::new(label).frame(false).min_size(vec2(0.0, 44.0))).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if r.clicked() {
+                        self.category = category;
+                    }
+                    let t = ui.ctx().animate_bool_with_time(r.id.with("line"), selected, 0.16);
+                    let line = Rect::from_center_size(r.rect.center_bottom() - vec2(0.0, 1.5), vec2(r.rect.width() * t, 3.0));
+                    ui.painter().rect_filled(line, 2, accent.gamma_multiply(t));
+                }
+            });
+            ui.painter().hline(ui.max_rect().x_range(), tabs.response.rect.bottom(), Stroke::new(1.0, HAIR));
+        }
+        ui.add_space(20.0);
+        egui::ScrollArea::vertical().id_salt(self.category).auto_shrink(false).show(ui, |ui| {
+            match self.category {
+                Category::Appearance => {
+                    let s = &mut self.lib.settings;
+                    row(ui, "Background", "What fills the window behind everything", |ui| {
+                        segmented(
+                            ui,
+                            &mut s.background,
+                            &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
+                        );
+                    });
+                    row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (pal, label) in [
+                                (Palette::Artwork, "Artwork"),
+                                (Palette::Midnight, "Midnight"),
+                                (Palette::Ember, "Ember"),
+                                (Palette::Forest, "Forest"),
+                                (Palette::Rose, "Rose"),
+                                (Palette::Mono, "Mono"),
+                            ] {
+                                let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
+                                if swatch(ui, label, dot, s.palette == pal) {
+                                    s.palette = pal;
+                                }
+                            }
+                        });
+                    });
+                    row(ui, "Brightness", "Adjust the background intensity", |ui| {
+                        if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
+                            s.brightness = 0.2 + v * 0.8;
                         }
-                    }
-                });
-            });
-            row(ui, "Brightness", "How strongly the background glows", |ui| {
-                if let Some(v) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
-                    s.brightness = 0.2 + v * 0.8;
-                }
-            });
-            row(ui, "Moving background", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
-            row(ui, "React to the beat", "Background and cover pulse with the music", |ui| toggle(ui, &mut s.beat));
-            row(ui, "Interface size", "Scale everything up or down", |ui| {
-                segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
-            });
+                    });
+                    row(ui, "Moving background", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
 
-            group(ui, "Sound");
-            row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
-            row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
-                segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
-            });
-            row(ui, "Equalizer", "Shape the sound", |ui| {
-                segmented(ui, &mut s.eq, &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright")]);
-            });
-
-            group(ui, "Playback");
-            let tray = self.tray.is_some();
-            let s = &mut self.lib.settings;
-            let desc = if tray { "Closing the window keeps the music going. Quit from the tray" } else { "No tray found on your desktop, so closing quits" };
-            row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
-            row(ui, "Skip non-music parts", "Jump over intros, skits and outros in music videos, as marked on SponsorBlock", |ui| {
-                toggle(ui, &mut s.skip_offtopic)
-            });
-            row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
-            let mut rescan = false;
-            row(ui, "Music folder", "Where Your files looks for songs", |ui| {
-                let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Folder", icon::FOLDER_SIMPLE), 260.0, 14.0));
-                rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            });
-            if rescan {
-                self.lib.save();
-                self.scan();
-                self.toast("Rescanning your music folder");
-            }
-
-            group(ui, "Updates");
-            let accent = self.aura.accent;
-            let mut action = None;
-            let desc = match &self.update {
-                Update::Idle => format!("You're on {}", updater::VERSION),
-                Update::Checking => "Checking GitHub for a new release".into(),
-                Update::UpToDate => format!("{} is the latest version", updater::VERSION),
-                Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
-                Update::Installing(v) => format!("Downloading {v}"),
-                Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
-                Update::Failed(e) => e.clone(),
-            };
-            row(ui, "Sonavelt", &desc, |ui| match &self.update {
-                Update::Checking | Update::Installing(_) => {
-                    ui.spinner();
+                    row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
+                    row(ui, "Interface size", "Scale everything up or down", |ui| {
+                        segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
+                    });
                 }
-                Update::Available(r) => {
-                    if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
-                        action = Some(1);
+                Category::Playback => {
+                    let s = &mut self.lib.settings;
+                    row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
+                    row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
+                    row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
+                        segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
+                    });
+                    row(ui, "Equalizer", "Shape the sound", |ui| {
+                        segmented(ui, &mut s.eq, &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")]);
+                    });
+                    if s.eq == Eq::Custom {
+                        row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([54.0, 18.0], egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)));
+                                        let norm = (s.eq_bands[i] + 12.0) / 24.0;
+                                        if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
+                                            s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                        }
+                                        ui.add_sized(
+                                            [46.0, 18.0],
+                                            egui::Label::new(RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED)),
+                                        );
+                                    });
+                                }
+                                if ui.button("Reset bands").clicked() {
+                                    s.eq_bands = [0.0; 5];
+                                }
+                            });
+                        });
                     }
-                }
-                Update::Ready(_) => {
-                    if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
-                        action = Some(2);
-                    }
-                }
-                _ => {
-                    if ui.button("Check for updates").clicked() {
-                        action = Some(0);
-                    }
-                }
-            });
-            match action {
-                Some(0) => self.check_update(false),
-                Some(1) => self.install_update(),
-                Some(2) => self.restart(ui.ctx()),
-                _ => {}
-            }
 
-            group(ui, "Recommendations");
-            let fb = &self.lib.feedback;
-            let desc = format!("{} songs and {} artists hidden from Home, {} songs un-hearted", fb.hidden.len(), fb.hidden_artists.len(), fb.unliked.len());
-            let mut reset = false;
-            row(ui, "What you've hidden", &desc, |ui| {
-                reset = ui.button("Reset").clicked();
-            });
-            if reset {
-                // keep blocked genres: that's a setting, not something the picks learned
-                let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
-                self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
-                self.lib.save();
-                self.refresh_home();
-                self.toast("Recommendations reset");
-            }
-            let mut genres_changed = false;
-            row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let mut remove = None;
-                    for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
-                        if chip(ui, &format!("{g}  {}", icon::X), false) {
-                            remove = Some(i);
+                    row(ui, "Skip non-music parts", "Jump over intros, skits and outros in music videos, as marked on SponsorBlock", |ui| {
+                        toggle(ui, &mut s.skip_offtopic)
+                    });
+                }
+                Category::Library => {
+                    let mut rescan = false;
+                    row(ui, "Music folder", "Where Your files looks for songs", |ui| {
+                        let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Folder", icon::FOLDER_SIMPLE), ui.available_width().min(260.0), 14.0));
+                        rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    });
+                    if rescan {
+                        self.lib.save();
+                        self.scan();
+                        self.toast("Rescanning your music folder");
+                    }
+
+                    if self.cache_size.is_none() && !self.busy.contains("cache") {
+                        self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
+                    }
+                    let size = self.cache_size.unwrap_or(0);
+                    row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
+                        if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
+                            self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
                         }
-                    }
-                    if let Some(i) = remove {
-                        self.lib.feedback.hidden_genres.remove(i);
-                        genres_changed = true;
-                    }
-                    let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
-                    let g = self.genre_input.trim().to_lowercase();
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
-                        if !self.lib.feedback.hidden_genres.contains(&g) {
-                            self.lib.feedback.hidden_genres.push(g);
-                            genres_changed = true;
+                    });
+                    row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
+                        if ui.button("Import file").clicked() {
+                            self.import_modal = Some((String::new(), true));
                         }
-                        self.genre_input.clear();
+                    });
+                    row(ui, "Backup & restore", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Back up library").clicked() {
+                                let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
+                                let path = (1..)
+                                    .map(|n| dir.join(if n == 1 { "sonavelt-backup.json".to_owned() } else { format!("sonavelt-backup-{n}.json") }))
+                                    .find(|p| !p.exists())
+                                    .unwrap();
+                                match self.lib.backup_to(&path) {
+                                    Ok(()) => self.toast(format!("Backup saved to {}", path.display())),
+                                    Err(e) => self.toast(format!("Couldn't back up: {e}")),
+                                }
+                            }
+                            if ui.button("Restore").clicked() {
+                                self.restore_modal = Some((String::new(), true));
+                            }
+                        });
+                    });
+                }
+                Category::Recommendations => {
+                    let s = &mut self.lib.settings;
+                    row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
+                        segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
+                    });
+                    let fb = &self.lib.feedback;
+                    let desc =
+                        format!("{} songs and {} artists hidden from Home, {} songs un-hearted", fb.hidden.len(), fb.hidden_artists.len(), fb.unliked.len());
+                    let mut reset = false;
+                    row(ui, "What you've hidden", &desc, |ui| {
+                        reset = ui.button("Reset").clicked();
+                    });
+                    if reset {
+                        // keep blocked genres: that's a setting, not something the picks learned
+                        let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
+                        self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
+                        self.lib.save();
+                        self.refresh_home();
+                        self.toast("Recommendations reset");
                     }
-                });
-            });
-            if genres_changed {
-                self.lib.save();
-                self.refresh_home();
-            }
-
-            group(ui, "Storage");
-            let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("youtube");
-            let size = *self.cache_size.get_or_insert_with(|| {
-                walkdir::WalkDir::new(&dir).into_iter().filter_map(Result::ok).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
-            });
-            let mut clear = false;
-            row(ui, "YouTube downloads", &format!("{:.0} MB of songs saved for instant replay", size as f64 / 1e6), |ui| {
-                clear = ui.button("Clear").clicked();
-            });
-            if clear {
-                let _ = std::fs::remove_dir_all(&dir);
-                self.cache_size = None;
-                self.toast("Cleared YouTube downloads");
-            }
-
-            group(ui, "Shortcuts");
-            for (keys, what) in SHORTCUTS {
-                ui.horizontal(|ui| {
-                    ui.add_sized([120.0, 28.0], egui::Label::new(RichText::new(keys).font(FontId::monospace(12.0)).color(TEXT)).halign(Align::Min));
-                    ui.label(RichText::new(what).color(TEXT2));
-                });
+                    let mut genres_changed = false;
+                    row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut remove = None;
+                            for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
+                                if chip(ui, &format!("{g}  {}", icon::X), false) {
+                                    remove = Some(i);
+                                }
+                            }
+                            if let Some(i) = remove {
+                                self.lib.feedback.hidden_genres.remove(i);
+                                genres_changed = true;
+                            }
+                            let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
+                            let g = self.genre_input.trim().to_lowercase();
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
+                                if !self.lib.feedback.hidden_genres.contains(&g) {
+                                    self.lib.feedback.hidden_genres.push(g);
+                                    genres_changed = true;
+                                }
+                                self.genre_input.clear();
+                            }
+                        });
+                    });
+                    if genres_changed {
+                        self.lib.save();
+                        self.refresh_home();
+                    }
+                }
+                Category::App => {
+                    let tray = self.tray.is_some();
+                    let s = &mut self.lib.settings;
+                    let desc =
+                        if tray { "Closing the window keeps the music going. Quit from the tray" } else { "No tray found on your desktop, so closing quits" };
+                    row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+                    row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
+                    let mut action = None;
+                    let desc = match &self.update {
+                        Update::Idle => format!("You're on {}", updater::VERSION),
+                        Update::Checking => "Checking GitHub for a new release".into(),
+                        Update::UpToDate => format!("{} is the latest version", updater::VERSION),
+                        Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
+                        Update::Installing(v) => format!("Downloading {v}"),
+                        Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
+                        Update::Failed(e) => e.clone(),
+                    };
+                    row(ui, "Sonavelt", &desc, |ui| match &self.update {
+                        Update::Checking | Update::Installing(_) => {
+                            ui.spinner();
+                        }
+                        Update::Available(r) => {
+                            if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
+                                action = Some(1);
+                            }
+                        }
+                        Update::Ready(_) => {
+                            if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
+                                action = Some(2);
+                            }
+                        }
+                        _ => {
+                            if ui.button("Check for updates").clicked() {
+                                action = Some(0);
+                            }
+                        }
+                    });
+                    match action {
+                        Some(0) => self.check_update(false),
+                        Some(1) => self.install_update(),
+                        Some(2) => self.restart(ui.ctx()),
+                        _ => {}
+                    }
+                }
+                Category::Shortcuts => {
+                    let is_default = self.lib.settings.shortcuts.is_default();
+                    let avail = ui.available_width();
+                    let cols = if avail >= 760.0 { 2 } else { 1 };
+                    let gap = 36.0;
+                    let total_w = if cols == 2 { avail.min(860.0) } else { avail.min(480.0) };
+                    let col_w = if cols == 2 { (total_w - gap) / 2.0 } else { total_w };
+                    ui.allocate_ui_with_layout(vec2(total_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(total_w);
+                        ui.label(RichText::new("Click a shortcut, then press a new key. Esc cancels").size(13.0).color(TEXT2));
+                        if !is_default {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Reset all").clicked() {
+                                    self.lib.settings.shortcuts = library::Shortcuts::default();
+                                    self.recording_shortcut = None;
+                                    self.shortcut_note = None;
+                                }
+                            });
+                        }
+                    });
+                    if let Some(note) = &self.shortcut_note {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(note).size(12.0).color(accent));
+                    }
+                    ui.add_space(12.0);
+                    let mut changed = false;
+                    let mut draw_row = |ui: &mut Ui, app: &mut Self, action: Action| {
+                        let recording = app.recording_shortcut == Some(action);
+                        let current = app.lib.settings.shortcuts.get(action).cloned();
+                        let is_action_default = current.as_ref() == Some(&action.default_binding());
+                        let label = if recording { "Press a key".to_owned() } else { current.as_ref().map(Binding::label).unwrap_or_else(|| "Not set".into()) };
+                        let label_color = if recording {
+                            accent
+                        } else if current.is_some() {
+                            TEXT
+                        } else {
+                            MUTED
+                        };
+                        let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
+                        let hovered = ui.rect_contains_pointer(row_rect);
+                        ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let label_w = (col_w - 186.0).max(120.0);
+                                ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_min_width(label_w);
+                                    ui.add(egui::Label::new(RichText::new(action.label()).color(TEXT2)).truncate());
+                                });
+                                let fill = if recording { accent.gamma_multiply(0.16) } else { white(14) };
+                                let stroke = if recording { Stroke::new(1.0, accent) } else { Stroke::new(1.0, HAIR) };
+                                let btn = egui::Button::new(RichText::new(label).font(FontId::monospace(12.0)).color(label_color))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized([116.0, 26.0], btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    app.recording_shortcut = if recording { None } else { Some(action) };
+                                    app.shortcut_note = None;
+                                }
+                                if current.is_some() {
+                                    let tint = if hovered { TEXT2 } else { white(55) };
+                                    if icon_btn(ui, icon::X, Some(tint), 26.0).on_hover_text("Remove shortcut").clicked() {
+                                        app.lib.settings.shortcuts.set(action, None);
+                                        app.recording_shortcut = None;
+                                        app.shortcut_note = None;
+                                        changed = true;
+                                    }
+                                } else {
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                }
+                                if !is_action_default {
+                                    if icon_btn(ui, icon::ARROW_COUNTER_CLOCKWISE, None, 26.0).on_hover_text("Reset to default").clicked() {
+                                        app.shortcut_note = app
+                                            .lib
+                                            .settings
+                                            .shortcuts
+                                            .reset(action)
+                                            .map(|other| format!("{} moved from {}", action.default_binding().label(), other.label()));
+                                        app.recording_shortcut = None;
+                                        changed = true;
+                                    }
+                                } else {
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                }
+                            });
+                        });
+                    };
+                    let draw_esc = |ui: &mut Ui| {
+                        let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
+                        ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let label_w = (col_w - 186.0).max(120.0);
+                                ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_min_width(label_w);
+                                    ui.add(egui::Label::new(RichText::new("Close menu or cancel").color(TEXT2)).truncate());
+                                });
+                                ui.allocate_ui_with_layout(vec2(116.0, 26.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                                    ui.set_min_width(116.0);
+                                    ui.label(RichText::new("Esc").font(FontId::monospace(12.0)).color(MUTED));
+                                });
+                            });
+                        });
+                    };
+                    // Pair into two columns on wide screens so every shortcut fits without scrolling.
+                    let rows = Action::ALL.len() + 1;
+                    let per_col = rows.div_ceil(cols);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for r in 0..per_col {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for c in 0..cols {
+                                let idx = c * per_col + r;
+                                if let Some(&action) = Action::ALL.get(idx) {
+                                    draw_row(ui, self, action);
+                                } else if idx == Action::ALL.len() {
+                                    draw_esc(ui);
+                                }
+                            }
+                        });
+                    }
+                    if changed {
+                        self.lib.save();
+                    }
+                }
             }
             ui.add_space(40.0);
         });
@@ -3763,14 +5388,15 @@ impl App {
     }
 }
 
-fn group(ui: &mut Ui, title: &str) {
-    ui.add_space(28.0);
-    ui.label(RichText::new(title).font(FontId::new(20.0, semibold())).color(TEXT));
-    ui.add_space(4.0);
-}
-
 /// One settings line: title and description on the left, the control on the right.
 fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 568.0 {
+        ui.label(RichText::new(title).font(FontId::new(15.0, semibold())).color(TEXT));
+        ui.label(RichText::new(desc).size(13.0).color(TEXT2));
+        control(ui);
+        ui.add_space(16.0);
+        return;
+    }
     ui.horizontal(|ui| {
         // fixed-width label column so every control starts on the same line
         let label_w = (ui.available_width() * 0.42).clamp(220.0, 360.0);
@@ -3851,13 +5477,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quick_tiles_group_station_networks_and_artists() {
-        let radio =
-            |name: &str| Track { title: name.into(), artist: "DE · house".into(), source: Source::Radio(format!("http://{name}")), duration: None, art: None };
-        let yt = |title: &str, ch: &str| Track { title: title.into(), artist: ch.into(), source: Source::YouTube(title.into()), duration: None, art: None };
-        assert_eq!(tile_group(&radio("Sunshine Live - House")), tile_group(&radio("Sunshine Live")));
-        assert_ne!(tile_group(&radio("Sunshine Live")), tile_group(&radio("Radio Paradise")));
-        assert_eq!(tile_group(&yt("AURORA - Runaway (Official Video)", "AURORAVEVO")), tile_group(&yt("Murder Song", "AURORA - Topic")));
+    fn offline_keeps_what_plays_and_starts_at_the_next_one() {
+        let t = |n: &str| Track { title: n.into(), artist: String::new(), source: Source::YouTube(n.into()), duration: None, art: None };
+        let list = vec![t("a"), t("b"), t("c"), t("d")];
+        let ok = |x: &Track| x.title != "b" && x.title != "c";
+        let (kept, i) = playable(list.clone(), 1, ok).unwrap();
+        assert_eq!(kept.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+        assert_eq!(i, 1);
+        assert_eq!(playable(list.clone(), 0, ok).unwrap().1, 0);
+        assert!(playable(list, 0, |_| false).is_none());
+    }
+
+    fn station(name: &str, tags: &str) -> Track {
+        Track { title: name.into(), artist: tags.into(), source: Source::Radio(format!("http://{name}")), duration: None, art: None }
+    }
+
+    #[test]
+    fn radio_picks_put_your_genres_first_and_skip_what_you_play() {
+        let played = vec![station("mine", "DE · house, dance")];
+        let cached = |tag: &str| match tag {
+            "house" => Some((0..10).map(|i| station(&format!("house{i}"), "house")).chain([station("mine", "house")]).collect()),
+            "" => Some((0..30).map(|i| station(&format!("loved{i}"), "pop")).collect()),
+            _ => None,
+        };
+        let (list, why) = radio_picks(&played, None, 42, cached);
+        assert!(list.iter().take(6).all(|t| t.title.starts_with("house")));
+        assert_eq!(why.len(), 6);
+        assert!(why.values().all(|w| w == "Because you listen to house"));
+        assert!(!list.iter().any(|t| t.title == "mine"));
+        let keys: HashSet<String> = list.iter().map(Track::key).collect();
+        assert_eq!(keys.len(), list.len());
+        assert_eq!(list.len(), 40);
+        // same seed, same order; another seed, another order
+        assert_eq!(radio_picks(&played, None, 42, cached).0.iter().map(Track::key).collect::<Vec<_>>(), list.iter().map(Track::key).collect::<Vec<_>>());
+        assert_ne!(radio_picks(&played, None, 7, cached).0.iter().map(Track::key).collect::<Vec<_>>(), list.iter().map(Track::key).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn counts_say_song_for_one() {
+        assert_eq!(count(0, "song"), "0 songs");
+        assert_eq!(count(1, "song"), "1 song");
+        assert_eq!(count(12, "song"), "12 songs");
+    }
+
+    #[test]
+    fn hint_types_and_erases_only_the_search_target() {
+        assert_eq!(search_hint(0.0), "Search ");
+        assert_eq!(search_hint(1.0), "Search Songs");
+        assert_eq!(search_hint(3.15), "Search ");
+        assert_eq!(search_hint(4.4), "Search Stations");
+        assert_eq!(search_hint(7.5), "Search Files");
+        assert_eq!(search_hint(11.0), "Search Songs");
+    }
+
+    #[test]
+    fn offline_playlist_keeps_order_without_duplicates_or_live_stations() {
+        let track = |source| Track { title: String::new(), artist: String::new(), source, duration: None, art: None };
+        let a = track(Source::YouTube("a".into()));
+        let b = track(Source::YouTube("b".into()));
+        let saved = track(Source::YouTube("saved".into()));
+        let list = [a.clone(), saved.clone(), track(Source::Local("x".into())), track(Source::Radio("live".into())), b.clone(), a.clone()];
+        assert_eq!(new_downloads(&list, [&saved].into_iter()), [a, b]);
     }
 
     #[test]
@@ -3873,13 +5553,6 @@ mod tests {
             [t("Runaway", "AURORA", Some(250.0)), t("Hello", "Adele", None), t("Murder Song", "AURORA", Some(190.0)), t("Runaway", "AURORA", Some(250.0))];
         let found = find_in(list.iter(), "aurora RUN");
         assert_eq!(found.len(), 1, "every word must match, and each song shows once");
-        let mut idx = vec![0, 1, 2];
-        sort_idx(&list, &mut idx, Sort::Title, true);
-        assert_eq!(idx, [1, 2, 0]);
-        sort_idx(&list, &mut idx, Sort::Time, true);
-        assert_eq!(idx, [2, 0, 1], "no length goes last");
-        sort_idx(&list, &mut idx, Sort::Time, false);
-        assert_eq!(idx, [0, 2, 1], "no length goes last when reversed too");
     }
 
     #[test]
@@ -3893,6 +5566,17 @@ mod tests {
         assert_eq!(yt("(Official Video)", "Band"), ("(Official Video)".into(), "Band".into()));
         assert_eq!(yt("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official"), ("Bohemian Rhapsody".into(), "Queen".into()));
         assert_eq!(yt("Numb (Official Music Video) [4K UPGRADE] – Linkin Park", "Linkin Park"), ("Numb".into(), "Linkin Park".into()));
+    }
+
+    #[test]
+    fn default_shortcuts_resolve_to_egui_keys() {
+        for action in Action::ALL {
+            let b = action.default_binding();
+            let key = Key::from_name(&b.key).unwrap_or_else(|| panic!("unknown key {:?}", b.key));
+            assert_eq!(Key::from_name(key.name()), Some(key));
+        }
+        assert_eq!(with_key("Mute", "M"), "Mute  M");
+        assert_eq!(with_key("Mute", ""), "Mute");
     }
 
     #[cfg(target_os = "linux")]
