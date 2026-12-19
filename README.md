@@ -38,16 +38,28 @@ On Windows, Linux and Android. Free, no account, no ads.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/lyrics.png" alt="Now playing with time-synced lyrics next to the cover, the current line lit"></td>
-<td width="50%"><img src="docs/now-playing.png" alt="A radio station playing, the window in the station's green, with the song on air and a live spectrum"></td>
+<td width="50%"><img src="docs/lyrics.png" alt="Now playing with time-synced lyrics next to the cover, the current line lit"><br><b>Lyrics that follow along</b><br>The line you're on lights up. Tap any line to jump there.</td>
+<td width="50%"><img src="docs/queue.png" alt="Now playing with lyrics in the middle and the queue panel on the right"><br><b>Your queue beside it</b><br>See what's next, reorder it, save it as a playlist.</td>
 </tr>
 <tr>
-<td><img src="docs/playlist.png" alt="A playlist in its cover's colors: a collage of four covers, the name in large type, round Play, Shuffle, Download and Add buttons above the songs"></td>
-<td><img src="docs/radio.png" alt="Radio's Our picks: station logos, the ones like the stations you play tagged For you"></td>
+<td><img src="docs/results.png" alt="Search results for an artist: a grid of video covers with lengths, tabs for songs, stations and your library"><br><b>Search all of YouTube</b><br>Songs, stations and your own library in one search.</td>
+<td><img src="docs/artist.png" alt="An artist page: a round cover, the name in large type and a list of their songs"><br><b>Every artist one click away</b><br>Their songs in one list, ready to play.</td>
 </tr>
 <tr>
-<td><img src="docs/search.png" alt="Search: recent searches beside the songs you played last"></td>
-<td><img src="docs/genres.png" alt="Radio's genres menu: fourteen genres in two columns split by a line"></td>
+<td><img src="docs/shelves.png" alt="Home: songs like the ones you play, and playlists made for you"><br><b>Home that learns from you</b><br>Picks based on what you play, with the reason shown.</td>
+<td><img src="docs/mix.png" alt="A made-for-you mix: a collage of four covers, a round play button and the songs below"><br><b>Playlists made for you</b><br>Fresh mixes from your listening. Save the ones you like.</td>
+</tr>
+<tr>
+<td><img src="docs/playlist.png" alt="A playlist in its cover's colors: a collage of four covers, the name in large type, round Play, Shuffle, Download and Add buttons above the songs"><br><b>Your playlists, in their colors</b><br>Each page takes its colors from its covers.</td>
+<td><img src="docs/now-playing.png" alt="A radio station playing, the window in the station's green, with the song on air and a live spectrum"><br><b>Radio with what's on air</b><br>The song a station is playing right now, with a live spectrum.</td>
+</tr>
+<tr>
+<td><img src="docs/radio.png" alt="Radio's Our picks: station logos, the ones like the stations you play tagged For you"><br><b>Thousands of stations</b><br>Hand-picked ones first, the ones like yours tagged For you.</td>
+<td><img src="docs/genres.png" alt="Radio's genres menu: fourteen genres in two columns split by a line"><br><b>Browse by genre</b><br>Fourteen genres, one click each.</td>
+</tr>
+<tr>
+<td><img src="docs/search.png" alt="Search: recent searches beside the songs you played last"><br><b>Pick up where you left off</b><br>Recent searches beside the songs you played last.</td>
+<td><img src="docs/settings.png" alt="Settings: background style, color moods, brightness and interface size"><br><b>Make it yours</b><br>Backgrounds, color moods, interface size and more.</td>
 </tr>
 </table>
 
