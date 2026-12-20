@@ -20,8 +20,8 @@ pub struct Song {
 /// The "Sonavelt" application on Discord's developer portal; its name is what follows "Listening to".
 const APP: &str = "1576989145463529532";
 /// The logo from the website: the picture for songs without a cover, and the small badge on covers.
-const LOGO: &str = "https://agapenordev.github.io/sonavelt/img/logo.png";
-const SITE: &str = "https://agapenordev.github.io/sonavelt/";
+const LOGO: &str = "https://sonavelt.org/img/logo.png";
+const SITE: &str = "https://sonavelt.org/";
 
 pub struct Discord {
     tx: Sender<Option<Song>>,

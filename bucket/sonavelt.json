@@ -1,7 +1,7 @@
 {
   "version": "0.6.0",
   "description": "One music player for YouTube, internet radio and your own files, with synced lyrics",
-  "homepage": "https://agapenordev.github.io/sonavelt/",
+  "homepage": "https://sonavelt.org/",
   "license": "MIT",
   "depends": [
     "ffmpeg",
