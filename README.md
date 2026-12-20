@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="docs/sonavelt-banner.webp" width="100%" alt="Sonavelt — Your music, in full color.">
+  <img src="docs/sonavelt-banner.webp" width="100%" alt="Sonavelt — All your music. One home.">
 </h1>
 
 <p align="center">
