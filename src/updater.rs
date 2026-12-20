@@ -13,11 +13,34 @@ pub const ASSET: &str = "sonavelt-x86_64-linux";
 /// How a valid executable for this system starts.
 const MAGIC: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
     pub url: String,
+    /// What changed, one line each
+    pub notes: Vec<String>,
+}
+
+/// What changed in this build, from the CHANGELOG.md it was built with.
+pub fn whats_new() -> Vec<String> {
+    changes(CHANGELOG, VERSION)
+}
+
+/// The lines under `## version` in a changelog.
+fn changes(changelog: &str, version: &str) -> Vec<String> {
+    let section = format!("\n{changelog}").split("\n## ").skip(1).find(|s| s.split_whitespace().next() == Some(version)).map(str::to_string);
+    section.map(|s| notes(&s)).unwrap_or_default()
+}
+
+/// The points of a release's notes: its `- ` or `* ` lines, without GitHub's "by @someone in <link>".
+fn notes(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("- ").or_else(|| l.trim().strip_prefix("* ")))
+        .map(|l| l.split(" by @").next().unwrap_or(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// The latest release if it is newer than this build, `None` when already up to date.
@@ -41,7 +64,7 @@ pub fn check() -> Result<Option<Release>, String> {
         .and_then(|a| a.iter().find(|x| x["name"] == ASSET))
         .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("The new release has no build for your system yet")?;
-    Ok(Some(Release { version, url: url.to_string() }))
+    Ok(Some(Release { version, url: url.to_string(), notes: notes(json["body"].as_str().unwrap_or_default()) }))
 }
 
 /// Download the release binary and replace `exe` with it. The running process keeps its copy;
@@ -102,7 +125,28 @@ fn newer(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{changes, newer, notes};
+
+    #[test]
+    fn whats_new_is_the_section_of_this_version() {
+        let log = "# Changelog\n\nIntro\n- not a change\n\n## 0.7.0\n\n- Albums\n- Tour\n\n## 0.6.0\n- Home\n";
+        assert_eq!(changes(log, "0.7.0"), ["Albums", "Tour"]);
+        assert_eq!(changes(log, "0.6.0"), ["Home"]);
+        assert!(changes(log, "0.5.0").is_empty());
+        assert!(changes(log, "0.7").is_empty());
+    }
+
+    #[test]
+    fn release_notes_lose_githubs_credits() {
+        let body = "## What's Changed\n* Release 0.6.0 by @someone in https://github.com/x/y/pull/5\n\n**Full Changelog**: link";
+        assert_eq!(notes(body), ["Release 0.6.0"]);
+        assert_eq!(notes("- Faster albums\n- Notifications"), ["Faster albums", "Notifications"]);
+    }
+
+    #[test]
+    fn every_version_says_what_changed() {
+        assert!(!super::whats_new().is_empty(), "add a ## {} section to CHANGELOG.md", super::VERSION);
+    }
 
     // Talks to GitHub; run with `cargo test -- --ignored updater`.
     #[test]
@@ -116,7 +160,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("sonavelt");
         std::fs::write(&exe, b"old").unwrap();
-        super::install(&super::Release { version: "test".into(), url }, &exe).unwrap();
+        super::install(&super::Release { version: "test".into(), url, notes: vec![] }, &exe).unwrap();
         let new = std::fs::read(&exe).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(new.starts_with(b"\x7fELF") && new.len() > 1 << 20);

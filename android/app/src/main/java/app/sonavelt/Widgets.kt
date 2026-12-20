@@ -2,6 +2,7 @@
 // the touch versions of the ones in main.rs. Hover becomes press; right-click becomes long-press.
 package app.sonavelt
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -17,6 +18,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,6 +40,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -48,6 +51,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -252,18 +259,115 @@ fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom
 @Composable
 fun Empty(msg: String) = T(msg, 16, MUTED, lines = 3, modifier = Modifier.padding(vertical = 16.dp))
 
-/** A track's artwork, or its fallback cover while there is none. */
+/** A track's artwork, faded in when it arrives; a plain tile while it loads, the drawn cover only when
+ *  there is none to be had. `circle` for an artist's photo. */
 @Composable
-fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, hi: Boolean = false) {
-    val art = rememberArt(t, hi)
+fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, hi: Boolean = false, circle: Boolean = false) {
+    val load = rememberArtLoad(t, hi)
+    val art = load.art
+    val shape = if (circle) CircleShape else RoundedCornerShape(radius.dp)
+    // ready when the page opened: shown at once; otherwise it fades in
+    val fade = remember(t.key) { Animatable(if (art != null) 1f else 0f) }
+    LaunchedEffect(t.key, art != null) { if (art != null) fade.animateTo(1f, tween(260)) }
     when {
-        art == null && t.isRadio -> StationCover(t.key, t.title, radius, modifier)
-        art == null -> FallbackCover(t.key, t.title, radius, modifier)
+        art == null && load.failed && t.isRadio -> StationCover(t.key, t.title, radius, modifier)
+        art == null && load.failed && t.isPicture && circle -> Box(modifier.clip(shape).background(white(10)), contentAlignment = Alignment.Center) { Icon(Ic.USER, 28, MUTED) }
+        art == null && load.failed -> FallbackCover(t.key, t.title, radius, modifier)
+        art == null -> Box(modifier.clip(shape).background(white(10)))
         // a tiny favicon stretched looks smeared: center it on a tile of its own color
-        art.small -> Box(modifier.clip(RoundedCornerShape(radius.dp)).background(art.grid[5].copy(alpha = 0.6f).compositeOver(INK)), contentAlignment = Alignment.Center) {
+        art.small -> Box(modifier.clip(shape).background(art.grid[5].copy(alpha = 0.6f).compositeOver(INK)).graphicsLayer { alpha = fade.value }, contentAlignment = Alignment.Center) {
             Image(art.img, null, Modifier.fillMaxSize(0.42f).clip(RoundedCornerShape((radius * 0.6f).dp)), contentScale = ContentScale.Fit, filterQuality = FilterQuality.Medium)
         }
-        else -> Image(art.img, null, modifier.clip(RoundedCornerShape(radius.dp)), contentScale = ContentScale.Crop, filterQuality = FilterQuality.Medium)
+        else -> Box(modifier.clip(shape).background(white(10))) {
+            Image(art.img, null, Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }, contentScale = ContentScale.Crop, filterQuality = FilterQuality.Medium)
+        }
+    }
+}
+
+/** Your picture, notifications and Settings, at the top right of each tab's page. */
+@Composable
+fun TopButtons(app: AppState) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.mark(app, "bell")) {
+            IconBtn(Ic.BELL) { app.openNotices() }
+            if (app.unread) Box(Modifier.align(Alignment.TopEnd).padding(top = 9.dp, end = 9.dp).size(8.dp).clip(CircleShape).background(app.accent))
+        }
+        Box(Modifier.mark(app, "settings")) {
+            IconBtn(Ic.GEAR_SIX, if (app.update is Update.Available) app.accent else null) { app.go(View.Settings) }
+        }
+        Avatar(app, 32.dp) { app.go(View.SettingsCat(Category.Appearance)) }
+    }
+}
+
+/** Your profile picture in a circle, or a person mark until you pick one. */
+@Composable
+fun Avatar(app: AppState, size: Dp, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Box(Modifier.size(size + 8.dp).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(white(22)).border(1.dp, HAIR, CircleShape), contentAlignment = Alignment.Center) {
+            app.avatar?.let { Image(it, "Your picture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Icon(Ic.USER, (size.value * 0.5f).toInt(), TEXT2)
+        }
+    }
+}
+
+/** A page title with the top buttons beside it, for each tab's own page. */
+@Composable
+fun TabHeader(app: AppState, title: String, meta: String? = null) {
+    Row(verticalAlignment = Alignment.Top) {
+        Box(Modifier.weight(1f)) { Header(title, meta) }
+        TopButtons(app)
+    }
+}
+
+/** Records where this sits on screen, for the tour to light it up. */
+fun Modifier.mark(app: AppState, name: String) = onGloballyPositioned { app.marks[name] = it.boundsInRoot() }
+
+/** A collection page's opening: its cover (round for an artist) and, beside it, what it is and its name. */
+@Composable
+fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String, meta: String, round: Boolean = false) {
+    // a grey square with an icon in it reads as a missing picture: without art, the plain page title
+    if (covers.isEmpty()) return Header(title, meta)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+        val side = (maxWidth * 0.4f).coerceIn(120.dp, 200.dp)
+        Row(verticalAlignment = Alignment.Bottom) {
+            Box(Modifier.size(side).shadow(18.dp, if (round) CircleShape else RoundedCornerShape(12.dp), ambientColor = black(140), spotColor = black(140))) {
+                if (round || covers.size < 4) ArtImage(covers[0], 12, Modifier.fillMaxSize(), hi = true, circle = round) else Collage(covers)
+            }
+            Column(Modifier.weight(1f).padding(start = 16.dp)) {
+                T(kind, 13, TEXT2)
+                // the name as large as fits beside the cover, down to a page title's size
+                val size = when { title.length <= 10 -> 34; title.length <= 22 -> 28; else -> 24 }
+                T(title, size, TEXT, SemiBold, lines = 3)
+                Spacer(Modifier.height(4.dp))
+                T(meta, 12, TEXT2, Mono, lines = 2)
+            }
+        }
+    }
+}
+
+/** The round accent Play of a collection page. */
+@Composable
+fun RoundPlay(app: AppState, size: Dp = 52.dp, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(app.accent).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(Ic.PLAY, (size.value * 0.4f).toInt(), INK, Modifier.offset(x = 1.dp))
+    }
+}
+
+/** On air: a dot sending out two arcs each side, which swell with the music while the station plays. */
+@Composable
+fun OnAir(level: Float, playing: Boolean, color: Color, modifier: Modifier = Modifier) = Canvas(modifier.size(20.dp, 14.dp)) {
+    val l = if (playing) level.coerceIn(0f, 1f) else 0f
+    val c = center
+    drawCircle(if (playing) color else color.copy(alpha = color.alpha * 0.6f), 2.5.dp.toPx(), c)
+    for ((r, a) in listOf(5.5f to 0.45f + 0.55f * l, 9f to 0.12f + 0.88f * l * l)) {
+        val alpha = if (playing) a else 0.25f * a
+        val rr = r.dp.toPx()
+        for (start in listOf(-46f, 134f)) {
+            drawArc(color.copy(alpha = color.alpha * alpha), start, 92f, false, Offset(c.x - rr, c.y - rr), Size(2 * rr, 2 * rr), style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
+        }
     }
 }
 

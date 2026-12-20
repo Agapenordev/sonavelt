@@ -2,6 +2,11 @@
 val version = rootProject.file("../Cargo.toml").takeIf { it.exists() }?.readLines()
     ?.firstOrNull { it.startsWith("version") }?.substringAfter('"')?.substringBefore('"') ?: "0.1.0"
 
+// this version's lines of ../CHANGELOG.md, which the app shows under Notifications
+val changes = rootProject.file("../CHANGELOG.md").takeIf { it.exists() }?.readText()?.let { log ->
+    "\n$log".split("\n## ").drop(1).firstOrNull { it.trim().split(Regex("\\s+")).firstOrNull() == version }?.substringAfter('\n')
+}.orEmpty()
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -21,6 +26,7 @@ android {
         // 0.5.5 -> 505: grows with every release, as Android requires for updates
         versionCode = version.split('.').map { it.toInt() }.let { (a, b, c) -> a * 10_000 + b * 100 + c }
         versionName = version
+        buildConfigField("String", "CHANGES", "\"" + changes.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"")
     }
 
     // the release key comes from the environment (CI secrets, or your shell); without it, the debug key

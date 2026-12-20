@@ -92,7 +92,10 @@ jobs:
         if: steps.version.outputs.exists == 'false' && !inputs.dry_run
         run: |
           v=${{ steps.version.outputs.version }}
-          gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" --generate-notes \
+          # the release text is this version's section of CHANGELOG.md: installed copies show it under Notifications
+          awk -v v="$v" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" "${notes[@]}" \
             dist/sonavelt-$v-x86_64-linux.tar.gz dist/sonavelt-x86_64-linux dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

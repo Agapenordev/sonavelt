@@ -18,6 +18,8 @@ pub struct Art {
     /// 32×32 blurred copy for the blurred-cover background.
     pub blur: TextureHandle,
     pub aspect: f32,
+    /// When it was ready, so it can fade in instead of popping up
+    pub since: f64,
     pub grid: [Color32; 16],
     pub accent: Color32,
 }
@@ -61,10 +63,8 @@ impl ArtCache {
                 .spawn(move || {
                     loop {
                         let Ok((key, track, size)) = rx.lock().unwrap().recv() else { return };
-                        let done = load(&key, &track, size).filter(|img| !img.is_empty()).and_then(|mut img| {
-                            if track.is_radio() && !clean_logo(&mut img) {
-                                return None;
-                            }
+                        let done = load(&key, &track, size).filter(|img| !img.is_empty()).and_then(|img| {
+                            let img = if track.is_radio() { fit_logo(&img)? } else { img };
                             // blurred before it is stretched: a bare 12×12 stretched across the window showed creases at every texel
                             let tiny = image::imageops::blur(&image::imageops::resize(&img, BLUR, BLUR, image::imageops::FilterType::Triangle), 3.5);
                             let small = image::imageops::resize(&img, 4, 4, image::imageops::FilterType::Triangle);
@@ -101,6 +101,12 @@ impl ArtCache {
         self.get(t)
     }
 
+    /// The artwork couldn't be had: time for a drawn stand-in. Queues a fetch the first time.
+    pub fn failed(&mut self, t: &Track) -> bool {
+        self.get(t);
+        matches!(self.map.get(&t.key()), Some(Slot::Failed))
+    }
+
     fn get_sized(&mut self, t: &Track, key: String, size: u32) -> Option<&Art> {
         let frame = self.frame;
         match self.map.entry(key) {
@@ -131,6 +137,7 @@ impl ArtCache {
                 self.map.remove(&k);
             }
         }
+        let now = ctx.input(|i| i.time);
         // a few uploads per frame: a page full of new covers fills in over a few frames instead of freezing one
         for n in 0.. {
             let Ok((key, done)) = self.done.try_recv() else { break };
@@ -146,7 +153,7 @@ impl ArtCache {
                         egui::ColorImage::from_rgba_unmultiplied([BLUR as usize; 2], &tiny),
                         egui::TextureOptions::LINEAR,
                     );
-                    Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, accent: accent_of(&grid), grid }, self.frame)
+                    Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, since: now, accent: accent_of(&grid), grid }, self.frame)
                 }
                 None => Slot::Failed,
             };
@@ -173,50 +180,161 @@ pub fn warm_disk(tracks: Vec<Track>) {
     });
 }
 
-/// Remove only a flat, edge-connected matte, keeping details inside the mark.
-/// Apply after loading so existing cached logos also benefit.
-fn clean_logo(img: &mut image::RgbaImage) -> bool {
+/// A station logo made to fill its square tile: plain margins trimmed, then centered with a small even
+/// margin on its own background color, or for a see-through logo on a tile that suits its colors.
+/// A picture that runs to its edges stays as it is. Applied after loading, so cached logos benefit too.
+/// `None` for a blank image.
+fn fit_logo(img: &image::RgbaImage) -> Option<image::RgbaImage> {
+    fit(img, true)
+}
+
+fn fit(img: &image::RgbaImage, knock: bool) -> Option<image::RgbaImage> {
     let (w, h) = img.dimensions();
-    let corners = [img[(0, 0)], img[(w - 1, 0)], img[(0, h - 1)], img[(w - 1, h - 1)]];
-    let sides = [img[(w / 2, 0)], img[(w / 2, h - 1)], img[(0, h / 2)], img[(w - 1, h / 2)]];
-    let white = |p: &image::Rgba<u8>| p[3] >= 192 && p[0].min(p[1]).min(p[2]) >= 235;
-    let paper = corners.iter().filter(|p| white(p)).count() >= 3 || sides.iter().all(white);
-    let matte = if paper { image::Rgba([255; 4]) } else { corners[0] };
-    let distance = |p: &image::Rgba<u8>| (0..3).map(|c| p[c].abs_diff(matte[c])).max().unwrap();
-    if paper || corners.iter().all(|p| p[3] >= 192 && distance(p) <= 10) {
-        let mut edge = Vec::new();
-        for x in 0..w {
-            edge.extend([(x, 0), (x, h - 1)]);
-        }
-        for y in 0..h {
-            edge.extend([(0, y), (w - 1, y)]);
-        }
-        while let Some((x, y)) = edge.pop() {
-            let Some(p) = img.get_pixel_mut_checked(x, y) else { continue };
-            if p[3] == 0 {
-                continue;
+    // a tiny icon blown up, a smudge, or a website builder's own icon: the drawn station cover looks better
+    if w.max(h) < 48 || detail(img) < 0.006 || generic_icon(img) {
+        return None;
+    }
+    let mut border = Vec::with_capacity(2 * (w + h) as usize);
+    for x in 0..w {
+        border.extend([img[(x, 0)], img[(x, h - 1)]]);
+    }
+    for y in 0..h {
+        border.extend([img[(0, y)], img[(w - 1, y)]]);
+    }
+    let clear = |p: &image::Rgba<u8>| p[3] < 40;
+    let distance = |a: &image::Rgba<u8>, b: &image::Rgba<u8>| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+    let n_clear = border.iter().filter(|p| clear(p)).count();
+    // the background: see-through, or the color most of the border shares
+    let bg = if n_clear * 2 >= border.len() {
+        None
+    } else {
+        let samples =
+            [img[(0, 0)], img[(w - 1, 0)], img[(0, h - 1)], img[(w - 1, h - 1)], img[(w / 2, 0)], img[(w / 2, h - 1)], img[(0, h / 2)], img[(w - 1, h / 2)]];
+        let share = |c: &image::Rgba<u8>| border.iter().filter(|p| !clear(p) && distance(p, c) <= 24).count();
+        let best = samples.into_iter().filter(|c| !clear(c)).max_by_key(share)?;
+        if share(&best) * 10 < border.len() * 6 {
+            // a picture to its edges: square ones fill as they are, others sit on their average edge color
+            if w * 10 <= h * 12 && h * 10 <= w * 12 {
+                return Some(img.clone());
             }
-            let delta = distance(p);
-            if delta <= 22 {
-                *p = image::Rgba([0; 4]);
-                edge.extend([(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]);
-            } else {
-                // Fade the antialiased fringe that still carries some of the matte.
-                p[3] = p[3].min((delta - 22).saturating_mul(4));
-            }
+            let avg = |c: usize| (border.iter().map(|p| p[c] as u32).sum::<u32>() / border.len() as u32) as u8;
+            return Some(square_on(img, image::Rgba([avg(0), avg(1), avg(2), 255]), 0.0));
+        }
+        Some(best)
+    };
+    // a white square glares in a dark window: the mark comes off its white and goes on a tile of its own
+    if let Some(b) = bg.filter(|b| knock && b[0].min(b[1]).min(b[2]) >= 225 && b[0].max(b[1]).max(b[2]) - b[0].min(b[1]).min(b[2]) <= 20) {
+        return fit(&knock_out(img, b), false);
+    }
+    let content = |p: &image::Rgba<u8>| !clear(p) && bg.is_none_or(|b| distance(p, &b) > 32);
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if content(p) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
         }
     }
-    if !img.pixels().any(|p| p[3] > 16) {
-        return false;
+    if x0 > x1 {
+        return None;
     }
-    // Fit the whole mark inside square cards, including wide wordmarks.
-    if w != h {
-        let side = w.max(h);
-        let mut square = image::RgbaImage::new(side, side);
-        image::imageops::replace(&mut square, img, ((side - w) / 2).into(), ((side - h) / 2).into());
-        *img = square;
+    let tile = match bg {
+        Some(b) => image::Rgba([b[0], b[1], b[2], 255]),
+        None => {
+            // dark marks go on a light tile, light and colorful ones on a dark one
+            let (mut sum, mut weight) = (0.0, 0.0);
+            for p in img.pixels().filter(|p| content(p)) {
+                let a = p[3] as f32 / 255.0;
+                sum += a * (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0;
+                weight += a;
+            }
+            if sum / weight < 0.35 { image::Rgba([216, 216, 210, 255]) } else { image::Rgba([24, 24, 28, 255]) }
+        }
+    };
+    let trimmed = image::imageops::crop_imm(img, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image();
+    let full = x0 == 0 && y0 == 0 && x1 + 1 == w && y1 + 1 == h;
+    Some(square_on(&trimmed, tile, if full { 0.0 } else { 0.06 }))
+}
+
+/// The background around a logo made see-through, from the edges in, so the same color inside the
+/// mark stays. Edge pixels, a blend of mark and background, keep the mark's part.
+fn knock_out(img: &image::RgbaImage, bg: image::Rgba<u8>) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut out = img.clone();
+    let mut seen = vec![false; (w * h) as usize];
+    let mut stack: Vec<(u32, u32)> = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])).collect();
+    while let Some((x, y)) = stack.pop() {
+        let i = (y * w + x) as usize;
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let p = img[(x, y)];
+        let d = (0..3).map(|c| p[c].abs_diff(bg[c])).max().unwrap() as f32;
+        if d > 96.0 {
+            continue;
+        }
+        let a = ((d - 24.0) / 72.0).clamp(0.0, 1.0);
+        let unmix = |c: usize| if a > 0.0 { ((p[c] as f32 - bg[c] as f32 * (1.0 - a)) / a).clamp(0.0, 255.0) as u8 } else { 0 };
+        out.put_pixel(x, y, image::Rgba([unmix(0), unmix(1), unmix(2), (a * p[3] as f32) as u8]));
+        // only the background itself carries the fill further
+        if d <= 24.0 {
+            stack.extend([(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)].into_iter().filter(|&(x, y)| x < w && y < h));
+        }
     }
-    true
+    out
+}
+
+/// Fingerprints of icons that stand for a website builder, not a station: WordPress (grey and blue), Wix.
+const GENERIC_ICONS: [([u64; 4], [u8; 3]); 3] = [
+    ([12683772675050960927, 2528825670038911375, 10246610758080660248, 17879268770345364581], [169, 168, 167]),
+    ([878210585991315456, 4304378824515918872, 2195575101992479668, 132124272], [96, 121, 237]),
+    ([18446744073709551615, 16141956611903848447, 18446700882444935171, 18446744073709551615], [230, 230, 230]),
+];
+
+/// A 16×16 fingerprint of an image's light and dark, and its average color, the same for any size of
+/// the same picture. See-through parts count as white, so a logo reads the same on any background.
+fn fingerprint(img: &image::RgbaImage) -> ([u64; 4], [u8; 3]) {
+    let small = image::imageops::resize(img, 16, 16, image::imageops::FilterType::Triangle);
+    let flat: Vec<[u32; 3]> = small.pixels().map(|p| std::array::from_fn(|c| p[c] as u32 * p[3] as u32 / 255 + (255 - p[3] as u32))).collect();
+    let lum: Vec<u32> = flat.iter().map(|c| c.iter().sum::<u32>() / 3).collect();
+    let mean = lum.iter().sum::<u32>() / 256;
+    let mut hash = [0u64; 4];
+    for (i, &l) in lum.iter().enumerate() {
+        if l > mean {
+            hash[i / 64] |= 1 << (i % 64);
+        }
+    }
+    (hash, std::array::from_fn(|c| (flat.iter().map(|p| p[c]).sum::<u32>() / 256) as u8))
+}
+
+fn generic_icon(img: &image::RgbaImage) -> bool {
+    let (hash, color) = fingerprint(img);
+    GENERIC_ICONS.iter().any(|(h, c)| {
+        let bits: u32 = (0..4).map(|i| (hash[i] ^ h[i]).count_ones()).sum();
+        bits <= 16 && (0..3).all(|i| color[i].abs_diff(c[i]) <= 12)
+    })
+}
+
+/// How much fine detail an image holds: the share of its pixels that change a lot when it is shrunk
+/// to a small thumbnail and blown back up. A tiny icon stretched to a big size has almost none.
+fn detail(img: &image::RgbaImage) -> f32 {
+    let (w, h) = img.dimensions();
+    let small = image::imageops::resize(img, 28, 28, image::imageops::FilterType::Triangle);
+    let back = image::imageops::resize(&small, w, h, image::imageops::FilterType::Triangle);
+    let changed = img
+        .pixels()
+        .zip(back.pixels())
+        .filter(|(a, b)| (0..4).any(|c| (a[c] as u32 * a[3] as u32 / 255).abs_diff(b[c] as u32 * b[3] as u32 / 255) > 48 || a[3].abs_diff(b[3]) > 48))
+        .count();
+    changed as f32 / (w * h) as f32
+}
+
+/// `img` centered on a square of `tile`, with `margin` (a fraction of its longer side) all round.
+fn square_on(img: &image::RgbaImage, tile: image::Rgba<u8>, margin: f32) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let long = w.max(h);
+    let side = long + 2 * (long as f32 * margin).ceil() as u32;
+    let mut out = image::RgbaImage::from_pixel(side, side, tile);
+    image::imageops::overlay(&mut out, img, ((side - w) / 2).into(), ((side - h) / 2).into());
+    out
 }
 
 /// Disk cache first, then the network; the decoded, resized image is cached as PNG.
@@ -227,14 +345,37 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
     if let Ok(img) = image::open(&file) {
-        if let Ok(url) = std::fs::read_to_string(&url_file) {
-            LOGO_URLS.lock().unwrap().insert(t.key(), url);
+        let img = img.to_rgba8();
+        // a station logo cached before it had to fill its tile (a tiny icon): look again, once
+        if !t.is_radio() || fit_logo(&img).is_some() {
+            if let Ok(url) = std::fs::read_to_string(&url_file) {
+                LOGO_URLS.lock().unwrap().insert(t.key(), url);
+            }
+            return Some(img);
         }
-        return Some(img.to_rgba8());
+        let _ = std::fs::remove_file(&file);
     }
-    let (bytes, keep) = fetch(t, size)?;
+    // a station without a usable logo is remembered for a day, instead of searching for one on every launch
+    let none_file = file.with_extension("nologo");
+    INTERRUPTED.with(|i| i.set(false));
+    let tried = std::fs::metadata(&none_file).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < 86_400));
+    if tried {
+        return None;
+    }
+    let Some((bytes, keep)) = fetch(t, size) else {
+        if t.is_radio() && !INTERRUPTED.with(|i| i.get()) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&none_file, b"");
+        }
+        return None;
+    };
     let img = crop_letterbox(image::load_from_memory(&bytes).ok()?);
     let img = if img.width().max(img.height()) > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img }.to_rgba8();
+    if t.is_radio() && fit_logo(&img).is_none() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&none_file, b"");
+        return None;
+    }
     // a stand-in (a site icon because the real logo didn't load) is not cached: retry next launch
     if keep {
         let _ = std::fs::create_dir_all(&dir);
@@ -257,6 +398,12 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
         image::guess_format(&v).is_ok().then_some(v)
     };
     let real = |b: Vec<u8>| (b, true);
+    // a picture that isn't a song's own, such as an artist's photo
+    if !t.is_radio()
+        && let Some(url) = t.art.as_deref().filter(|a| a.starts_with("https://"))
+    {
+        return get(url).map(real);
+    }
     match &t.source {
         Source::YouTube(id) if size > THUMB => {
             get(&format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg")).or_else(|| get(&format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))).map(real)
@@ -312,11 +459,28 @@ fn laut_fm_logo(stream: &str) -> Option<String> {
 /// Bytes of a URL and whether they are an image (otherwise: a web page, or an error page).
 fn fetch_raw(url: &str) -> Option<(Vec<u8>, bool)> {
     // some logo servers are slow but fine; give them time before falling back
-    let resp = ureq::get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call().ok()?;
+    let resp = match ureq::get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Transport(e)) if e.kind() == ureq::ErrorKind::Io => return interrupted(),
+        Err(_) => return None,
+    };
     let mut v = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), 8 << 20), &mut v).ok()?;
+    if std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), 8 << 20), &mut v).is_err() {
+        return interrupted();
+    }
     let image = image::guess_format(&v).is_ok();
     Some((v, image))
+}
+
+thread_local! {
+    /// A logo search on this worker was cut short (a timeout, a dropped connection): finding nothing then
+    /// doesn't mean the station has no logo.
+    static INTERRUPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn interrupted<T>() -> Option<T> {
+    INTERRUPTED.with(|i| i.set(true));
+    None
 }
 
 /// Big enough to show as a cover rather than a small icon on a tile.
@@ -333,7 +497,7 @@ pub fn logo_url(t: &Track) -> Option<String> {
 }
 
 /// A station's logo, best first: the listed logo, then one found on the station's website,
-/// then any small real icon, and only then Google's favicon for the site (not cached).
+/// then any small real icon, and only then Google's favicon for the site.
 fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
     let found = |bytes: Vec<u8>, url: &str, keep: bool| {
         LOGO_URLS.lock().unwrap().insert(t.key(), url.to_string());
@@ -375,6 +539,14 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
             }
         }
     }
+    // the same station listed elsewhere often has the logo its own entry lacks
+    for c in listed_elsewhere(&t.title) {
+        if let Some((bytes, true)) = fetch_raw(&c)
+            && let Some(logo) = keep(bytes, &c)
+        {
+            return Some(logo);
+        }
+    }
     if let Some((bytes, url)) = small {
         return found(bytes, &url, true); // the station's own, just small
     }
@@ -399,7 +571,38 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
         return None;
     }
     let icon = format!("{GOOGLE_ICONS}{host}&sz=128");
-    fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(b, &icon, false))
+    fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(b, &icon, true))
+}
+
+/// Logos other directories list for a station of exactly this name: radio-browser's other entries
+/// for it, then TuneIn's (its large square version first).
+fn listed_elsewhere(name: &str) -> Vec<String> {
+    let want = same_name(name);
+    if want.len() < 3 {
+        return vec![];
+    }
+    let get = |req: ureq::Request| -> Option<serde_json::Value> { req.timeout(std::time::Duration::from_secs(6)).call().ok()?.into_json().ok() };
+    let mut out: Vec<String> = vec![];
+    let rb = ureq::get("https://de1.api.radio-browser.info/json/stations/search").query("name", name).query("nameExact", "true").query("limit", "20");
+    if let Some(list) = get(rb.set("User-Agent", "sonavelt/0.1")).and_then(|v| v.as_array().cloned()) {
+        out.extend(list.iter().filter_map(|s| s["favicon"].as_str()).filter(|f| f.starts_with("http")).map(str::to_string));
+    }
+    let tunein = ureq::get("https://opml.radiotime.com/Search.ashx").query("query", name).query("render", "json");
+    if let Some(list) = get(tunein).and_then(|v| v["body"].as_array().cloned()) {
+        for s in list.iter().filter(|s| s["item"] == "station" && s["text"].as_str().is_some_and(|n| same_name(n) == want)) {
+            if let Some(img) = s["image"].as_str() {
+                out.extend([img.replace("logoq.", "logog."), img.to_string()]);
+            }
+        }
+    }
+    out.retain(|u| !social(u));
+    out.dedup();
+    out
+}
+
+/// A station name with only its letters and digits, lowercased: "Radio 1 (UK)" and "RADIO 1 UK" match.
+fn same_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 /// Logo URLs a web page offers, best first: apple-touch-icons (largest first), icons of 96 px
@@ -520,6 +723,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_logo_on_white_comes_off_it() {
+        // an orange disc with a white middle, on white
+        let mut img = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let d = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+            if (10.0..26.0).contains(&d) {
+                *p = image::Rgba([250, 140, 20, 255]);
+            }
+        }
+        let cut = knock_out(&img, image::Rgba([255, 255, 255, 255]));
+        assert_eq!(cut[(0, 0)][3], 0);
+        assert_eq!(cut[(32, 32)], image::Rgba([255, 255, 255, 255]), "white inside the mark stays");
+        assert_eq!(cut[(32, 12)][3], 255);
+        // and it sits on a dark tile, not a white one
+        let fitted = fit_logo(&img).unwrap();
+        assert!(fitted[(0, 0)][0] < 60);
+    }
+
+    #[test]
     fn see_through_margins_are_trimmed() {
         let mut img = image::RgbaImage::from_pixel(10, 8, image::Rgba([0, 0, 0, 0]));
         for x in 3..7 {
@@ -543,49 +765,129 @@ mod tests {
         assert!(see_through(&trim_clear(ring)) > 0.12);
     }
 
+    /// A contact sheet of station logos as the app shows them, to check them one by one:
+    /// `SONAVELT_SHEET=/tmp/logos.png cargo test -- --ignored logo_sheet --nocapture`.
+    /// Takes the top stations, a few genres and your own saved stations; prints each tile's number and name.
     #[test]
-    fn only_edge_connected_white_is_removed() {
-        let mut img = image::RgbaImage::from_pixel(7, 7, image::Rgba([250, 251, 249, 255]));
-        for (x, y) in [(2, 3), (4, 3), (3, 2), (3, 4)] {
-            img.put_pixel(x, y, image::Rgba([10, 22, 30, 255]));
+    #[ignore]
+    fn logo_sheet() {
+        let out = std::env::var("SONAVELT_SHEET").expect("set SONAVELT_SHEET to the PNG to write");
+        let lib = crate::library::Library::load();
+        let mut stations: Vec<Track> = lib.favorites.iter().chain(&lib.recent).filter(|t| t.is_radio()).cloned().collect();
+        for (q, tag) in [("", false), ("pop", true), ("rock", true), ("jazz", true), ("house", true), ("news", true)] {
+            stations.extend(crate::sources::radio_search(q, tag).unwrap_or_default());
         }
-        assert!(clean_logo(&mut img));
-        assert_eq!(img[(1, 1)][3], 0);
-        assert_eq!(img[(3, 3)][3], 255);
-        assert_eq!(img[(2, 3)][3], 255);
-        let mut blank = image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4]));
-        assert!(!clean_logo(&mut blank));
+        let mut seen = std::collections::HashSet::new();
+        stations.retain(|t| seen.insert(t.key()));
+        let tiles: Vec<(String, Option<image::RgbaImage>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = stations
+                .chunks(stations.len().div_ceil(12).max(1))
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|t| {
+                                let raw = load(&t.key(), t, THUMB);
+                                let size = raw.as_ref().map_or(String::new(), |i| format!("{}×{}", i.width(), i.height()));
+                                (format!("{} {size}", t.title), raw.and_then(|i| fit_logo(&i)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        let (cell, cols) = (112u32, 12u32);
+        let rows = (tiles.len() as u32).div_ceil(cols);
+        let mut sheet = image::RgbaImage::from_pixel(cols * cell, rows * cell, image::Rgba([9, 9, 11, 255]));
+        for (i, (name, img)) in tiles.iter().enumerate() {
+            let (x, y) = ((i as u32 % cols) * cell + 8, (i as u32 / cols) * cell + 8);
+            match img {
+                Some(img) => {
+                    let small = image::imageops::resize(img, cell - 16, cell - 16, image::imageops::FilterType::Triangle);
+                    image::imageops::overlay(&mut sheet, &small, x.into(), y.into());
+                    println!("{i:3} {name}");
+                }
+                None => println!("{i:3} {name}  (no logo)"),
+            }
+        }
+        sheet.save(&out).unwrap();
     }
 
     #[test]
-    fn rounded_white_tiles_and_translucent_corners() {
-        for matte in [image::Rgba([255; 4]), image::Rgba([255, 204, 0, 220])] {
-            let mut img = image::RgbaImage::from_pixel(7, 7, matte);
-            if matte[0] == matte[1] {
-                for (x, y) in [(0, 0), (6, 0), (0, 6), (6, 6)] {
-                    img[(x, y)] = image::Rgba([0; 4]);
+    fn logos_on_a_plain_background_are_trimmed_and_fill_the_tile() {
+        // a colored paper is the station's own: kept (a white one comes off, see below)
+        let paper = image::Rgba([250, 214, 90, 255]);
+        let ink = image::Rgba([10, 22, 30, 255]);
+        let mut img = image::RgbaImage::from_pixel(120, 120, paper);
+        for x in 40..80 {
+            for y in 40..80 {
+                img.put_pixel(x, y, if (x / 4 + y / 4) % 2 == 0 { ink } else { image::Rgba([200, 30, 60, 255]) });
+            }
+        }
+        let out = fit_logo(&img).unwrap();
+        // the 40 px mark now takes all but a thin margin of the tile, on its own paper color
+        assert_eq!(out.dimensions(), (46, 46));
+        assert_eq!(out[(0, 0)], paper);
+        assert_eq!(out[(3, 3)], ink);
+        assert!(fit_logo(&image::RgbaImage::from_pixel(64, 64, paper)).is_none());
+    }
+
+    #[test]
+    fn wide_logos_keep_both_ends() {
+        let mut img = image::RgbaImage::from_pixel(160, 80, image::Rgba([229, 236, 242, 255]));
+        let ink = image::Rgba([20, 114, 107, 255]);
+        for x in 10..150 {
+            for y in 30..50 {
+                img[(x, y)] = if (x / 3) % 2 == 0 { ink } else { image::Rgba([240, 200, 0, 255]) };
+            }
+        }
+        let out = fit_logo(&img).unwrap();
+        assert_eq!(out.width(), out.height());
+        let row = out.height() / 2;
+        // 140 px of mark with a 9 px margin each side: both ends survive; the near-white paper gave way to a
+        // dark tile, which suits a bright mark
+        let tile = image::Rgba([24, 24, 28, 255]);
+        assert_eq!(out.width(), 158);
+        assert_eq!(out[(8, row)], tile);
+        assert_ne!(out[(9, row)], tile);
+        assert_ne!(out[(out.width() - 10, row)], tile);
+        assert_eq!(out[(out.width() - 9, row)], tile);
+    }
+
+    #[test]
+    fn see_through_logos_get_a_tile_that_suits_them() {
+        let mark = |c: [u8; 3]| {
+            let mut img = image::RgbaImage::new(80, 80);
+            for x in 20..60 {
+                for y in 20..60 {
+                    if (x / 4 + y / 4) % 2 == 0 {
+                        img.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 255]));
+                    }
                 }
             }
-            img[(3, 3)] = image::Rgba([10, 40, 120, 255]);
-            assert!(clean_logo(&mut img));
-            assert_eq!(img[(3, 0)][3], 0);
-            assert_eq!(img[(3, 3)][3], 255);
-        }
+            fit_logo(&img).unwrap()[(0, 0)]
+        };
+        assert!(mark([0, 0, 0])[0] > 200, "a black mark sits on a light tile");
+        assert!(mark([255, 255, 255])[0] < 60, "a white mark sits on a dark tile");
+        assert_eq!(mark([0, 0, 0])[3], 255);
     }
 
     #[test]
-    fn wide_logos_keep_both_ends_and_lose_flat_mattes() {
-        let mut img = image::RgbaImage::from_pixel(8, 4, image::Rgba([229, 236, 242, 255]));
-        let ink = image::Rgba([20, 114, 107, 255]);
-        for x in 0..8 {
-            img[(x, 2)] = ink;
-        }
-        assert!(clean_logo(&mut img));
-        assert_eq!(img.dimensions(), (8, 8));
-        assert_eq!(img[(0, 4)], ink);
-        assert_eq!(img[(7, 4)], ink);
-        assert_eq!(img[(1, 3)][3], 0);
-        assert_eq!(img[(0, 0)][3], 0);
+    fn pictures_to_the_edge_stay_as_they_are() {
+        let busy = |x: u32, y: u32| image::Rgba([((x * 37 + y * 91) % 256) as u8, ((x * 11) % 256) as u8, ((y * 53) % 256) as u8, 255]);
+        let photo = image::RgbaImage::from_fn(64, 64, busy);
+        assert_eq!(fit_logo(&photo).unwrap(), photo);
+        let wide = image::RgbaImage::from_fn(128, 64, busy);
+        assert_eq!(fit_logo(&wide).unwrap().dimensions(), (128, 128));
+    }
+
+    #[test]
+    fn tiny_and_smudged_icons_are_left_out() {
+        let tiny = image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba([(x * 8) as u8, (y * 8) as u8, 0, 255]));
+        assert!(fit_logo(&tiny).is_none());
+        let smudge = image::RgbaImage::from_fn(128, 128, |x, y| image::Rgba([x as u8, y as u8, 120, 255]));
+        assert!(fit_logo(&smudge).is_none());
     }
 
     #[test]
@@ -643,6 +945,12 @@ mod tests {
     fn cover_uv_crops_wide_image_to_square() {
         let uv = cover_uv(16.0 / 9.0, Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(100.0, 100.0)));
         assert!((uv.width() - 9.0 / 16.0).abs() < 1e-4 && uv.height() == 1.0);
+    }
+
+    #[test]
+    fn station_names_match_without_punctuation_or_case() {
+        assert_eq!(same_name("Radio 1 (UK)"), same_name("RADIO 1 UK"));
+        assert_ne!(same_name(".977 80s"), same_name("UpBeat Radio 977"));
     }
 
     #[test]

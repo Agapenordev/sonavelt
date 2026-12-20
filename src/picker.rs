@@ -1,0 +1,91 @@
+//! The desktop's own "open file" dialog: the XDG portal on Linux, the common dialog on Windows.
+
+use std::path::PathBuf;
+
+/// Ask for a picture. None when cancelled or when there is no dialog to ask with.
+/// Blocks until the dialog closes: call it from a worker thread.
+pub fn image() -> Option<PathBuf> {
+    imp::image()
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    pub fn image() -> Option<PathBuf> {
+        let conn = zbus::blocking::Connection::session().ok()?;
+        let token = format!("sonavelt{}", std::process::id());
+        let sender = conn.unique_name()?.trim_start_matches(':').replace('.', "_");
+        let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+        let request = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", path, "org.freedesktop.portal.Request").ok()?;
+        // listen before asking, or an answer that comes quickly is missed
+        let mut answers = request.receive_signal("Response").ok()?;
+        let chooser =
+            zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")
+                .ok()?;
+        let filter = ("Pictures", vec![(0u32, "*.png"), (0, "*.jpg"), (0, "*.jpeg"), (0, "*.webp")]);
+        let mut options: HashMap<&str, Value> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        options.insert("filters", Value::from(vec![filter.clone()]));
+        options.insert("current_filter", Value::from(filter));
+        let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Choose a profile picture", options)).ok()?;
+        let answer = answers.next()?;
+        let (code, results): (u32, HashMap<String, OwnedValue>) = answer.body().deserialize().ok()?;
+        if code != 0 {
+            return None; // cancelled
+        }
+        let uris: Vec<String> = results.get("uris")?.try_clone().ok()?.try_into().ok()?;
+        uris.first().and_then(|u| super::file_path(u))
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::path::PathBuf;
+
+    pub fn image() -> Option<PathBuf> {
+        const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Choose a profile picture'; $d.Filter = 'Pictures|*.png;*.jpg;*.jpeg;*.webp'; \
+            if ($d.ShowDialog() -eq 'OK') { $d.FileName }";
+        let out = crate::sources::tool("powershell").args(["-NoProfile", "-STA", "-Command", SCRIPT]).output().ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+mod imp {
+    pub fn image() -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// The path in a `file://` address, with its %-escapes decoded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn file_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let mut it = rest.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex = [it.next()?, it.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    Some(PathBuf::from(String::from_utf8(bytes).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_addresses_become_paths() {
+        assert_eq!(file_path("file:///home/me/My%20Pictures/caf%C3%A9.png"), Some(PathBuf::from("/home/me/My Pictures/café.png")));
+        assert_eq!(file_path("https://example.com/a.png"), None);
+    }
+}

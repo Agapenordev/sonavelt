@@ -3,6 +3,7 @@
 
 use crate::library::{Source, Track};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
@@ -42,7 +43,7 @@ pub fn scan_folder(dir: &str) -> Vec<Track> {
                 Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
                 None => (parent_name(e.path()), stem),
             };
-            let mut duration = None;
+            let (mut duration, mut album) = (None, None);
             if let Ok(file) = lofty::read_from_path(e.path()) {
                 use lofty::prelude::*;
                 duration = Some(file.properties().duration().as_secs_f64()).filter(|d| *d > 0.0);
@@ -50,17 +51,20 @@ pub fn scan_folder(dir: &str) -> Vec<Track> {
                     let clean = |v: Option<std::borrow::Cow<str>>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
                     title = clean(tag.title()).unwrap_or(title);
                     artist = clean(tag.artist()).unwrap_or(artist);
+                    album = clean(tag.album());
                 }
             }
-            Track { title, artist, source: Source::Local(e.path().to_path_buf()), duration, art: None }
+            Track { title, artist, source: Source::Local(e.path().to_path_buf()), duration, art: None, album }
         })
         .collect();
     v.sort_by(|a, b| (&a.artist, &a.title).cmp(&(&b.artist, &b.title)));
     v
 }
 
+/// The folder's name, unless it is no name at all ("2026-11-25", "01").
 fn parent_name(p: &Path) -> String {
-    p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    let name = p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if name.chars().any(char::is_alphabetic) { name } else { String::new() }
 }
 
 fn shellexpand(dir: &str) -> String {
@@ -74,6 +78,430 @@ fn shellexpand(dir: &str) -> String {
 pub fn youtube_search(query: &str, n: usize) -> Result<Vec<Track>, String> {
     let target = if query.starts_with("http") { query.to_string() } else { format!("ytsearch{n}:{query}") };
     yt_flat(&[&target])
+}
+
+/// A song to find on YouTube: title, artist and length in seconds when known.
+pub type Wanted = (String, String, Option<f64>);
+
+/// The kind ("playlist" or "album") and id of an open.spotify.com link.
+pub fn spotify_link(url: &str) -> Option<(&str, &str)> {
+    let rest = url.trim().split("open.spotify.com/").nth(1)?;
+    // localized links: open.spotify.com/intl-de/playlist/…
+    let rest = if rest.starts_with("intl-") { rest.split_once('/')?.1 } else { rest };
+    let (kind, rest) = rest.split_once('/')?;
+    let id = rest.split(['?', '/', '#']).next().filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))?;
+    matches!(kind, "playlist" | "album").then_some((kind, id))
+}
+
+/// A public Spotify playlist or album: its name, whether it is an album, and its songs.
+/// Read from Spotify's embed page, which needs no login (and lists up to 100 songs).
+/// A Spotify playlist or album, read from its public page.
+pub struct SpotifyList {
+    pub name: String,
+    pub album: bool,
+    pub songs: Vec<Wanted>,
+    /// The playlist's own picture
+    pub cover: Option<String>,
+}
+
+pub fn spotify_list(url: &str) -> Result<SpotifyList, String> {
+    let (kind, id) = spotify_link(url).ok_or("Not a Spotify playlist or album link")?;
+    let html = ureq::get(&format!("https://open.spotify.com/embed/{kind}/{id}"))
+        .set("User-Agent", PLAYER_UA)
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|_| "Couldn't reach Spotify")?
+        .into_string()
+        .map_err(|_| "Couldn't read Spotify's page")?;
+    let (name, songs, cover) = spotify_embed(&html).ok_or("Couldn't read that playlist. Is it public?")?;
+    Ok(SpotifyList { name, album: kind == "album", songs, cover })
+}
+
+fn spotify_embed(html: &str) -> Option<(String, Vec<Wanted>, Option<String>)> {
+    let json = html.split(r#"<script id="__NEXT_DATA__" type="application/json">"#).nth(1)?.split("</script>").next()?;
+    let data: Value = serde_json::from_str(json).ok()?;
+    let entity = &data["props"]["pageProps"]["state"]["data"]["entity"];
+    let name = entity["name"].as_str().or(entity["title"].as_str())?.trim().to_string();
+    let songs: Vec<Wanted> = entity["trackList"]
+        .as_array()?
+        .iter()
+        .filter_map(|t| {
+            let title = t["title"].as_str()?.trim().to_string();
+            let artist = t["subtitle"].as_str().unwrap_or("").replace('\u{a0}', " ").trim().to_string();
+            (!title.is_empty()).then(|| (title, artist, t["duration"].as_f64().map(|ms| ms / 1000.0)))
+        })
+        .collect();
+    // the largest of the sizes offered; the embed often gives one without a size
+    let cover = entity["coverArt"]["sources"]
+        .as_array()
+        .and_then(|s| s.iter().max_by_key(|c| c["width"].as_u64().unwrap_or(0)))
+        .and_then(|c| c["url"].as_str())
+        .filter(|u| u.starts_with("https://"))
+        .map(str::to_string);
+    (!songs.is_empty()).then_some((name, songs, cover))
+}
+
+/// Each wanted song's best YouTube match, in order, a few searches at a time; songs not found are left out.
+/// `done` counts the songs looked up so far, for showing progress.
+pub fn find_on_youtube(wanted: Vec<Wanted>, done: &std::sync::atomic::AtomicUsize) -> Vec<Track> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let found: Vec<std::sync::Mutex<Option<Track>>> = wanted.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some((title, artist, secs)) = wanted.get(i) else { return };
+                    let results = youtube_search(format!("{artist} {title}").trim(), 3);
+                    done.fetch_add(1, Relaxed);
+                    if let Some(mut t) = results.ok().and_then(|r| best_match(r, *secs)) {
+                        t.duration = t.duration.or(*secs);
+                        *found[i].lock().unwrap() = Some(t);
+                    }
+                }
+            });
+        }
+    });
+    found.into_iter().filter_map(|m| m.into_inner().unwrap()).collect()
+}
+
+/// The upload closest in length to the song (within 15 s) is the song itself, not a live take or an
+/// extended mix; without a length to compare, the first result.
+fn best_match(results: Vec<Track>, secs: Option<f64>) -> Option<Track> {
+    let off = |t: &Track| match (t.duration, secs) {
+        (Some(d), Some(want)) => (d - want).abs(),
+        _ => f64::INFINITY,
+    };
+    let close = results.iter().filter(|t| off(t) <= 15.0).min_by(|a, b| off(a).total_cmp(&off(b))).cloned();
+    close.or_else(|| results.into_iter().next())
+}
+
+/// A release by one of the artists you play: from Deezer's catalog, with its songs from YouTube
+/// Music once it's opened.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct AlbumPick {
+    pub title: String,
+    pub artist: String,
+    pub tracks: Vec<Track>,
+    /// "Album", "EP" or "Single"
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub year: String,
+}
+
+/// Albums for you: the best-known releases of each of these artists, from Deezer, one request per
+/// artist, all at once. Kept for a day in the cache folder, as long as the artists are the same.
+pub fn albums_for(artists: Vec<String>) -> Vec<AlbumPick> {
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("albums-v3.json");
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Saved {
+        artists: Vec<String>,
+        albums: Vec<AlbumPick>,
+    }
+    let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < 86_400));
+    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
+    if let Some(saved) = &saved
+        && fresh
+        && saved.artists == artists
+    {
+        return saved.albums.clone();
+    }
+    let known: Vec<ArtistInfo> = artist_photos(artists.clone()).into_iter().filter_map(|(_, a)| a).collect();
+    let found: Vec<(usize, usize, AlbumPick)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = known
+            .iter()
+            .map(|a| {
+                s.spawn(move || {
+                    let url = format!("https://api.deezer.com/artist/{}/albums", a.id);
+                    let body: Option<Value> =
+                        ureq::get(&url).query("limit", "100").timeout(std::time::Duration::from_secs(10)).call().ok().and_then(|r| r.into_json().ok());
+                    body.map(|b| releases_from(&b, &a.name, 10)).unwrap_or_default()
+                })
+            })
+            .collect();
+        jobs.into_iter().enumerate().flat_map(|(who, j)| j.join().unwrap_or_default().into_iter().enumerate().map(move |(n, a)| (who, n, a))).collect()
+    });
+    let albums = mix_artists(found);
+    if albums.is_empty() {
+        return saved.map(|s| s.albums).unwrap_or_default();
+    }
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    let _ = std::fs::write(&file, serde_json::to_vec(&Saved { artists, albums: albums.clone() }).unwrap_or_default());
+    albums
+}
+
+/// An artist's `n` best-known albums, EPs and singles from a Deezer artist/albums page; editions
+/// of one release count once, compilations not at all.
+fn releases_from(body: &Value, artist: &str, n: usize) -> Vec<AlbumPick> {
+    let mut all: Vec<(u64, AlbumPick)> = body["data"]
+        .as_array()
+        .map(|d| {
+            d.iter()
+                .filter_map(|r| {
+                    let kind = match r["record_type"].as_str()? {
+                        "album" => "Album",
+                        "ep" => "EP",
+                        "single" => "Single",
+                        _ => return None,
+                    };
+                    let pick = AlbumPick {
+                        title: without_edition(r["title"].as_str()?),
+                        artist: artist.to_string(),
+                        tracks: vec![],
+                        kind: kind.into(),
+                        cover: r["cover_xl"].as_str().filter(|c| c.starts_with("https://")).map(str::to_string),
+                        year: r["release_date"].as_str().unwrap_or_default().chars().take(4).collect(),
+                    };
+                    Some((r["fans"].as_u64().unwrap_or(0), pick))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut picks: Vec<AlbumPick> = vec![];
+    for (_, a) in all {
+        if picks.len() < n && !picks.iter().any(|b| b.title.eq_ignore_ascii_case(&a.title)) {
+            picks.push(a);
+        }
+    }
+    picks
+}
+
+/// "Born This Way (International Special Edition Version)" is Born This Way.
+fn without_edition(title: &str) -> String {
+    let mut t = title.trim();
+    while let Some(open) = t.strip_suffix(')').and_then(|r| r.rfind('(')).or_else(|| t.strip_suffix(']').and_then(|r| r.rfind('[')))
+        && open > 0
+    {
+        t = t[..open].trim_end();
+    }
+    t.to_string()
+}
+
+/// The songs of a release, from the YouTube Music album of that name. Kept in the cache folder.
+pub fn album_tracks(artist: &str, title: &str) -> Vec<Track> {
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("album-songs.json");
+    let mut saved: HashMap<String, Vec<Track>> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let key = format!("{}/{}", crate::library::artist_key(artist), title.to_lowercase());
+    if let Some(tracks) = saved.get(&key) {
+        return tracks.clone();
+    }
+    let tracks = youtube_album(artist, title);
+    if !tracks.is_empty() {
+        saved.insert(key, tracks.clone());
+        let _ = std::fs::write(&file, serde_json::to_vec(&saved).unwrap_or_default());
+    }
+    tracks
+}
+
+fn youtube_album(artist: &str, title: &str) -> Vec<Track> {
+    let urls = album_urls(&format!("{artist} {title}"), 3);
+    let pages: Vec<AlbumPick> = std::thread::scope(|s| {
+        let jobs: Vec<_> = urls.iter().map(|u| s.spawn(move || album_page(u, artist))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+    });
+    let Some(album) = closest_album(pages, title) else { return vec![] };
+    album.tracks.into_iter().map(|t| Track { album: Some(title.to_string()), ..t }).collect()
+}
+
+/// The album of exactly that name, else one whose name holds it ("Harlequin (Deluxe)"), else none:
+/// another album of theirs would play the wrong songs.
+fn closest_album(pages: Vec<AlbumPick>, title: &str) -> Option<AlbumPick> {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = plain(title);
+    let (exact, rest): (Vec<_>, Vec<_>) = pages.into_iter().partition(|a| plain(&a.title) == want);
+    exact.into_iter().next().or_else(|| rest.into_iter().find(|a| !want.is_empty() && plain(&a.title).contains(&want)))
+}
+
+/// Each artist's best match, then each one's second, and so on, so every artist shows near the top;
+/// the same title only once.
+fn mix_artists(mut found: Vec<(usize, usize, AlbumPick)>) -> Vec<AlbumPick> {
+    found.sort_by_key(|(who, order, _)| (*who, *order));
+    let mut rank: HashMap<usize, usize> = HashMap::new();
+    let mut ranked: Vec<(usize, usize, AlbumPick)> = found
+        .into_iter()
+        .map(|(who, _, a)| {
+            let r = rank.entry(who).or_default();
+            *r += 1;
+            (*r, who, a)
+        })
+        .collect();
+    ranked.sort_by_key(|(r, who, _)| (*r, *who));
+    let mut albums: Vec<AlbumPick> = vec![];
+    for (_, _, a) in ranked {
+        if !albums.iter().any(|b| b.title.eq_ignore_ascii_case(&a.title)) {
+            albums.push(a);
+        }
+    }
+    albums
+}
+
+/// The first `n` releases YouTube Music finds for `artist`.
+fn album_urls(artist: &str, n: usize) -> Vec<String> {
+    let Ok(mut search) = youtube_command() else { return vec![] };
+    let q: String = artist.split_whitespace().collect::<Vec<_>>().join("+");
+    let Ok(out) =
+        search.args(["--flat-playlist", "-j", "--no-warnings", "-I", &format!("1:{n}")]).arg(format!("https://music.youtube.com/search?q={q}#albums")).output()
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["url"].as_str().map(str::to_string)).collect()
+}
+
+fn album_page(url: &str, artist: &str) -> Option<AlbumPick> {
+    let out = youtube_command().ok()?.args(["--flat-playlist", "-J", "--no-warnings"]).arg(url).output().ok()?;
+    let page: Value = serde_json::from_slice(&out.stdout).ok()?;
+    album_from(&page, artist)
+}
+
+fn album_from(page: &Value, artist: &str) -> Option<AlbumPick> {
+    let full = page["title"].as_str()?;
+    let (title, ep) = match full.strip_prefix("EP - ") {
+        Some(t) => (t, true),
+        None => (full.strip_prefix("Album - ").or_else(|| full.strip_prefix("Single - "))?, false),
+    };
+    let title = title.trim().to_string();
+    let tracks: Vec<Track> = page["entries"]
+        .as_array()?
+        .iter()
+        .filter_map(|e| {
+            Some(Track {
+                title: crate::library::plain_text(e["title"].as_str()?),
+                artist: e["channel"].as_str().unwrap_or(artist).to_string(),
+                source: Source::YouTube(e["id"].as_str()?.to_string()),
+                duration: e["duration"].as_f64(),
+                art: None,
+                album: Some(title.clone()),
+            })
+        })
+        .collect();
+    // a search can turn up a namesake: keep albums that are really this artist's
+    let theirs = tracks.iter().any(|t| crate::library::artist_key(&t.artist) == crate::library::artist_key(artist));
+    if tracks.is_empty() || !theirs {
+        return None;
+    }
+    // YouTube Music calls singles albums too: tell them apart by size
+    let kind = match tracks.len() {
+        _ if ep || title.contains(" EP") => "EP",
+        1..=3 => "Single",
+        4..=6 => "EP",
+        _ => "Album",
+    };
+    Some(AlbumPick { artist: tracks[0].artist.trim_end_matches(" - Topic").to_string(), title, tracks, kind: kind.into(), cover: None, year: String::new() })
+}
+
+/// An artist as Deezer's public catalog knows them: the name as they write it and a photo.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ArtistInfo {
+    pub name: String,
+    pub photo: String,
+    pub id: u64,
+    pub fans: u64,
+}
+
+/// None for a name that isn't a known artist (a channel, an uploader).
+pub type ArtistPhoto = Option<ArtistInfo>;
+
+/// Photos for these artists, by `artist_key`. Kept in the cache folder; a failed lookup is
+/// tried again next time, an artist Deezer doesn't know isn't.
+pub fn artist_photos(names: Vec<String>) -> Vec<(String, ArtistPhoto)> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("artists-v2.json");
+    let mut saved: HashMap<String, ArtistPhoto> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let missing: Vec<&String> = names.iter().filter(|n| !saved.contains_key(&crate::library::artist_key(n))).collect();
+    let next = AtomicUsize::new(0);
+    let found: Vec<(String, ArtistPhoto)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut got = vec![];
+                    while let Some(name) = missing.get(next.fetch_add(1, Relaxed)) {
+                        if let Ok(photo) = deezer_artist(name) {
+                            got.push((crate::library::artist_key(name), photo));
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    if !found.is_empty() {
+        saved.extend(found);
+        let _ = std::fs::create_dir_all(file.parent().unwrap());
+        let _ = std::fs::write(&file, serde_json::to_vec(&saved).unwrap_or_default());
+    }
+    names.iter().filter_map(|n| saved.get_key_value(&crate::library::artist_key(n)).map(|(k, v)| (k.clone(), v.clone()))).collect()
+}
+
+fn deezer_artist(name: &str) -> Result<ArtistPhoto, ()> {
+    let body: Value = ureq::get("https://api.deezer.com/search/artist")
+        .query("q", name)
+        .query("limit", "5")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|_| ())?
+        .into_json()
+        .map_err(|_| ())?;
+    Ok(artist_match(&body, name))
+}
+
+/// The best-known artist of exactly that name with a real photo; a stranger with the same name
+/// and a handful of fans would put the wrong face on the page.
+fn artist_match(body: &Value, name: &str) -> ArtistPhoto {
+    let same = |a: &str| a.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    body["data"].as_array()?.iter().filter_map(artist_info).filter(|a| same(&a.name) == same(name) && a.fans >= 1000).max_by_key(|a| a.fans)
+}
+
+fn artist_info(a: &Value) -> Option<ArtistInfo> {
+    let photo = a["picture_xl"].as_str()?;
+    // artists without a photo get Deezer's grey silhouette, whose address has no image id
+    if photo.contains("/artist//") {
+        return None;
+    }
+    Some(ArtistInfo { name: a["name"].as_str()?.to_string(), photo: photo.to_string(), id: a["id"].as_u64()?, fans: a["nb_fan"].as_u64().unwrap_or(0) })
+}
+
+/// Artists like yours, each with the one of yours that led to it: first those several of yours
+/// lead to, then the best known. `yours` is (Deezer id, name), most played first.
+pub fn related_artists(yours: Vec<(u64, String)>) -> Vec<(ArtistInfo, String)> {
+    let lists: Vec<Vec<ArtistInfo>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = yours
+            .iter()
+            .take(12)
+            .map(|(id, _)| {
+                s.spawn(move || {
+                    let url = format!("https://api.deezer.com/artist/{id}/related");
+                    let body: Option<Value> =
+                        ureq::get(&url).query("limit", "12").timeout(std::time::Duration::from_secs(10)).call().ok().and_then(|r| r.into_json().ok());
+                    body.and_then(|b| b["data"].as_array().map(|d| d.iter().filter_map(artist_info).collect())).unwrap_or_default()
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    rank_related(lists, &yours)
+}
+
+fn rank_related(lists: Vec<Vec<ArtistInfo>>, yours: &[(u64, String)]) -> Vec<(ArtistInfo, String)> {
+    let mut tally: Vec<(ArtistInfo, String, usize)> = vec![];
+    for (list, (_, because)) in lists.into_iter().zip(yours) {
+        for a in list {
+            if yours.iter().any(|(id, _)| *id == a.id) {
+                continue;
+            }
+            match tally.iter_mut().find(|t| t.0.id == a.id) {
+                Some(t) => t.2 += 1,
+                None => tally.push((a, because.clone(), 1)),
+            }
+        }
+    }
+    tally.sort_by(|a, b| b.2.cmp(&a.2).then(b.0.fans.cmp(&a.0.fans)));
+    tally.into_iter().take(24).map(|(a, because, _)| (a, because)).collect()
 }
 
 /// A YouTube playlist's title, for saving it under the same name.
@@ -110,6 +538,7 @@ fn yt_flat(args: &[&str]) -> Result<Vec<Track>, String> {
                 source: Source::YouTube(j["id"].as_str()?.to_string()),
                 duration: j["duration"].as_f64(),
                 art: None,
+                album: j["album"].as_str().map(str::to_string),
             })
         })
         .collect())
@@ -411,12 +840,33 @@ pub fn curated_radios() -> Vec<Track> {
         ("Lush", "SomaFM · sensual vocals", "https://ice1.somafm.com/lush-128-mp3", "https://somafm.com/img3/lush-400.jpg"),
         ("Radio Paradise", "eclectic rock & more", "https://stream.radioparadise.com/mp3-192", "https://radioparadise.com/apple-touch-icon.png"),
         ("FIP", "Radio France · jazz/world/everything", "https://icecast.radiofrance.fr/fip-midfi.mp3", "https://www.fip.fr/dist/favicons/logo-120.png"),
-        ("FIP Groove", "Radio France · funk & soul", "https://icecast.radiofrance.fr/fipgroove-midfi.mp3", "https://www.fip.fr/dist/favicons/logo-120.png"),
+        (
+            "FIP Groove",
+            "Radio France · funk & soul",
+            "https://icecast.radiofrance.fr/fipgroove-midfi.mp3",
+            "https://www.radiofrance.fr/dist/favicons/logo-120.png",
+        ),
         ("KEXP 90.3", "Seattle · indie", "https://kexp-mp3-128.streamguys1.com/kexp128.mp3", "https://www.kexp.org/apple-touch-icon.png"),
         ("NTS 1", "London · underground", "https://stream-relay-geo.ntslive.net/stream", "https://www.nts.live/apple-touch-icon.png"),
         ("Nightride FM", "synthwave", "https://stream.nightride.fm/nightride.mp3", "https://nightride.fm/thumbnail.png"),
         ("Chillsynth", "chill synthwave", "https://stream.nightride.fm/chillsynth.mp3", "https://nightride.fm/thumbnail.png"),
         ("Jazz24", "straight-ahead jazz", "https://live.wostreaming.net/direct/ppm-jazz24mp3-ibc1", "https://www.jazz24.org/apple-touch-icon.png"),
+        ("Indie Pop Rocks", "SomaFM · indie pop", "https://ice1.somafm.com/indiepop-128-mp3", "https://somafm.com/img3/indiepop-400.jpg"),
+        ("Boot Liquor", "SomaFM · americana", "https://ice1.somafm.com/bootliquor-128-mp3", "https://somafm.com/img3/bootliquor-400.jpg"),
+        ("Space Station Soma", "SomaFM · space electronica", "https://ice1.somafm.com/spacestation-128-mp3", "https://somafm.com/img3/spacestation-400.jpg"),
+        ("Seven Inch Soul", "SomaFM · vintage soul", "https://ice1.somafm.com/7soul-128-mp3", "https://somafm.com/img3/7soul-400.jpg"),
+        ("Sonic Universe", "SomaFM · jazz from far out", "https://ice1.somafm.com/sonicuniverse-128-mp3", "https://somafm.com/img3/sonicuniverse-400.jpg"),
+        ("Beat Blender", "SomaFM · deep house", "https://ice1.somafm.com/beatblender-128-mp3", "https://somafm.com/img3/beatblender-400.jpg"),
+        ("Fluid", "SomaFM · instrumental hip-hop", "https://ice1.somafm.com/fluid-128-mp3", "https://somafm.com/img3/fluid-400.jpg"),
+        ("Suburbs of Goa", "SomaFM · desi beats", "https://ice1.somafm.com/suburbsofgoa-128-mp3", "https://somafm.com/img3/suburbsofgoa-400.jpg"),
+        ("Folk Forward", "SomaFM · indie folk", "https://ice1.somafm.com/folkfwd-128-mp3", "https://somafm.com/img3/folkfwd-400.jpg"),
+        (
+            "Radio Meuh",
+            "France · grooves from everywhere",
+            "https://radiomeuh.ice.infomaniak.ch/radiomeuh-128.mp3",
+            "https://www.radiomeuh.com/android-icon-192x192.png",
+        ),
+        ("WFMU", "New Jersey · freeform", "https://stream0.wfmu.org/freeform-128k", "https://www.wfmu.org/apple-touch-icon.png"),
         (
             "BBC Radio 1",
             "UK · pop & dance",
@@ -425,7 +875,14 @@ pub fn curated_radios() -> Vec<Track> {
         ),
     ]
     .into_iter()
-    .map(|(name, desc, url, art)| Track { title: name.into(), artist: desc.into(), source: Source::Radio(url.into()), duration: None, art: Some(art.into()) })
+    .map(|(name, desc, url, art)| Track {
+        title: name.into(),
+        artist: desc.into(),
+        source: Source::Radio(url.into()),
+        duration: None,
+        art: Some(art.into()),
+        album: None,
+    })
     .collect()
 }
 
@@ -524,6 +981,7 @@ fn station(s: &Value) -> Option<Track> {
         source: Source::Radio(url.to_string()),
         duration: None,
         art: (!art.is_empty()).then(|| art.join(" ")),
+        album: None,
     })
 }
 
@@ -565,7 +1023,7 @@ pub struct Lyrics {
 
 pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     // the search drops "(Instrumental)" with the other brackets, and would find the sung version's words
-    if t.title.to_lowercase().contains("instrumental") {
+    if plain(&t.title).to_lowercase().contains("instrumental") {
         return Err("No lyrics: instrumental".into());
     }
     let (artist, title) = clean_title(t);
@@ -589,8 +1047,23 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     lyrics_from_hit(t, hit)
 }
 
+/// Styled letters (𝘴𝘭𝘰𝘸𝘦𝘥, ｓｌｏｗｅｄ) as plain ones: uploaders write tags in them to stand out.
+fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| match c as u32 {
+            n @ 0x1D400..=0x1D6A3 => {
+                let i = ((n - 0x1D400) % 52) as u8;
+                (if i < 26 { b'A' + i } else { b'a' + i - 26 }) as char
+            }
+            n @ 0x1D7CE..=0x1D7FF => (b'0' + ((n - 0x1D7CE) % 10) as u8) as char,
+            n @ 0xFF01..=0xFF5E => char::from_u32(n - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
 fn speed_edit(title: &str) -> bool {
-    let lower = title.to_lowercase().replace('-', " ");
+    let lower = plain(title).to_lowercase().replace('-', " ");
     ["slowed", "slower", "sped up", "speed up", "nightcore"].iter().any(|s| lower.contains(s))
 }
 
@@ -604,7 +1077,9 @@ fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
             && original > 0.0
             && (actual - original).abs() > 2.0
         {
-            let ratio = actual / original;
+            // reverb rings on for a few seconds after the music ends: not part of the stretch
+            let tail = if plain(&t.title).to_lowercase().contains("reverb") { 2.5 } else { 0.0 };
+            let ratio = (actual - tail) / original;
             if speed_edit(&t.title) && (0.65..=1.5).contains(&ratio) {
                 for (ts, _) in &mut lines {
                     *ts *= ratio;
@@ -647,7 +1122,7 @@ fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, title: &s
 pub fn clean_title(t: &Track) -> (String, String) {
     let mut s = String::new();
     let mut depth = 0;
-    for c in t.title.chars() {
+    for c in plain(&t.title).chars() {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
@@ -717,6 +1192,152 @@ fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_links_give_kind_and_id() {
+        assert_eq!(spotify_link("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=ab12"), Some(("playlist", "37i9dQZF1DXcBWIGoYBM5M")));
+        assert_eq!(spotify_link("open.spotify.com/intl-de/album/4yP0hdKOZPNshxUOjY0cZj"), Some(("album", "4yP0hdKOZPNshxUOjY0cZj")));
+        assert_eq!(spotify_link("https://open.spotify.com/track/abc"), None);
+        assert_eq!(spotify_link("https://example.com/playlist/abc"), None);
+    }
+
+    #[test]
+    fn spotify_embed_page_gives_name_and_songs() {
+        let html = r#"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Road trip","coverArt":{"sources":[{"url":"https://i.scdn.co/image/small","width":60},{"url":"https://i.scdn.co/image/big","width":640}]},"trackList":[{"title":"Dreams","subtitle":"Fleetwood\u00a0Mac","duration":257800},{"title":"","subtitle":"x"}]}}}}}}</script></html>"#;
+        let (name, songs, cover) = spotify_embed(html).unwrap();
+        assert_eq!(name, "Road trip");
+        assert_eq!(cover.as_deref(), Some("https://i.scdn.co/image/big"));
+        assert_eq!(songs, vec![("Dreams".to_string(), "Fleetwood Mac".to_string(), Some(257.8))]);
+        assert!(spotify_embed("<html></html>").is_none());
+    }
+
+    #[test]
+    fn the_closest_length_wins() {
+        let t = |id: &str, d: Option<f64>| Track {
+            title: id.into(),
+            artist: String::new(),
+            source: Source::YouTube(id.into()),
+            duration: d,
+            art: None,
+            album: None,
+        };
+        let pick = |secs| best_match(vec![t("live", Some(300.0)), t("song", Some(212.0)), t("edit", Some(205.0))], secs).unwrap().title;
+        assert_eq!(pick(Some(211.0)), "song");
+        assert_eq!(pick(None), "live");
+        assert_eq!(pick(Some(100.0)), "live");
+    }
+
+    #[test]
+    fn album_pages_give_title_and_songs_of_that_artist() {
+        let page: Value =
+            serde_json::from_str(r#"{"title":"Album - The Fame","entries":[{"id":"a","title":"Just Dance","channel":"Lady Gaga","duration":242}]}"#).unwrap();
+        let album = album_from(&page, "lady gaga").unwrap();
+        assert_eq!((album.title.as_str(), album.artist.as_str(), album.tracks.len()), ("The Fame", "Lady Gaga", 1));
+        assert_eq!(album.tracks[0].album.as_deref(), Some("The Fame"));
+        assert!(album_from(&page, "Someone Else").is_none());
+        let playlist: Value = serde_json::from_str(r#"{"title":"My mix","entries":[{"id":"a","title":"x","channel":"Lady Gaga"}]}"#).unwrap();
+        assert!(album_from(&playlist, "Lady Gaga").is_none());
+        assert_eq!(album.kind, "Single");
+        let long = r#"{"id":"a","title":"x","channel":"Lady Gaga"}"#;
+        let page: Value = serde_json::from_str(&format!(r#"{{"title":"Album - Joanne","entries":[{}]}}"#, [long; 11].join(","))).unwrap();
+        assert_eq!(album_from(&page, "Lady Gaga").unwrap().kind, "Album");
+    }
+
+    #[test]
+    fn every_artist_shows_before_anyone_gets_a_second_album() {
+        let a = |t: &str| AlbumPick { title: t.into(), artist: String::new(), tracks: vec![], kind: "Album".into(), cover: None, year: String::new() };
+        let found = vec![(1, 5, a("B2")), (0, 1, a("A1")), (1, 2, a("B1")), (0, 9, a("A2")), (0, 4, a("b1"))];
+        let titles: Vec<String> = mix_artists(found).into_iter().map(|a| a.title).collect();
+        assert_eq!(titles, ["A1", "B1", "B2", "A2"]);
+    }
+
+    #[test]
+    fn artist_photos_only_for_the_same_name_with_fans() {
+        let body: Value = serde_json::from_str(
+            r#"{"data":[{"id":1,"name":"KeyChange","nb_fan":6,"picture_xl":"https://x/artist/abc/1.jpg"},
+            {"id":2,"name":"Lady Gaga","nb_fan":9000000,"picture_xl":"https://x/artist/def/1.jpg"},
+            {"id":3,"name":"Nobody","nb_fan":5000,"picture_xl":"https://x/images/artist//1.jpg"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(artist_match(&body, "lady gaga").map(|a| (a.name, a.photo)), Some(("Lady Gaga".into(), "https://x/artist/def/1.jpg".into())));
+        assert_eq!(artist_match(&body, "keychange"), None);
+        assert_eq!(artist_match(&body, "nobody"), None);
+    }
+
+    #[test]
+    fn artists_several_of_yours_lead_to_come_first_and_yours_are_left_out() {
+        let a = |id: u64, fans: u64| ArtistInfo { name: format!("a{id}"), photo: String::new(), id, fans };
+        let yours = vec![(1, "One".to_string()), (2, "Two".to_string())];
+        let lists = vec![vec![a(10, 5), a(11, 900), a(2, 1)], vec![a(10, 5), a(12, 50)]];
+        let ranked: Vec<(u64, String)> = rank_related(lists, &yours).into_iter().map(|(a, why)| (a.id, why)).collect();
+        assert_eq!(ranked, [(10, "One".to_string()), (11, "One".to_string()), (12, "Two".to_string())]);
+    }
+
+    #[test]
+    fn releases_are_the_best_known_once_each_without_compilations() {
+        let body = serde_json::json!({"data": [
+            {"title": "Mayhem", "record_type": "album", "fans": 10, "release_date": "2025-09-03", "cover_xl": "https://c/2"},
+            {"title": "MAYHEM", "record_type": "album", "fans": 40, "release_date": "2025-03-07", "cover_xl": "https://c/1"},
+            {"title": "Hits", "record_type": "compile", "fans": 99},
+            {"title": "Abracadabra", "record_type": "single", "fans": 30},
+            {"title": "The Fame Monster", "record_type": "ep", "fans": 20},
+            {"title": "Mayhem (Deluxe) [Remastered]", "record_type": "album", "fans": 5},
+            {"title": "(Untitled)", "record_type": "single", "fans": 1}
+        ]});
+        let r = releases_from(&body, "Lady Gaga", 10);
+        let got: Vec<(&str, &str, &str)> = r.iter().map(|a| (a.title.as_str(), a.kind.as_str(), a.year.as_str())).collect();
+        assert_eq!(got, [("MAYHEM", "Album", "2025"), ("Abracadabra", "Single", ""), ("The Fame Monster", "EP", ""), ("(Untitled)", "Single", "")]);
+        assert_eq!(r[0].cover.as_deref(), Some("https://c/1"));
+        assert_eq!(releases_from(&body, "Lady Gaga", 1).len(), 1);
+    }
+
+    #[test]
+    fn an_album_opens_only_with_its_own_songs() {
+        let a = |t: &str| AlbumPick { title: t.into(), artist: String::new(), tracks: vec![], kind: "Album".into(), cover: None, year: String::new() };
+        let pick = |pages: Vec<AlbumPick>, t: &str| closest_album(pages, t).map(|a| a.title);
+        assert_eq!(pick(vec![a("Harlequin (Deluxe)"), a("Harlequin")], "Harlequin").as_deref(), Some("Harlequin"));
+        assert_eq!(pick(vec![a("Chromatica"), a("Harlequin (Deluxe)")], "Harlequin").as_deref(), Some("Harlequin (Deluxe)"));
+        assert_eq!(pick(vec![a("Chromatica")], "Harlequin"), None);
+    }
+
+    /// Run with `cargo test -- --ignored albums_live --nocapture`: needs the network and yt-dlp.
+    #[test]
+    #[ignore]
+    fn albums_live() {
+        let t = std::time::Instant::now();
+        let photo = artist_photos(vec!["Lady Gaga".into()]);
+        let gaga = photo[0].1.clone().unwrap();
+        let body: Value = ureq::get(&format!("https://api.deezer.com/artist/{}/albums", gaga.id)).query("limit", "100").call().unwrap().into_json().unwrap();
+        let albums = releases_from(&body, &gaga.name, 10);
+        for a in &albums {
+            println!("{} ({}, {}) {:?}", a.title, a.kind, a.year, a.cover);
+        }
+        println!("listed in {:?}", t.elapsed());
+        assert!(albums.len() >= 5 && albums.iter().all(|a| a.cover.is_some()));
+        let t = std::time::Instant::now();
+        let album = albums.iter().find(|a| a.kind == "Album").unwrap();
+        let tracks = youtube_album(&album.artist, &album.title);
+        println!("{}: {} songs in {:?}", album.title, tracks.len(), t.elapsed());
+        assert!(tracks.len() >= 5);
+    }
+
+    /// Run with `cargo test -- --ignored spotify_live`: needs the network.
+    #[test]
+    #[ignore]
+    fn spotify_live() {
+        let list = spotify_list("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M").unwrap();
+        println!("{}: {} songs, cover {:?}", list.name, list.songs.len(), list.cover);
+        assert!(!list.album && list.songs.len() >= 20 && list.cover.is_some());
+        let SpotifyList { name, album, songs, .. } = spotify_list("https://open.spotify.com/album/2noRn2Aes5aoNVsU6iWThc").unwrap();
+        assert!(album);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let found = find_on_youtube(songs.into_iter().take(4).collect(), &done);
+        assert_eq!(done.into_inner(), 4);
+        for t in &found {
+            println!("{name}: {} / {} {:?}", t.title, t.artist, t.duration);
+        }
+        assert_eq!(found.len(), 4);
+    }
 
     #[test]
     fn scan_reads_tags_and_falls_back_to_filenames() {
@@ -789,6 +1410,7 @@ mod tests {
             source: Source::YouTube("i".into()),
             duration: None,
             art: None,
+            album: None,
         };
         assert_eq!(clean_title(&t), ("Daft Punk".into(), "One More Time".into()));
         let t = Track { title: "Runaway".into(), artist: "AURORA - Topic".into(), ..t };
@@ -924,12 +1546,19 @@ mod tests {
             source: Source::YouTube("test".into()),
             duration: Some(267.0),
             art: None,
+            album: None,
         };
         assert_eq!(clean_title(&t), ("Demo Artist".into(), "Song".into()));
         let hit = serde_json::json!({"duration": 220.0, "syncedLyrics": "[01:50.50]halfway\n[offset:+500]"});
         let l = lyrics_from_hit(&t, &hit).unwrap();
         assert!(l.synced);
-        assert!((l.lines[0].0 - 133.5).abs() < 0.001);
+        assert!((l.lines[0].0 - 132.25).abs() < 0.001);
+        // measured on a real upload: 308 s from a 265 s song, really slowed 1.153 times
+        t.title = "lana del rey - summertime sadness (𝘴𝘭𝘰𝘸𝘦𝘥 + 𝘳𝘦𝘷𝘦𝘳𝘣)".into();
+        t.duration = Some(308.0);
+        assert_eq!(clean_title(&t), ("lana del rey".into(), "summertime sadness".into()));
+        let real = serde_json::json!({"duration": 265.0, "syncedLyrics": "[01:39.32]Oh, oh-oh, oh-oh"});
+        assert!((lyrics_from_hit(&t, &real).unwrap().lines[0].0 - 99.32 * 1.153).abs() < 0.15);
         t.title = "Song (sped-up)".into();
         t.duration = Some(180.0);
         assert_eq!(lyrics_from_hit(&t, &hit).unwrap().lines[0].0, 90.0);
@@ -974,6 +1603,7 @@ mod net_tests {
             source: super::Source::YouTube("x".into()),
             duration: Some(182.0),
             art: None,
+            album: None,
         };
         let l = super::lyrics(&t).unwrap();
         assert!(l.synced);

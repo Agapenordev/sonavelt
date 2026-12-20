@@ -3,14 +3,18 @@
 mod art;
 mod audio;
 mod discord;
+mod discover;
+mod empty;
 mod home;
 mod library;
 mod logo;
 mod mpris;
+mod picker;
 mod recommend;
 mod sources;
 mod theme;
 mod tools;
+mod tour;
 mod tray;
 mod updater;
 mod viz;
@@ -104,6 +108,22 @@ impl eframe::App for Window<'_> {
     }
 }
 
+/// An import in Your library: its name once known, how many songs it has and how many are looked up.
+struct Importing {
+    name: String,
+    total: usize,
+    done: Arc<std::sync::atomic::AtomicUsize>,
+    cover: Option<String>,
+    /// When it started, for the row sliding in
+    since: f64,
+}
+
+impl Importing {
+    fn new(name: &str, total: usize, since: f64) -> Self {
+        Importing { name: name.into(), total, done: Arc::default(), cover: None, since }
+    }
+}
+
 enum Msg {
     /// The Radio page's picks, and why each station for you is there.
     Picks(Vec<Track>, HashMap<String, String>),
@@ -122,6 +142,14 @@ enum Msg {
     Cache(Result<u64, String>),
     Lyrics(String, Result<Lyrics, String>),
     ArtistTracks(String, Result<Vec<Track>, String>),
+    Albums(Vec<sources::AlbumPick>),
+    AlbumTracks(String, Vec<Track>),
+    /// The most loved stations were saved for the first time
+    RadioLoved,
+    ArtistPhotos(Vec<(String, sources::ArtistPhoto)>),
+    ArtistIdeas(Vec<(sources::ArtistInfo, String)>),
+    /// The picture chosen for your profile, saved; None when the dialog was cancelled
+    Avatar(Option<Result<(), String>>),
     /// Whether YouTube could be reached.
     Online(bool),
     /// Songs to suggest under a playlist.
@@ -131,6 +159,9 @@ enum Msg {
     RadioNow(u64, Option<String>),
     StationMoved(u64, String, Option<Track>),
     Imported(Option<String>, Vec<Track>),
+    /// A Spotify playlist's songs, read; next they are looked up on YouTube
+    ImportListed(sources::SpotifyList),
+    ImportFailed(String),
     /// A radio song looked up on YouTube: play it, or heart it when the flag is set.
     HeardFound(String, Option<Track>, bool),
     Home(recommend::Home),
@@ -142,7 +173,6 @@ enum Msg {
 enum View {
     Home,
     NowPlaying,
-    Local,
     YouTube,
     Radio,
     Favorites,
@@ -156,6 +186,11 @@ enum View {
     Settings,
     /// Your own songs matching the search (a list source, not a page: they show on the Search page).
     Found,
+    /// Discover: everything you listen to, by song, artist and album.
+    Songs,
+    Artists,
+    Albums,
+    Album(String),
 }
 
 /// What the Search page shows for a query.
@@ -252,7 +287,13 @@ struct App {
     /// No connection: only downloaded songs and your files play, the rest is greyed out.
     offline: bool,
     net_checked: Instant,
+    /// When the page's entrance began; 0 for a page already seen since the window opened, which shows at once.
     view_since: f64,
+    /// Pages (and Home tabs) seen since the window opened.
+    seen: HashSet<(std::mem::Discriminant<View>, usize)>,
+    /// When the switch to this page began, and where it slides in from: 1 deeper, -1 back, 0 another place.
+    page_since: f64,
+    page_dir: f32,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     local: Vec<Track>,
@@ -272,6 +313,10 @@ struct App {
     naming: Option<bool>,
     /// Playlist being renamed from the context menu: (current name, draft, focus on first frame).
     renaming: Option<(String, String, bool)>,
+    /// An import under way, shown in Your library until its playlist is ready
+    importing: Option<Importing>,
+    /// The playlist an import just made and when, so its row lights up
+    fresh: Option<(String, f64)>,
     /// Multi-selected song keys and range anchor in the current list.
     selected: HashSet<String>,
     sel_anchor: Option<usize>,
@@ -289,6 +334,8 @@ struct App {
     play_gen: u64,
     buffering: bool,
     repeat: Repeat,
+    /// Shuffle on: lists play in a random order; the queue as it was, to put back when it goes off
+    shuffle: Option<Vec<Track>>,
     lyrics: HashMap<String, Result<Lyrics, String>>,
     lyric_line: Option<usize>,
     toast: Option<(String, f64)>,
@@ -328,9 +375,28 @@ struct App {
     /// The queue panel on the right is open.
     panel: bool,
     tab: Tab,
+    /// Home's tab: Overview, Made for you, Discover.
+    home_tab: usize,
     category: Category,
     /// Your own songs matching the last search.
     found: Vec<Track>,
+    /// The songs Discover's Songs page (or an album) lists, gathered when it opens.
+    songs: Vec<Track>,
+    /// Albums for you on the Albums page, by the artists you play most.
+    album_picks: Vec<sources::AlbumPick>,
+    tour: Option<tour::Tour>,
+    /// Notifications opened since the update notice came
+    bell_seen: bool,
+    /// This build's lines from CHANGELOG.md
+    whats_new: Vec<String>,
+    /// Where the places the tour lights up were drawn this frame
+    marks: HashMap<&'static str, Rect>,
+    /// Artists' names and photos, by `artist_key`; None when there is no photo to show
+    artist_photos: HashMap<String, sources::ArtistPhoto>,
+    /// Artists like the ones you play, each with the one of yours that led to it
+    artist_ideas: Vec<(sources::ArtistInfo, String)>,
+    /// Your profile picture, from `avatar.png` in the config folder
+    avatar: Option<egui::TextureHandle>,
     /// Non-music parts per YouTube video, looked up when it starts.
     offtopic: HashMap<String, Vec<(f64, f64)>>,
     picker: Option<String>,
@@ -390,6 +456,8 @@ impl App {
             recording_shortcut: None,
             shortcut_note: None,
             renaming: None,
+            importing: None,
+            fresh: None,
             selected: HashSet::new(),
             sel_anchor: None,
             artist_tracks: HashMap::new(),
@@ -400,8 +468,18 @@ impl App {
             fwd: vec![],
             panel: false,
             tab: Tab::Songs,
+            home_tab: 0,
             category: Category::Appearance,
             found: vec![],
+            songs: vec![],
+            album_picks: vec![],
+            tour: None,
+            bell_seen: false,
+            whats_new: updater::whats_new(),
+            marks: HashMap::new(),
+            artist_photos: HashMap::new(),
+            artist_ideas: vec![],
+            avatar: avatar_texture(&ctx),
             picker: None,
             pick_query: String::new(),
             genre_input: String::new(),
@@ -433,6 +511,9 @@ impl App {
             offline: false,
             net_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             view_since: 0.0,
+            seen: HashSet::from([(std::mem::discriminant(&View::Home), 0)]),
+            page_since: 0.0,
+            page_dir: 0.0,
             tx,
             rx,
             local: vec![],
@@ -454,6 +535,7 @@ impl App {
             play_gen: 0,
             buffering: false,
             repeat: Repeat::Off,
+            shuffle: None,
             lyrics: HashMap::new(),
             lyric_line: None,
             toast: None,
@@ -502,10 +584,17 @@ impl App {
         app.load_picks();
         // once a day, every station list and its logos, saved so the Radio page opens ready
         if sources::radio_lists_stale() {
-            std::thread::spawn(|| {
+            // on a first run Our picks has only the built-in stations until the most loved list is in
+            let first = sources::radio_cached("", false).is_none();
+            let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
+            std::thread::spawn(move || {
                 for (q, by_tag) in std::iter::once(("", false)).chain(GENRES.iter().map(|&(tag, _)| (tag, true))) {
                     if let Ok(list) = sources::radio_search(q, by_tag) {
                         art::warm_disk(list);
+                        if first && q.is_empty() {
+                            let _ = tx.send(Msg::RadioLoved);
+                            ctx.request_repaint();
+                        }
                     }
                 }
             });
@@ -577,7 +666,35 @@ impl App {
         };
         self.queue = list;
         self.qpos = i;
+        if self.shuffle.is_some() {
+            // the chosen song first, then everything else in a random order
+            self.shuffle = Some(self.queue.clone());
+            let first = self.queue.remove(i);
+            shuffle(&mut self.queue, seed());
+            self.queue.insert(0, first);
+            self.qpos = 0;
+        }
         self.start();
+    }
+
+    fn toggle_shuffle(&mut self) {
+        match self.shuffle.take() {
+            None => {
+                self.shuffle = Some(self.queue.clone());
+                if self.qpos + 1 < self.queue.len() {
+                    shuffle(&mut self.queue[self.qpos + 1..], seed());
+                }
+            }
+            // back to the order it had, at the song that's playing
+            Some(order) => {
+                if let Some(cur) = self.queue.get(self.qpos)
+                    && let Some(at) = order.iter().position(|t| t.source == cur.source)
+                {
+                    self.queue = order;
+                    self.qpos = at;
+                }
+            }
+        }
     }
 
     /// Play one track now (search results, stations) without replacing the queue.
@@ -896,6 +1013,7 @@ impl App {
 
     fn set_view(&mut self, v: View) {
         if self.view != v {
+            self.page_dir = if matches!(v, View::Mix(_) | View::Artist(_) | View::Album(_)) { 1.0 } else { 0.0 };
             self.fwd.clear();
             self.back.push(std::mem::replace(&mut self.view, v));
             if self.back.len() > 50 {
@@ -912,6 +1030,7 @@ impl App {
         while let Some(v) = from.pop() {
             if !gone(&v) {
                 to.push(std::mem::replace(&mut self.view, v));
+                self.page_dir = if forward { 1.0 } else { -1.0 };
                 self.entered();
                 return;
             }
@@ -919,23 +1038,46 @@ impl App {
     }
 
     fn entered(&mut self) {
-        self.view_since = self.ctx.input(|i| i.time);
-        if self.view == View::Home {
-            // the stage sweeps in from the first pick to the fourth
-            self.stage = (3, 0.0);
+        let now = self.ctx.input(|i| i.time);
+        self.page_since = now;
+        let first = self.seen.insert((std::mem::discriminant(&self.view), 0));
+        self.view_since = if first { now } else { 0.0 };
+        if self.view == View::Home && first {
+            // the stage sweeps back from the fourth song to the one you played last
+            self.stage = (0, 3.0);
         }
         self.filter.clear();
         self.selected.clear();
         self.sel_anchor = None;
+        match self.view.clone() {
+            View::Songs => self.songs = self.new_songs(),
+            View::Album(name) => {
+                self.songs = self.album_songs(&name);
+                self.find_album_songs();
+            }
+            View::Albums if self.album_picks.is_empty() && !self.busy.contains("albums") => {
+                let artists = self.top_artists(10);
+                if !artists.is_empty() {
+                    self.spawn("albums", move || Msg::Albums(sources::albums_for(artists)));
+                }
+            }
+            View::Artists => {
+                let names = self.artist_names();
+                self.find_artist_photos(names);
+                self.find_artist_ideas();
+            }
+            _ => {}
+        }
         if let View::Artist(name) = self.view.clone() {
+            self.find_artist_photos(vec![name.clone()]);
             let key = library::artist_key(&name);
             if !self.artist_tracks.contains_key(&key) {
                 let query = format!("{name} official audio");
                 self.spawn("artist", move || Msg::ArtistTracks(key, sources::youtube_search(&query, 24)));
             }
         }
-        if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent) {
-            let list = track_source(&self.view, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found);
+        if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent | View::Album(_)) {
+            let list = track_source(&self.view, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
             let first: Vec<_> = list.iter().take(2).cloned().collect();
             self.warm_up(&first);
             if let Some(t) = first.first() {
@@ -949,6 +1091,10 @@ impl App {
         let q = self.yt_query.trim().to_string();
         if q.is_empty() {
             return;
+        }
+        if sources::spotify_link(&q).is_some() {
+            self.yt_query.clear();
+            return self.import_spotify(&q);
         }
         self.search_youtube();
         self.found_stations.clear();
@@ -1081,7 +1227,7 @@ impl App {
         if hover != self.hovered_song {
             self.hovered_song = hover.clone();
             if let Some(id) = hover {
-                let t = Track { title: String::new(), artist: String::new(), source: Source::YouTube(id), duration: None, art: None };
+                let t = Track { title: String::new(), artist: String::new(), source: Source::YouTube(id), duration: None, art: None, album: None };
                 self.prepare(&t);
             }
         } else if self.hovered_song.is_none()
@@ -1236,7 +1382,8 @@ impl App {
                     self.busy.remove("update");
                     self.update = match r {
                         Ok(Some(rel)) => {
-                            self.toast(format!("Sonavelt {} is available. Update it from Settings", rel.version));
+                            self.toast(format!("Sonavelt {} is out. See what's new under Notifications", rel.version));
+                            self.bell_seen = false;
                             Update::Available(rel)
                         }
                         Ok(None) => Update::UpToDate,
@@ -1253,6 +1400,10 @@ impl App {
                 }
                 Msg::Home(home) => {
                     self.busy.remove("home");
+                    // the first picks come in like a page opening, in place of their placeholders
+                    if self.home.shelves.is_empty() && matches!(self.view, View::Home | View::Songs) {
+                        self.view_since = self.ctx.input(|i| i.time);
+                    }
                     if !home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
                         && self.home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
                     {
@@ -1266,6 +1417,9 @@ impl App {
                     }
                     home.save();
                     self.home = home;
+                    if self.view == View::Songs {
+                        self.songs = self.new_songs();
+                    }
                     self.warm_home();
                 }
                 Msg::HeardFound(song, found, fav) => {
@@ -1294,20 +1448,107 @@ impl App {
                     }
                     self.offline = !up;
                 }
+                Msg::Avatar(saved) => {
+                    self.busy.remove("avatar");
+                    match saved {
+                        Some(Ok(())) => self.avatar = avatar_texture(&self.ctx),
+                        Some(Err(e)) => self.toast(e),
+                        None => {}
+                    }
+                }
+                Msg::ArtistPhotos(found) => {
+                    self.busy.remove("photos");
+                    self.artist_photos.extend(found);
+                    if self.view == View::Artists {
+                        self.find_artist_ideas();
+                    }
+                }
+                Msg::ArtistIdeas(ideas) => {
+                    self.busy.remove("ideas");
+                    // so their pages have the photo and the name as they write it
+                    for (a, _) in &ideas {
+                        self.artist_photos.entry(library::artist_key(&a.name)).or_insert_with(|| Some(a.clone()));
+                    }
+                    self.artist_ideas = ideas;
+                }
+                Msg::RadioLoved => {
+                    if self.radio_label == "Our picks" {
+                        self.load_picks();
+                    }
+                }
+                Msg::AlbumTracks(name, tracks) => {
+                    self.busy.remove("album");
+                    if let Some(a) = self.album_picks.iter_mut().find(|a| a.title == name) {
+                        a.tracks = tracks.clone();
+                    }
+                    if self.view != View::Album(name) {
+                        // another release was opened meanwhile
+                        self.find_album_songs();
+                    } else if self.songs.is_empty() {
+                        self.songs = tracks;
+                    }
+                }
+                Msg::Albums(albums) => {
+                    self.busy.remove("albums");
+                    self.album_picks = albums;
+                    if let View::Album(name) = self.view.clone()
+                        && self.songs.is_empty()
+                    {
+                        self.songs = self.album_songs(&name);
+                    }
+                }
                 Msg::ArtistTracks(key, r) => {
                     self.busy.remove("artist");
                     if let Ok(v) = r {
                         self.artist_tracks.insert(key, v);
                     }
                 }
+                Msg::ImportFailed(e) => {
+                    self.busy.remove("import");
+                    self.importing = None;
+                    self.toast(e);
+                }
+                Msg::ImportListed(list) => {
+                    self.busy.remove("import");
+                    let since = self.importing.as_ref().map_or(self.ctx.input(|i| i.time), |j| j.since);
+                    let mut job = Importing::new(&list.name, list.songs.len(), since);
+                    job.cover = list.cover;
+                    let done = job.done.clone();
+                    self.importing = Some(job);
+                    let (name, album) = (list.name, list.album);
+                    self.spawn("import", move || {
+                        let mut tracks = sources::find_on_youtube(list.songs, &done);
+                        if album {
+                            for t in &mut tracks {
+                                t.album = Some(name.clone());
+                            }
+                        }
+                        Msg::Imported(Some(name), tracks)
+                    });
+                }
                 Msg::Imported(title, tracks) => {
                     self.busy.remove("import");
-                    let base = title.unwrap_or_else(|| "YouTube playlist".into());
-                    let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !self.lib.playlists.contains_key(n)).unwrap();
-                    self.toast(format!("Saved {} to {name}", count(tracks.len(), "song")));
-                    self.lib.playlists.insert(name.clone(), tracks);
-                    self.lib.save();
-                    self.set_view(View::Playlist(name));
+                    let job = self.importing.take();
+                    if tracks.is_empty() {
+                        self.toast("None of those songs were found on YouTube");
+                    } else {
+                        let base = title.unwrap_or_else(|| "YouTube playlist".into());
+                        let name =
+                            (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !self.lib.playlists.contains_key(n)).unwrap();
+                        let wanted = job.as_ref().map_or(0, |j| j.total);
+                        self.toast(if wanted > tracks.len() {
+                            format!("Added {name} · found {} of {wanted} songs", tracks.len())
+                        } else {
+                            format!("Added {name} · {}", count(tracks.len(), "song"))
+                        });
+                        if let Some(cover) = job.and_then(|j| j.cover) {
+                            self.lib.covers.insert(name.clone(), cover);
+                        }
+                        self.lib.playlists.insert(name.clone(), tracks);
+                        self.lib.save();
+                        self.fresh = Some((name.clone(), self.ctx.input(|i| i.time)));
+                        self.set_view(View::Playlist(name));
+                    }
                 }
                 Msg::StationMoved(generation, dead, found) => {
                     self.busy.remove("moved");
@@ -1517,32 +1758,64 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(4.0);
             ui.add(egui::Image::new((self.logo.id(), Vec2::splat(28.0))));
-            ui.label(RichText::new("Sonavelt").font(FontId::new(26.0, serif())).color(TEXT));
+            let mut word = egui::text::LayoutJob::default();
+            word.append(
+                "Sonavelt",
+                0.0,
+                egui::TextFormat { font_id: FontId::new(22.0, semibold()), color: TEXT, extra_letter_spacing: -0.4, ..Default::default() },
+            );
+            ui.label(word);
         });
         ui.add_space(20.0);
-        for (ic, label, v) in [
-            (icon::HOUSE, "Home", View::Home),
-            (icon::MAGNIFYING_GLASS, "Search", View::YouTube),
-            (icon::RADIO, "Radio", View::Radio),
-            (icon::FOLDER_SIMPLE, "Your files", View::Local),
-        ] {
-            if nav_item(ui, ic, label, None, self.view == v, None, accent) {
+        for (ic, label, v) in [(icon::HOUSE, "Home", View::Home), (icon::MAGNIFYING_GLASS, "Search", View::YouTube), (icon::RADIO, "Radio", View::Radio)] {
+            let top = ui.cursor().top();
+            let go = nav_item(ui, ic, label, None, self.view == v, None, accent);
+            let mark = match v {
+                View::YouTube => "search",
+                View::Radio => "radio",
+                _ => "home",
+            };
+            self.marks.insert(mark, Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top() - 2.0));
+            if go {
                 if v == View::YouTube {
                     self.yt_query.clear();
                 }
                 self.set_view(v);
             }
         }
+        ui.add_space(14.0);
+        let discover = ui.cursor().top();
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Discover").font(FontId::new(14.0, semibold())).color(TEXT2));
+        });
+        ui.add_space(6.0);
+        for (ic, label, v) in [(icon::USER, "Artists", View::Artists), (icon::MUSIC_NOTES, "Songs", View::Songs), (icon::VINYL_RECORD, "Albums", View::Albums)]
+        {
+            let here = self.view == v || (v == View::Albums && matches!(self.view, View::Album(_)));
+            if nav_item(ui, ic, label, None, here, None, accent) {
+                self.set_view(v);
+            }
+        }
+        self.marks.insert("discover", Rect::from_x_y_ranges(ui.max_rect().x_range(), discover..=ui.cursor().top() - 2.0));
         ui.add_space(16.0);
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
         ui.add_space(14.0);
+        let library = Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.cursor().top()..=ui.max_rect().bottom());
+        self.marks.insert("library", library);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new("Your library").font(FontId::new(14.0, semibold())).color(TEXT2));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_btn(ui, icon::PLUS, None, 30.0).on_hover_text("New playlist").clicked() {
-                    self.naming = Some(true);
-                }
+                let plus = icon_btn(ui, icon::PLUS, None, 30.0).on_hover_text("New playlist or import");
+                egui::Popup::menu(&plus).show(|ui| {
+                    if ui.button(format!("{}  New playlist", icon::PLAYLIST)).clicked() {
+                        self.naming = Some(true);
+                    }
+                    if ui.button(format!("{}  Import from Spotify, YouTube or a file", icon::DOWNLOAD_SIMPLE)).clicked() {
+                        self.import_modal = Some((String::new(), true));
+                    }
+                });
             });
         });
         ui.add_space(6.0);
@@ -1551,7 +1824,7 @@ impl App {
             ui.add_space(4.0);
         }
         let status = usize::from(self.offline) + usize::from(!self.downloads.is_empty());
-        let scroll_h = (ui.available_height() - 56.0 - 32.0 * status as f32).max(0.0);
+        let scroll_h = (ui.available_height() - 16.0 - 32.0 * status as f32).max(0.0);
         egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let fav = (icon::HEART, FAVORITES_TILE);
@@ -1560,14 +1833,26 @@ impl App {
             {
                 self.set_view(View::Favorites);
             }
+            if let Some(job) = &self.importing {
+                import_row(ui, job, accent);
+            }
+            let fresh = self.fresh.clone().map(|(name, at)| (name, ui.input(|i| i.time) - at)).filter(|(_, age)| *age < 3.0);
             let mut dropped: Option<(String, Vec<Track>)> = None;
             for name in self.lib.playlist_names() {
-                let covers: Vec<Track> = self.lib.playlists[&name].iter().take(4).cloned().collect();
+                let covers = self.lib.playlist_covers(&name);
                 let n = self.lib.playlists[&name].len();
                 let v = View::Playlist(name.clone());
                 let pinned = self.lib.pinned.contains(&name);
                 let meta = count(n, "song");
                 let resp = lib_item(ui, &mut self.art, (icon::PLAYLIST, white(24)), &covers, &name, &meta, self.view == v, pinned, accent);
+                // a playlist an import just made glows once and fades, so you see where it went
+                if let Some((_, age)) = fresh.as_ref().filter(|(n, _)| *n == name) {
+                    if *age < 0.1 {
+                        resp.scroll_to_me(None);
+                    }
+                    ui.painter().rect_filled(resp.rect, 8, accent.gamma_multiply(0.24 * (1.0 - *age as f32 / 3.0)));
+                    ui.ctx().request_repaint();
+                }
                 // the playing marker follows the song into the sidebar
                 if let Some(cur) = &self.current
                     && self.lib.playlists[&name].iter().any(|t| t.source == cur.source)
@@ -1602,9 +1887,11 @@ impl App {
                 }
             }
         });
-        ui.add_space(6.0);
-        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
-        ui.add_space(8.0);
+        if status > 0 {
+            ui.add_space(6.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
+            ui.add_space(8.0);
+        }
         // what's going on in the background: no connection, songs downloading
         if self.offline {
             status_line(ui, icon::WIFI_SLASH, "Offline", "Downloaded songs and your files still play");
@@ -1615,13 +1902,6 @@ impl App {
             if status_line(ui, icon::DOWNLOAD_SIMPLE, &what, &format!("{title}\nClick to cancel the rest")).clicked() {
                 self.downloads.truncate(1);
             }
-        }
-        let update = matches!(self.update, Update::Available(_) | Update::Ready(_));
-        if nav_item(ui, icon::GEAR_SIX, "Settings", None, self.view == View::Settings, update.then_some(accent), accent) {
-            if update {
-                self.category = Category::App;
-            }
-            self.set_view(View::Settings);
         }
     }
 
@@ -1703,6 +1983,7 @@ impl App {
             Some(Act::Delete) => {
                 self.lib.pinned.remove(name);
                 self.lib.playlists.remove(name);
+                self.lib.covers.remove(name);
                 self.lib.save();
                 if self.view == View::Playlist(name.to_owned()) {
                     self.set_view(View::Favorites);
@@ -1774,21 +2055,11 @@ impl App {
                 self.toast("No songs found in that CSV");
                 return false;
             }
-            let total = entries.len();
-            self.toast(format!("Finding {total} songs on YouTube…"));
-            self.spawn("import", move || {
-                let mut tracks = Vec::new();
-                for (title, artist, dur) in entries.into_iter().take(150) {
-                    let q = format!("{artist} {title}").trim().to_owned();
-                    if let Ok(found) = sources::youtube_search(&q, 1)
-                        && let Some(mut t) = found.into_iter().next()
-                    {
-                        t.duration = t.duration.or(dur);
-                        tracks.push(t);
-                    }
-                }
-                Msg::Imported(Some(stem), tracks)
-            });
+            let entries: Vec<_> = entries.into_iter().take(150).collect();
+            let job = Importing::new(&stem, entries.len(), self.ctx.input(|i| i.time));
+            let done = job.done.clone();
+            self.importing = Some(job);
+            self.spawn("import", move || Msg::Imported(Some(stem), sources::find_on_youtube(entries, &done)));
             true
         } else {
             let tracks = library::from_m3u(&text);
@@ -1806,6 +2077,32 @@ impl App {
         }
     }
 
+    /// A public Spotify playlist or album, saved as a playlist of the same songs found on YouTube.
+    fn import_spotify(&mut self, url: &str) {
+        if self.busy.contains("import") {
+            return self.toast("Still importing the last one");
+        }
+        self.importing = Some(Importing::new("Spotify playlist", 0, self.ctx.input(|i| i.time)));
+        let url = url.to_string();
+        self.spawn("import", move || match sources::spotify_list(&url) {
+            Ok(list) => Msg::ImportListed(list),
+            Err(e) => Msg::ImportFailed(e),
+        });
+    }
+
+    /// A YouTube playlist link, saved as a playlist under its own name.
+    fn import_youtube(&mut self, url: &str) {
+        if self.busy.contains("import") {
+            return self.toast("Still importing the last one");
+        }
+        self.importing = Some(Importing::new("YouTube playlist", 0, self.ctx.input(|i| i.time)));
+        let url = url.to_string();
+        self.spawn("import", move || match sources::youtube_search(&url, 0) {
+            Ok(tracks) => Msg::Imported(sources::youtube_playlist_title(&url), tracks),
+            Err(e) => Msg::ImportFailed(e),
+        });
+    }
+
     fn path_modals(&mut self, ctx: &egui::Context) {
         if let Some((mut path, first)) = self.import_modal.take() {
             let mut keep = true;
@@ -1814,9 +2111,13 @@ impl App {
                 ui.set_width(400.0);
                 ui.label(RichText::new("Import playlist").font(FontId::new(20.0, semibold())).color(TEXT));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Enter the path to an .m3u, .m3u8, or Spotify export .csv file").size(13.0).color(TEXT2));
+                ui.label(
+                    RichText::new("Paste a Spotify or YouTube playlist link, or the path to an .m3u, .m3u8 or Spotify export .csv file")
+                        .size(13.0)
+                        .color(TEXT2),
+                );
                 ui.add_space(10.0);
-                let r = ui.add(input(&mut path, "/path/to/playlist.m3u", f32::INFINITY, 14.0));
+                let r = ui.add(input(&mut path, "https://open.spotify.com/playlist/…", f32::INFINITY, 14.0));
                 if first {
                     r.request_focus();
                 }
@@ -1832,7 +2133,11 @@ impl App {
                     }
                 });
             });
-            if go {
+            if go && sources::spotify_link(&path).is_some() {
+                self.import_spotify(&path);
+            } else if go && path.trim().starts_with("http") && path.contains("list=") {
+                self.import_youtube(path.trim());
+            } else if go {
                 let _ = self.import_playlist_file(&path);
             } else if keep && !m.should_close() {
                 self.import_modal = Some((path, false));
@@ -1932,10 +2237,136 @@ impl App {
         }
     }
 
+    /// Shuffle, previous, play, next and repeat, centered in the row.
+    fn transport(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.add_space((ui.available_width() - 220.0) / 2.0);
+            let on = self.shuffle.is_some();
+            if icon_btn(ui, icon::SHUFFLE, on.then_some(ON), 32.0).on_hover_text(if on { "Shuffle on" } else { "Shuffle off" }).clicked() {
+                self.toggle_shuffle();
+            }
+            let prev_tip = with_key("Previous", &self.lib.settings.shortcuts.label(Action::Prev));
+            if icon_btn(ui, icon::SKIP_BACK, None, 32.0).on_hover_text(prev_tip).clicked() {
+                self.prev();
+            }
+            let play_tip = with_key("Play / pause", &self.lib.settings.shortcuts.label(Action::PlayPause));
+            if play_btn(ui, self.playing(), self.loading()).on_hover_text(play_tip).clicked() {
+                self.toggle_play();
+            }
+            let next_tip = with_key("Next", &self.lib.settings.shortcuts.label(Action::Next));
+            if icon_btn(ui, icon::SKIP_FORWARD, None, 32.0).on_hover_text(next_tip).clicked() {
+                self.next(false);
+            }
+            let (ic, tip) = match self.repeat {
+                Repeat::Off => (icon::REPEAT, "Repeat off"),
+                Repeat::All => (icon::REPEAT, "Repeat all"),
+                Repeat::One => (icon::REPEAT_ONCE, "Repeat one"),
+            };
+            if icon_btn(ui, ic, (self.repeat != Repeat::Off).then_some(ON), 32.0).on_hover_text(tip).clicked() {
+                self.repeat = match self.repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                };
+            }
+        });
+    }
+
+    /// The seek bar with the time on either side; a stream's has no end, so only how long you've listened.
+    fn seek_row(&mut self, ui: &mut Ui) {
+        let (pos, dur) = (self.position(), self.duration());
+        let live = self.current.as_ref().is_some_and(|t| t.is_radio());
+        if live {
+            // a full track with the music moving at its edge; the Live mark sits under the station in the dock
+            ui.horizontal(|ui| {
+                let left = if self.buffering { "--:--".into() } else { fmt_time(pos) };
+                ui.add_sized([40.0, 16.0], egui::Label::new(RichText::new(left).font(FontId::proportional(12.0)).color(MUTED)));
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 48.0, 16.0), Sense::hover());
+                let p = ui.painter();
+                let track = Rect::from_center_size(r.center(), vec2(r.width(), 3.0));
+                p.rect_filled(track, 3, white(70));
+                let edge = pos2(track.right() - 30.0, track.center().y);
+                viz::wave(&p.with_clip_rect(r.expand2(vec2(0.0, 8.0))), edge, ui.input(|i| i.time) as f32, self.level, self.playing(), TEXT);
+                if self.playing() {
+                    ui.ctx().request_repaint();
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let time = |s: String| RichText::new(s).font(FontId::proportional(12.0)).color(MUTED);
+                let left = if self.buffering { "--:--".into() } else { fmt_time(pos) };
+                ui.add_sized([40.0, 16.0], egui::Label::new(time(left)));
+                let w = ui.available_width() - 48.0;
+                let frac = dur.map(|d| (pos / d) as f32).unwrap_or(0.0);
+                let (bar, jump) = slider(ui, w, frac, false, TEXT);
+                if dur.is_some() && !bar.hovered() && !bar.dragged() {
+                    let at = pos2(bar.rect.left() + bar.rect.width() * frac.clamp(0.0, 1.0), bar.rect.center().y);
+                    viz::wave(
+                        &ui.painter().with_clip_rect(bar.rect.expand2(vec2(0.0, 8.0))),
+                        at,
+                        ui.input(|i| i.time) as f32,
+                        self.level,
+                        self.playing(),
+                        TEXT,
+                    );
+                    if self.playing() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if let Some(d) = dur {
+                    self.scrub(ui, &bar, jump, d);
+                }
+                let right = if self.buffering { "loading".into() } else { dur.map(fmt_time).unwrap_or("--:--".into()) };
+                ui.add_sized([40.0, 16.0], egui::Label::new(time(right)));
+            });
+        }
+    }
+
+    /// Volume slider and mute button, laid out right to left.
+    fn volume(&mut self, ui: &mut Ui) {
+        let accent = self.aura.accent;
+        let before = self.lib.volume;
+        if let (_, Some(v)) = slider(ui, 92.0, self.lib.volume, true, TEXT) {
+            self.lib.volume = v;
+            if let Ok(e) = &self.engine {
+                e.set_volume(v);
+            }
+        }
+        // saved once the drag ends, not on every frame of it
+        let id = egui::Id::new("volume-moved");
+        if self.lib.volume != before {
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
+        if ui.input(|i| i.pointer.any_released()) && ui.data_mut(|d| d.remove_temp::<bool>(id)).is_some() {
+            self.lib.save();
+        }
+        let muted = self.lib.volume == 0.0;
+        let speaker = if muted {
+            icon::SPEAKER_X
+        } else if self.lib.volume < 0.45 {
+            icon::SPEAKER_LOW
+        } else {
+            icon::SPEAKER_HIGH
+        };
+        let name = if muted { "Unmute" } else { "Mute" };
+        let button = icon_btn(ui, speaker, muted.then_some(accent), 32.0);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        let mute_tip = with_key(name, &self.lib.settings.shortcuts.label(Action::Mute));
+        if button.on_hover_text(mute_tip).clicked() {
+            self.toggle_mute();
+        }
+    }
+
     fn dock(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
+        self.marks.insert("dock", full.shrink(6.0));
         let p = ui.painter();
         p.rect_filled(full, 0, black(150));
+        // frosted glass: the blurred cover stretched behind the bar, tinted by what's playing
+        if let Some(blur) = self.current.clone().and_then(|t| self.art.get(&t).map(|a| a.blur.clone())) {
+            p.image(blur.id(), full, Rect::from_min_max(pos2(0.0, 0.3), pos2(1.0, 0.7)), white(60));
+        }
         p.hline(full.x_range(), full.top(), Stroke::new(1.0, HAIR));
         let inner = full.shrink2(vec2(16.0, 12.0));
         let left = Rect::from_min_size(inner.min, vec2(280.0, inner.height()));
@@ -1949,28 +2380,66 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             ui.horizontal_centered(|ui| {
                 let Some(t) = self.current.clone() else {
-                    ui.label(RichText::new("Nothing playing").color(MUTED));
+                    // an empty cover where the song's will be
+                    let (r, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                    ui.painter().rect_filled(r, 8, white(10));
+                    ui.painter().rect_stroke(r, 8, Stroke::new(1.0, white(22)), egui::StrokeKind::Inside);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon::MUSIC_NOTES, FontId::proportional(18.0), white(80));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Nothing playing").font(FontId::new(14.0, semibold())).color(TEXT2));
+                        ui.label(RichText::new("Pick a song or a station").size(12.0).color(MUTED));
+                    });
                     return;
                 };
-                let (r, resp) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::click());
-                art_img(ui.painter(), &mut self.art, &t, r, 10);
+                let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+                art_img(ui.painter(), &mut self.art, &t, r, 8);
                 if resp.on_hover_text("Open Now playing").clicked() {
                     self.set_view(View::NowPlaying);
                 }
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.set_width(164.0);
+                    ui.set_width(150.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add_space(9.0);
+                    ui.add_space(if t.is_radio() { 4.0 } else { 13.0 });
                     let (title, artist) = shown(&t);
                     ui.add(egui::Label::new(RichText::new(title).font(FontId::new(14.0, semibold())).color(TEXT)).truncate());
                     let sub = if t.is_radio() { self.radio_now.as_deref().unwrap_or(&artist) } else { &artist };
                     ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(TEXT2)).truncate());
+                    if t.is_radio() {
+                        let (r, _) = ui.allocate_exact_size(vec2(150.0, 14.0), Sense::hover());
+                        let on = self.playing() && !self.loading();
+                        let accent = self.aura.accent;
+                        viz::on_air(ui.painter(), pos2(r.left() + 9.0, r.center().y), self.level, on, accent);
+                        let (word, color) = if self.loading() {
+                            ("Tuning in", MUTED)
+                        } else if on {
+                            ("Live", accent)
+                        } else {
+                            ("Live, paused", MUTED)
+                        };
+                        ui.painter().text(pos2(r.left() + 22.0, r.center().y), egui::Align2::LEFT_CENTER, word, FontId::new(12.0, semibold()), color);
+                    }
                 });
                 let fav = self.lib.is_fav(&t);
                 let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
                 if heart_btn(ui, fav).on_hover_text(fav_tip).clicked() {
                     self.toggle_favorite(&t);
+                }
+                if !t.is_radio() {
+                    let add = icon_btn(ui, icon::LIST_PLUS, None, 32.0).on_hover_text("Add to playlist");
+                    let names = self.lib.playlist_names();
+                    egui::Popup::menu(&add).show(|ui| {
+                        if names.is_empty() {
+                            ui.label(RichText::new("No playlists yet").color(MUTED));
+                        }
+                        for name in names {
+                            if ui.button(&name).clicked() {
+                                self.apply(RowAct::AddTo(0, name), std::slice::from_ref(&t));
+                            }
+                        }
+                    });
                 }
             });
         });
@@ -1978,94 +2447,21 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(center), |ui| {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.add_space((ui.available_width() - 132.0) / 2.0);
-                    let prev_tip = with_key("Previous", &self.lib.settings.shortcuts.label(Action::Prev));
-                    if icon_btn(ui, icon::SKIP_BACK, None, 32.0).on_hover_text(prev_tip).clicked() {
-                        self.prev();
-                    }
-                    let play_tip = with_key("Play / pause", &self.lib.settings.shortcuts.label(Action::PlayPause));
-                    if play_btn(ui, self.playing(), self.loading()).on_hover_text(play_tip).clicked() {
-                        self.toggle_play();
-                    }
-                    let next_tip = with_key("Next", &self.lib.settings.shortcuts.label(Action::Next));
-                    if icon_btn(ui, icon::SKIP_FORWARD, None, 32.0).on_hover_text(next_tip).clicked() {
-                        self.next(false);
-                    }
-                    let (ic, tip) = match self.repeat {
-                        Repeat::Off => (icon::REPEAT, "Repeat off"),
-                        Repeat::All => (icon::REPEAT, "Repeat all"),
-                        Repeat::One => (icon::REPEAT_ONCE, "Repeat one"),
-                    };
-                    if icon_btn(ui, ic, (self.repeat != Repeat::Off).then_some(accent), 32.0).on_hover_text(tip).clicked() {
-                        self.repeat = match self.repeat {
-                            Repeat::Off => Repeat::All,
-                            Repeat::All => Repeat::One,
-                            Repeat::One => Repeat::Off,
-                        };
-                    }
-                });
-                let (pos, dur) = (self.position(), self.duration());
-                let live = self.current.as_ref().is_some_and(|t| t.is_radio());
-                if live {
-                    // a stream has no length or position worth showing: just say it's live, centered under the controls
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                    let p = ui.painter();
-                    let label = p.layout_no_wrap("Live".into(), FontId::proportional(12.0), TEXT2);
-                    let x = r.center().x - (label.size().x + 11.0) / 2.0;
-                    p.circle_filled(pos2(x + 3.5, r.center().y), 3.5, accent);
-                    p.galley(pos2(x + 11.0, r.center().y - label.size().y / 2.0), label, TEXT2);
-                } else {
-                    ui.horizontal(|ui| {
-                        let time = |s: String| RichText::new(s).font(FontId::proportional(12.0)).color(MUTED);
-                        let left = if self.buffering { "--:--".into() } else { fmt_time(pos) };
-                        ui.add_sized([40.0, 16.0], egui::Label::new(time(left)));
-                        let w = ui.available_width() - 48.0;
-                        let (bar, jump) = slider(ui, w, dur.map(|d| (pos / d) as f32).unwrap_or(0.0), false, accent);
-                        if let Some(d) = dur {
-                            self.scrub(ui, &bar, jump, d);
-                        }
-                        let right = if self.buffering { "loading".into() } else { dur.map(fmt_time).unwrap_or("--:--".into()) };
-                        ui.add_sized([40.0, 16.0], egui::Label::new(time(right)));
-                    });
-                }
+                self.transport(ui);
+                self.seek_row(ui);
             });
         });
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let before = self.lib.volume;
-                if let (_, Some(v)) = slider(ui, 92.0, self.lib.volume, true, TEXT) {
-                    self.lib.volume = v;
-                    if let Ok(e) = &self.engine {
-                        e.set_volume(v);
-                    }
+                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let (ic, tip) = if full { (icon::ARROWS_IN, "Exit full screen") } else { (icon::ARROWS_OUT, "Full screen") };
+                if icon_btn(ui, ic, None, 32.0).on_hover_text(tip).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
                 }
-                // saved once the drag ends, not on every frame of it
-                let id = egui::Id::new("volume-moved");
-                if self.lib.volume != before {
-                    ui.data_mut(|d| d.insert_temp(id, true));
-                }
-                if ui.input(|i| i.pointer.any_released()) && ui.data_mut(|d| d.remove_temp::<bool>(id)).is_some() {
-                    self.lib.save();
-                }
-                let muted = self.lib.volume == 0.0;
-                let speaker = if muted {
-                    icon::SPEAKER_X
-                } else if self.lib.volume < 0.45 {
-                    icon::SPEAKER_LOW
-                } else {
-                    icon::SPEAKER_HIGH
-                };
-                let name = if muted { "Unmute" } else { "Mute" };
-                let button = icon_btn(ui, speaker, muted.then_some(accent), 32.0);
-                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                let mute_tip = with_key(name, &self.lib.settings.shortcuts.label(Action::Mute));
-                if button.on_hover_text(mute_tip).clicked() {
-                    self.toggle_mute();
-                }
+                ui.add_space(8.0);
+                self.volume(ui);
                 // the switch lives in Settings; the bar only shows it while it's on
                 if self.private && icon_btn(ui, icon::EYE_SLASH, Some(accent), 32.0).on_hover_text("Private session is on. Click to turn it off").clicked() {
                     self.private = false;
@@ -2105,17 +2501,9 @@ impl App {
         let pos = self.position() + 0.35;
         let accent = self.aura.accent;
         let mut seek = None;
-        let mut copied = false;
         match self.lyrics.get(&t.key()) {
             None | Some(Err(_)) => {}
             Some(Ok(l)) => {
-                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                    if icon_btn(ui, icon::COPY, None, 28.0).on_hover_text("Copy lyrics").clicked() {
-                        let text: String = l.lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-                        ui.ctx().copy_text(text);
-                        copied = true;
-                    }
-                });
                 let cur = l.synced.then(|| l.lines.iter().rposition(|(ts, _)| *ts <= pos)).flatten();
                 let changed = cur != self.lyric_line;
                 self.lyric_line = cur;
@@ -2127,11 +2515,12 @@ impl App {
                             ui.add_space(12.0);
                             continue;
                         }
+                        // the sung line in full white, the others fading the further they are from it
                         let col = match cur {
                             Some(c) if c == i => TEXT,
-                            Some(c) if i < c => white(70),
-                            _ if l.synced => white(110),
-                            _ => TEXT2,
+                            Some(c) => white((130.0 - 22.0 * (c.abs_diff(i) as f32 - 1.0)).max(38.0) as u8),
+                            None if l.synced => white(110),
+                            None => TEXT2,
                         };
                         let rich = RichText::new(line).font(FontId::new(if l.synced { 32.0 } else { 26.0 }, serif())).color(col);
                         let r = ui.add(egui::Label::new(rich).wrap().sense(if l.synced { Sense::click() } else { Sense::hover() }));
@@ -2157,9 +2546,6 @@ impl App {
                     ui.add_space(ui.available_height() * 0.4 + 240.0);
                 });
             }
-        }
-        if copied {
-            self.toast("Lyrics copied");
         }
         if let Some(ts) = seek {
             self.seek(ts);
@@ -2224,7 +2610,7 @@ impl App {
     fn list(&mut self, ui: &mut Ui, which: View) {
         // borrowed field by field, not copied: this runs every frame, and Your files can hold thousands of songs
         let stations = if self.view == View::YouTube { &self.found_stations } else { &self.radios };
-        let all = track_source(&which, &self.local, &self.yt, stations, &self.lib, &self.queue, &self.home, &self.found);
+        let all = track_source(&which, &self.yt, stations, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
         let shown: Vec<Track>;
         let list = if which == View::Radio {
             let blocked = &self.lib.feedback.hidden_genres;
@@ -2234,10 +2620,27 @@ impl App {
             all
         };
         if list.is_empty() {
+            use empty::{Ghost, Go};
+            let scene = match which {
+                View::Favorites => Some((Ghost::Covers(icon::HEART), "No favorites yet", "Tap the heart on any song to keep it here", &[Go::Search][..])),
+                View::Recent => {
+                    Some((Ghost::Records, "Nothing played yet", "Every song you play lands here, ready to pick up again", &[Go::Search, Go::Radio][..]))
+                }
+                View::Playlist(_) => {
+                    Some((Ghost::Covers(icon::PLAYLIST), "An empty playlist", "Use Add songs, drag a song here, or right-click any song", &[][..]))
+                }
+                _ => None,
+            };
+            if let Some((ghost, title, sub, go)) = scene {
+                ui.add_space(24.0);
+                self.empty_state(ui, ghost, title, sub, go);
+                return;
+            }
+            if which == View::Radio && self.view == View::Radio && self.busy.contains("radio") {
+                return ghost_cards(ui, 2, false);
+            }
             let msg = match which {
-                View::Radio if self.view == View::Radio && self.busy.contains("radio") => "Finding stations…",
                 View::Radio => "No stations found",
-                View::Local => "No audio files in this folder yet",
                 View::Favorites => "Tap the heart on any song to keep it here",
                 View::Recent => "Songs you play will show up here",
                 View::Queue => "The queue is empty",
@@ -2253,7 +2656,7 @@ impl App {
         let f = self.filter.to_lowercase();
         let idx: Vec<usize> =
             (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect();
-        let grid = matches!(which, View::YouTube | View::Radio);
+        let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
         let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
         if !grid && !self.selected.is_empty() {
             let selected_tracks: Vec<Track> = list.iter().filter(|t| self.selected.contains(&t.key())).cloned().collect();
@@ -2344,7 +2747,12 @@ impl App {
         };
         let mut moved = None;
         let act = if grid {
-            card_grid(ui, list, &row, &mut self.art, which == View::Radio, if which == View::Radio { self.radio_since } else { 0.0 })
+            let since = match which {
+                View::Radio => self.radio_since,
+                View::Songs => self.view_since,
+                _ => 0.0,
+            };
+            card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since)
         } else {
             track_list(ui, list, &idx, &row, &mut self.art, &mut moved)
         };
@@ -2428,13 +2836,13 @@ impl App {
         ui.add_space(32.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Recommended").font(FontId::new(20.0, semibold())).color(TEXT));
-            if picks.is_empty() && busy {
-                ui.spinner();
-            }
         });
         ui.add_space(12.0);
         ui.spacing_mut().item_spacing.y = 4.0;
         let fits = ((ui.available_height() - 8.0) / (ROW_H + 4.0)).floor().max(0.0) as usize;
+        if picks.is_empty() && busy {
+            ghost_rows(ui, fits.min(5));
+        }
         if picks.is_empty() && !busy {
             ui.label(RichText::new("No suggestions right now").size(14.0).color(MUTED));
         }
@@ -2486,8 +2894,8 @@ impl App {
         let accent = self.aura.accent;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let songs = |app: &Self| track_source(&which, &app.local, &app.yt, &app.radios, &app.lib, &app.queue, &app.home, &app.found).to_vec();
-            let list = track_source(&which, &self.local, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found);
+            let songs = |app: &Self| track_source(&which, &app.yt, &app.radios, &app.lib, &app.queue, &app.home, &app.found, &app.songs).to_vec();
+            let list = track_source(&which, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
             if list.is_empty() {
                 return;
             }
@@ -2504,10 +2912,12 @@ impl App {
                     self.play_list(songs(self), 0);
                 }
             }
-            if icon_btn(ui, icon::SHUFFLE, None, 36.0).on_hover_text("Shuffle play").clicked() {
-                let mut list = songs(self);
-                shuffle(&mut list, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1));
-                self.play_list(list, 0);
+            if icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 36.0).on_hover_text("Shuffle play").clicked() {
+                // turns shuffle on and starts anywhere in the list
+                let list = songs(self);
+                let start = (seed() % list.len().max(1) as u64) as usize;
+                self.shuffle = Some(vec![]);
+                self.play_list(list, start);
             }
             if let Some(saved) = saved {
                 if saved {
@@ -2520,74 +2930,137 @@ impl App {
         .response
     }
 
+    /// Now playing, the whole window: the cover with the song and its controls on the left, lyrics on the right.
     fn now_playing(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
-        // on wide windows, keep the cover and the lyrics together instead of leaving half the window empty
-        let w = full.width().min(1280.0);
-        let avail = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top()), vec2(w, full.height()));
-        let size = (avail.height() * 0.6).min(avail.width() * 0.4).clamp(220.0, 440.0);
-        // cover and title as one block, a little above the middle of the window
-        let top = ((avail.height() - size - 200.0) * 0.4).max(8.0);
-        let cover = Rect::from_min_size(avail.min + vec2(0.0, top), Vec2::splat(size));
         let cur = self.current.clone();
+        let accent = self.aura.accent;
+        // a way out, and the queue and volume, in the corners
+        let corner = |ui: &mut Ui, r: Rect, add: &mut dyn FnMut(&mut Ui)| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(Align::Center)), |ui| add(ui));
+        };
+        let back = Rect::from_min_size(full.min, vec2(40.0, 40.0));
+        if ui.put(back, |ui: &mut Ui| icon_btn(ui, icon::CARET_DOWN, None, 36.0)).on_hover_text("Close Now playing").clicked() {
+            if self.back.is_empty() { self.set_view(View::Home) } else { self.go(false) }
+        }
+        corner(ui, Rect::from_min_max(full.right_bottom() - vec2(220.0, 40.0), full.right_bottom()), &mut |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let queue_tip = with_key("Queue", &self.lib.settings.shortcuts.label(Action::Queue));
+            if icon_btn(ui, icon::QUEUE, self.panel.then_some(accent), 32.0).on_hover_text(queue_tip).clicked() {
+                self.panel = !self.panel;
+            }
+            self.volume(ui);
+        });
+
+        let has_lyrics = cur.as_ref().is_some_and(|t| matches!(self.lyrics.get(&t.key()), Some(Ok(_))));
+        let wide = full.width().min(1240.0);
+        let avail = Rect::from_center_size(full.center(), vec2(wide, full.height() - 96.0));
+        let size = (avail.height() * 0.56).min(avail.width() * 0.34).clamp(200.0, 420.0);
+        // the song block sits in the middle of the left half, or of the window when the right side is empty
+        let half = if cur.is_some() { avail.width() / 2.0 } else { avail.width() };
+        let left = avail.left() + (half - size) / 2.0;
+        let top = avail.top() + ((avail.height() - size - 176.0) / 2.0).max(0.0);
+        let cover = Rect::from_min_size(pos2(left, top), Vec2::splat(size));
         let p = ui.painter().clone();
+        p.add(egui::Shadow { offset: [0, 18], blur: 48, spread: 0, color: black(140) }.as_shape(cover, 16));
         match &cur {
             Some(t) => match self.art.get_hi(t) {
-                Some(a) => draw_art(&p, a, cover, 18),
-                None if t.is_radio() => viz::station_cover(&p, cover, &t.key(), &t.title, 18),
-                None => viz::fallback_cover(&p, cover, &t.key(), &t.title, 18),
+                Some(a) => draw_art(&p, a, cover, 16),
+                None if t.is_radio() => viz::station_cover(&p, cover, &t.key(), &t.title, 16),
+                None => viz::fallback_cover(&p, cover, &t.key(), &t.title, 16),
             },
             None => {
-                p.rect_filled(cover, 18, white(10));
-                p.text(cover.center(), egui::Align2::CENTER_CENTER, icon::VINYL_RECORD, FontId::proportional(size * 0.22), white(60));
+                let out = 0.6 * (((ui.input(|i| i.time) - self.view_since) / 0.9).clamp(0.0, 1.0) as f32).powf(0.5);
+                viz::sleeve(&p, cover.translate(vec2(-size * 0.31 * out, 0.0)), out, self.aura.accent, 16);
+                if out < 0.6 {
+                    ui.ctx().request_repaint();
+                }
             }
         }
-        let info = Rect::from_min_max(pos2(cover.left(), cover.bottom() + 28.0), pos2(cover.right(), avail.bottom()));
+
+        let info = Rect::from_min_max(pos2(cover.left(), cover.bottom() + 24.0), pos2(cover.right(), avail.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            match &cur {
-                Some(t) => {
-                    let (title, artist) = shown(t);
-                    let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(FontId::new(40.0, serif()), TEXT));
-                    job.wrap = egui::text::TextWrapping { max_width: info.width(), max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
-                    ui.add(egui::Label::new(job));
-                    let artist_resp = ui.add(egui::Label::new(RichText::new(&artist).size(16.0).color(TEXT2)).sense(Sense::click()));
-                    if !t.is_radio() && !artist.trim().is_empty() && artist_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.set_view(View::Artist(artist));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let Some(t) = &cur else {
+                ui.label(RichText::new("Nothing playing").font(FontId::new(32.0, serif())).color(TEXT));
+                ui.label(RichText::new("Find something on YouTube or the radio").size(15.0).color(TEXT2));
+                ui.add_space(16.0);
+                self.go_buttons(ui, &[empty::Go::Search, empty::Go::Radio], 1.0, false);
+                return;
+            };
+            let (title, artist) = shown(t);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(info.width() - 80.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(RichText::new(&title).font(FontId::new(30.0, serif())).color(TEXT)).truncate());
+                    let sub = match &t.album {
+                        Some(album) => format!("{artist} · {album}"),
+                        None => artist.clone(),
+                    };
+                    let resp = ui.add(egui::Label::new(RichText::new(sub).size(14.0).color(TEXT2)).truncate().sense(Sense::click()));
+                    if !t.is_radio()
+                        && !artist.trim().is_empty()
+                        && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to artist").clicked()
+                    {
+                        self.set_view(View::Artist(artist.clone()));
                     }
-                    if let Some(now) = self.radio_now.clone().filter(|_| t.is_radio()) {
-                        ui.add_space(16.0);
-                        ui.label(RichText::new("On air").font(FontId::monospace(12.0)).color(MUTED));
-                        ui.add(egui::Label::new(RichText::new(&now).font(FontId::new(18.0, semibold())).color(TEXT)).wrap());
-                        ui.add_space(8.0);
-                        if pill(ui, &format!("{}  Find on YouTube", icon::YOUTUBE_LOGO), white(26), TEXT).clicked() {
-                            self.yt_query = now;
-                            self.run_search();
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let more = icon_btn(ui, icon::DOTS_THREE, None, 32.0).on_hover_text("More");
+                    let names = self.lib.playlist_names();
+                    let lyrics_text = match self.lyrics.get(&t.key()) {
+                        Some(Ok(l)) => Some(l.lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n")),
+                        _ => None,
+                    };
+                    egui::Popup::menu(&more).show(|ui| {
+                        if !t.is_radio() {
+                            ui.menu_button(format!("{}  Add to playlist", icon::LIST_PLUS), |ui| {
+                                if names.is_empty() {
+                                    ui.label(RichText::new("No playlists yet").color(MUTED));
+                                }
+                                for name in &names {
+                                    if ui.button(name).clicked() {
+                                        self.apply(RowAct::AddTo(0, name.clone()), std::slice::from_ref(t));
+                                    }
+                                }
+                            });
                         }
+                        if let Some(text) = &lyrics_text
+                            && ui.button(format!("{}  Copy lyrics", icon::COPY)).clicked()
+                        {
+                            ui.ctx().copy_text(text.clone());
+                            self.toast("Lyrics copied");
+                        }
+                    });
+                    let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
+                    if heart_btn(ui, self.lib.is_fav(t)).on_hover_text(fav_tip).clicked() {
+                        self.toggle_favorite(t);
                     }
-                }
-                None => {
-                    ui.label(RichText::new("Nothing playing").font(FontId::new(40.0, serif())).color(TEXT));
-                    ui.label(RichText::new("Find something on YouTube, the radio or in your files").size(16.0).color(TEXT2));
+                });
+            });
+            ui.add_space(18.0);
+            self.seek_row(ui);
+            ui.add_space(12.0);
+            self.transport(ui);
+            if let Some(now) = self.radio_now.clone().filter(|_| t.is_radio()) {
+                ui.add_space(20.0);
+                ui.label(RichText::new("On air").font(FontId::monospace(12.0)).color(MUTED));
+                ui.add(egui::Label::new(RichText::new(&now).font(FontId::new(17.0, semibold())).color(TEXT)).wrap());
+                ui.add_space(8.0);
+                if pill(ui, &format!("{}  Find on YouTube", icon::YOUTUBE_LOGO), white(26), TEXT).clicked() {
+                    self.yt_query = now;
+                    self.run_search();
                 }
             }
         });
 
-        let col = Rect::from_min_max(pos2(cover.right() + 64.0, avail.top()), avail.max);
+        let Some(_) = cur else { return };
+        let col = Rect::from_min_max(pos2(avail.center().x + 24.0, avail.top()), avail.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
-            if cur.is_none() {
-                ui.label(RichText::new("Recently played").font(FontId::new(15.0, semibold())).color(TEXT2));
-                ui.add_space(12.0);
-                self.list(ui, View::NowPlaying);
-                return;
-            }
-            // no lyrics (radio, not found, still searching): no tabs, the spectrum fills the column
-            let has_lyrics = cur.as_ref().is_some_and(|t| matches!(self.lyrics.get(&t.key()), Some(Ok(_))));
-            if !has_lyrics {
-                self.no_lyrics(ui);
-                return;
-            }
-            self.lyrics(ui);
+            // no lyrics (radio, not found, still searching): the spectrum fills the column
+            if has_lyrics { self.lyrics(ui) } else { self.no_lyrics(ui) }
         });
     }
 
@@ -2721,7 +3194,7 @@ impl App {
             lerp(TEXT2, accent, f),
         );
         if self.yt_query.is_empty() {
-            let t = ui.input(|i| i.time) - self.view_since;
+            let t = ui.input(|i| i.time) - self.page_since;
             let animate = self.lib.settings.search_motion && !focused;
             let hint = if animate {
                 search_hint(t)
@@ -3013,18 +3486,133 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut Ui) {
-        let now = ui.input(|i| i.time);
-        // Short fade and subtle settle so each view switch feels like a distinct screen.
-        let a = ease(((now - self.view_since) / 0.18).clamp(0.0, 1.0) as f32);
-        if a < 1.0 {
-            ui.ctx().request_repaint();
-            ui.add_space((1.0 - a) * 10.0);
-        }
-        ui.set_opacity(a);
         self.backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
-        // each kind of page keeps its own scroll position instead of opening where the last one was left
-        let id = std::mem::discriminant(&self.view);
-        ui.push_id(id, |ui| self.page(ui));
+        if self.view != View::NowPlaying {
+            self.top_bar(ui);
+        }
+        // the top bar stays put; the page glides in from the side it lies on (deeper right, back left, another place below)
+        let k = ((ui.input(|i| i.time) - self.page_since) / 0.28).clamp(0.0, 1.0) as f32;
+        if k < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let away = (1.0 - k).powi(4);
+        let shift = if self.page_dir == 0.0 { vec2(0.0, 14.0) } else { vec2(self.page_dir * 36.0, 0.0) };
+        let clip = ui.clip_rect();
+        let rect = ui.available_rect_before_wrap().translate(shift * away);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(clip);
+            ui.set_opacity(ease((k / 0.6).min(1.0)));
+            // each kind of page keeps its own scroll position instead of opening where the last one was left
+            let id = std::mem::discriminant(&self.view);
+            ui.push_id(id, |ui| self.page(ui));
+        });
+    }
+
+    /// The bell's list: a newer version and what changed in it, then what's new in this one.
+    fn notifications(&mut self, ui: &mut Ui) {
+        let accent = self.aura.accent;
+        ui.set_width(360.0);
+        ui.add_space(4.0);
+        ui.label(RichText::new("Notifications").font(FontId::new(16.0, semibold())).color(TEXT));
+        ui.add_space(12.0);
+        let update = match &self.update {
+            Update::Available(r) => Some((format!("Sonavelt {} is out", r.version), format!("You're on {}", updater::VERSION), r.notes.clone())),
+            Update::Installing(v) => Some((format!("Downloading Sonavelt {v}"), String::new(), vec![])),
+            Update::Ready(v) => Some((format!("Sonavelt {v} is installed"), "Restart to start using it".into(), vec![])),
+            _ => None,
+        };
+        let mut act = None;
+        egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+            if let Some((title, sub, points)) = &update {
+                // the button above the notes, which can run past the bottom of the list
+                notice(ui, icon::ARROW_CIRCLE_UP, accent, title, sub, points, |ui| {
+                    ui.add_space(4.0);
+                    match &self.update {
+                        Update::Available(r) => {
+                            if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
+                                act = Some(false);
+                            }
+                        }
+                        Update::Ready(_) => {
+                            if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
+                                act = Some(true);
+                            }
+                        }
+                        _ => {
+                            ui.spinner();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            }
+            if !self.whats_new.is_empty() {
+                if update.is_some() {
+                    ui.add_space(12.0);
+                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
+                    ui.add_space(12.0);
+                }
+                notice(ui, icon::SPARKLE, TEXT, &format!("What's new in {}", updater::VERSION), "The version you're on", &self.whats_new, |_| {});
+            } else if update.is_none() {
+                ui.label(RichText::new("Nothing new").size(13.0).color(MUTED));
+            }
+            ui.add_space(4.0);
+        });
+        match act {
+            Some(false) => self.install_update(),
+            Some(true) => self.restart(&ui.ctx().clone()),
+            None => {}
+        }
+    }
+
+    /// Profile, notices and Settings, at the top right of every page.
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let accent = self.aura.accent;
+        let update = matches!(self.update, Update::Available(_) | Update::Ready(_));
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let gear = icon_btn(ui, icon::GEAR_SIX, (self.view == View::Settings).then_some(accent), 32.0);
+            self.marks.insert("settings", gear.rect);
+            if gear.on_hover_text("Settings").clicked() {
+                if update {
+                    self.category = Category::App;
+                }
+                self.set_view(View::Settings);
+            }
+            let unread = (update && !self.bell_seen) || (self.lib.seen_version != updater::VERSION && !self.whats_new.is_empty());
+            let bell = icon_btn(ui, icon::BELL, None, 32.0);
+            if unread {
+                ui.painter().circle_filled(bell.rect.right_top() + vec2(-6.0, 6.0), 4.0, accent);
+            }
+            let bell = bell.on_hover_text("Notifications");
+            if bell.clicked() {
+                self.bell_seen = true;
+                if self.lib.seen_version != updater::VERSION {
+                    self.lib.seen_version = updater::VERSION.into();
+                    self.lib.save();
+                }
+            }
+            egui::Popup::menu(&bell)
+                .align(egui::RectAlign::BOTTOM_END)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.notifications(ui));
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let p = ui.painter();
+            match &self.avatar {
+                Some(tex) => {
+                    egui::Image::new((tex.id(), Vec2::splat(28.0))).corner_radius(14).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(28.0)));
+                }
+                None => {
+                    p.circle_filled(r.center(), 14.0, accent.gamma_multiply(0.35));
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, icon::USER, FontId::proportional(16.0), TEXT);
+                }
+            }
+            ui.painter().circle_stroke(r.center(), 14.0, Stroke::new(1.0, white(40)));
+            if resp.on_hover_text("Profile").clicked() {
+                self.category = Category::Appearance;
+                self.set_view(View::Settings);
+            }
+        });
+        ui.add_space(4.0);
     }
 
     fn page(&mut self, ui: &mut Ui) {
@@ -3032,36 +3620,6 @@ impl App {
             View::Home => self.home_page(ui),
             View::NowPlaying => self.now_playing(ui),
             View::Settings => self.settings(ui),
-            View::Local => {
-                self.cover_header(
-                    ui,
-                    (icon::FOLDER_SIMPLE, white(24)),
-                    &[],
-                    "Folder",
-                    "Your files",
-                    &match self.lib.music_dir.as_str() {
-                        "" => count(self.local.len(), "song"),
-                        dir => format!("{} · {dir}", count(self.local.len(), "song")),
-                    },
-                );
-                ui.horizontal(|ui| {
-                    if !self.local.is_empty() {
-                        self.play_buttons(ui, View::Local);
-                        ui.add_space(12.0);
-                    }
-                    let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Music folder", icon::FOLDER_SIMPLE), 280.0, 14.0));
-                    if ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                        self.lib.save();
-                        self.scan();
-                    }
-                    if self.busy.contains("local") {
-                        ui.spinner();
-                    }
-                    filter_box(ui, &mut self.filter);
-                });
-                ui.add_space(20.0);
-                self.list(ui, View::Local);
-            }
             View::YouTube => {
                 self.header(ui, "Search", "");
                 self.search_field(ui);
@@ -3070,18 +3628,17 @@ impl App {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.search_start(ui));
                     return;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-                    for (tab, label, n) in [
-                        (Tab::Songs, "Songs", self.yt.len()),
-                        (Tab::Stations, "Stations", self.found_stations.len()),
-                        (Tab::Library, "Your library", self.found.len()),
-                    ] {
-                        let label = if n > 0 { format!("{label}  {n}") } else { label.to_string() };
-                        if chip(ui, &label, self.tab == tab) {
-                            self.tab = tab;
-                        }
-                    }
+                let tabs = [Tab::Songs, Tab::Stations, Tab::Library];
+                let labels = [("Songs", Some(self.yt.len())), ("Stations", Some(self.found_stations.len())), ("Your library", Some(self.found.len()))];
+                let row = ui.cursor().min;
+                if let Some(i) = tab_row(ui, &labels, tabs.iter().position(|t| *t == self.tab).unwrap_or(0)) {
+                    self.tab = tabs[i];
+                }
+                // the spinner and Save as playlist sit at the right end of the tab row
+                let side = Rect::from_min_max(row, pos2(ui.max_rect().right(), row.y + 32.0));
+                {
+                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(side).layout(egui::Layout::right_to_left(Align::Center)));
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if self.busy.contains("resolve") || self.busy.contains("import") {
                         ui.spinner();
                     }
@@ -3095,8 +3652,8 @@ impl App {
                         let (tracks, url) = (self.yt.clone(), q.clone());
                         self.spawn("import", move || Msg::Imported(sources::youtube_playlist_title(&url), tracks));
                     }
-                });
-                ui.add_space(24.0);
+                }
+                ui.add_space(20.0);
                 match self.tab {
                     Tab::Songs if self.busy.contains("yt") => self.searching(ui),
                     Tab::Stations if self.busy.contains("search-stations") => self.searching(ui),
@@ -3121,6 +3678,10 @@ impl App {
                 self.list(ui, View::Favorites);
             }
             View::Artist(name) => self.artist_page(ui, &name),
+            View::Songs => self.songs_page(ui),
+            View::Artists => self.artists_page(ui),
+            View::Albums => self.albums_page(ui),
+            View::Album(name) => self.album_page(ui, &name),
             View::Recent => {
                 self.cover_header(ui, (icon::CLOCK_COUNTER_CLOCKWISE, white(24)), &[], "History", "Recently played", "");
                 self.list(ui, View::Recent);
@@ -3140,7 +3701,7 @@ impl App {
             }
             View::Playlist(name) => {
                 let count = self.lib.playlists.get(&name).map_or(0, Vec::len);
-                let covers: Vec<Track> = self.lib.playlists.get(&name).map_or_else(Vec::new, |v| v.iter().take(4).cloned().collect());
+                let covers = self.lib.playlist_covers(&name);
                 let total: f64 = self.lib.playlists.get(&name).map_or(0.0, |v| v.iter().filter_map(|t| t.duration).sum());
                 let mut meta = if count == 1 { "1 song".into() } else { format!("{count} songs") };
                 if total > 0.0 {
@@ -3196,7 +3757,9 @@ impl eframe::App for App {
             self.setup(&ctx);
             return;
         }
-        self.keys(&ctx);
+        if self.tour.is_none() {
+            self.keys(&ctx);
+        }
         self.picker_modal(&ctx);
         self.rename_modal(&ctx);
         self.path_modals(&ctx);
@@ -3245,15 +3808,21 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("No audio output: {e}")).color(Color32::from_rgb(255, 120, 120)));
             });
         }
-        egui::Panel::bottom("dock").resizable(false).show_separator_line(false).exact_size(88.0).frame(egui::Frame::new()).show(ui, |ui| self.dock(ui));
+        // Now playing takes the whole window: its own controls replace the player bar and the sidebar
+        let full = self.view == View::NowPlaying;
+        if !full {
+            egui::Panel::bottom("dock").resizable(false).show_separator_line(false).exact_size(88.0).frame(egui::Frame::new()).show(ui, |ui| self.dock(ui));
+        }
         // one continuous window: the sidebar and queue are set apart by a tint and a hairline, not boxes
         let side = |m: Margin| egui::Frame::new().fill(black(70)).inner_margin(m);
-        egui::Panel::left("nav")
-            .exact_size(264.0)
-            .resizable(false)
-            .show_separator_line(true)
-            .frame(side(Margin { left: 12, right: 12, top: 20, bottom: 8 }))
-            .show(ui, |ui| self.nav(ui));
+        if !full {
+            egui::Panel::left("nav")
+                .exact_size(264.0)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(side(Margin { left: 12, right: 12, top: 20, bottom: 8 }))
+                .show(ui, |ui| self.nav(ui));
+        }
         if self.panel {
             egui::Panel::right("queue")
                 .exact_size(340.0)
@@ -3286,6 +3855,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        self.tour(&ctx);
     }
 }
 
@@ -3294,16 +3864,15 @@ impl eframe::App for App {
 #[allow(clippy::too_many_arguments)]
 fn track_source<'a>(
     which: &View,
-    local: &'a [Track],
     yt: &'a [Track],
     radios: &'a [Track],
     lib: &'a Library,
     queue: &'a [Track],
     home: &'a recommend::Home,
     found: &'a [Track],
+    songs: &'a [Track],
 ) -> &'a [Track] {
     match which {
-        View::Local => local,
         View::YouTube => yt,
         View::Radio => radios,
         View::Favorites => &lib.favorites,
@@ -3313,6 +3882,8 @@ fn track_source<'a>(
         View::Playlist(n) => lib.playlists.get(n).map_or(&[][..], Vec::as_slice),
         View::Mix(i) => home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
         View::Found => found,
+        View::Songs | View::Album(_) => songs,
+        View::Artists | View::Albums => &[],
     }
 }
 
@@ -3417,14 +3988,29 @@ fn collage_art(p: &egui::Painter, cache: &mut ArtCache, tracks: &[Track], r: Rec
 }
 
 fn art_img(p: &egui::Painter, cache: &mut ArtCache, t: &Track, r: Rect, radius: u8) {
-    match cache.get(t) {
-        Some(a) => draw_art(p, a, r, radius),
-        None if t.is_radio() => viz::station_cover(p, r, &t.key(), &t.title, radius),
-        None => viz::fallback_cover(p, r, &t.key(), &t.title, radius),
+    if let Some(a) = cache.get(t) {
+        draw_art(p, a, r, radius);
+    } else if !cache.failed(t) {
+        // still loading: a drawn letter cover here would be swapped for the real one a moment later
+        p.rect_filled(r, radius, white(8));
+    } else if t.is_radio() {
+        viz::station_cover(p, r, &t.key(), &t.title, radius);
+    } else {
+        viz::fallback_cover(p, r, &t.key(), &t.title, radius);
     }
 }
 
 fn draw_art(p: &egui::Painter, a: &art::Art, r: Rect, radius: u8) {
+    let k = ((p.ctx().input(|i| i.time) - a.since) / 0.2).clamp(0.0, 1.0) as f32;
+    if k < 1.0 {
+        p.ctx().request_repaint();
+        p.rect_filled(r, radius, white(8));
+    }
+    let p = &{
+        let mut p = p.clone();
+        p.multiply_opacity(k);
+        p
+    };
     if a.clear {
         // a drawn logo with see-through parts: whole on a quiet tile, with a small margin
         p.rect_filled(r, radius, white(14));
@@ -3627,6 +4213,53 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
     act
 }
 
+/// How strongly placeholders show: a slow breath, so a page still loading doesn't look broken.
+fn ghost_alpha(ui: &Ui) -> u8 {
+    ui.ctx().request_repaint();
+    (10.0 + 4.0 * (ui.input(|i| i.time) * 2.4).sin()) as u8
+}
+
+/// Where cards will be while they load: tiles with two lines under each, in the grid they'll fill.
+fn ghost_cards(ui: &mut Ui, rows: usize, round: bool) {
+    let gap = 20.0;
+    let width = ui.available_width() - 12.0;
+    let (cols, cw) = card_columns(width, 168.0, gap);
+    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (cw + 64.0 + gap)), Sense::hover());
+    let a = ghost_alpha(ui);
+    let p = ui.painter();
+    for i in 0..rows * cols {
+        let img = Rect::from_min_size(area.min + vec2((i % cols) as f32 * (cw + gap), (i / cols) as f32 * (cw + 64.0 + gap)), Vec2::splat(cw));
+        p.rect_filled(img, if round { (cw / 2.0).min(255.0) as u8 } else { 10 }, white(a));
+        for (y, w, h) in [(15.0, 0.6, 10.0), (35.0, 0.4, 8.0)] {
+            let x = if round { img.center().x - cw * w / 2.0 } else { img.left() + 2.0 };
+            p.rect_filled(Rect::from_min_size(pos2(x, img.bottom() + y), vec2(cw * w, h)), 4, white(a * 2 / 3));
+        }
+    }
+}
+
+/// Where song rows will be while they load.
+fn ghost_rows(ui: &mut Ui, n: usize) {
+    let a = ghost_alpha(ui);
+    for i in 0..n {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, ROW_H), Sense::hover());
+        let p = ui.painter();
+        let cover = Rect::from_center_size(r.left_center() + vec2(64.0, 0.0), Vec2::splat(40.0));
+        p.rect_filled(cover, 4, white(a));
+        let w = [0.32, 0.24, 0.4, 0.28][i % 4] * r.width();
+        p.rect_filled(Rect::from_min_size(cover.right_top() + vec2(14.0, 6.0), vec2(w, 10.0)), 4, white(a * 2 / 3));
+        p.rect_filled(Rect::from_min_size(cover.right_top() + vec2(14.0, 25.0), vec2(w * 0.6, 8.0)), 4, white(a / 2));
+    }
+}
+
+/// A section heading's place while its section loads.
+fn ghost_heading(ui: &mut Ui) {
+    let a = ghost_alpha(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 12.0), vec2(220.0, 24.0)), 6, white(a));
+    p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 44.0), vec2(150.0, 9.0)), 4, white(a * 2 / 3));
+}
+
 /// How many cards of about `target` width fit, and their exact width.
 fn card_columns(width: f32, target: f32, gap: f32) -> (usize, f32) {
     let cols = ((width + gap) / (target + gap)).floor().max(1.0) as usize;
@@ -3697,15 +4330,16 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
         dim.multiply_opacity(0.35);
     }
     let p = &dim;
-    art_img(p, cache, t, img, 14);
+    art_img(p, cache, t, img, 10);
     if hover > 0.0 {
-        p.rect_filled(img, 14, black((70.0 * hover) as u8));
-        let btn = img.right_bottom() - vec2(30.0, 30.0) + vec2(0.0, 6.0 * (1.0 - hover));
-        p.circle_filled(btn, 22.0, c.accent.gamma_multiply(hover));
-        play_glyph(p, btn, 22.0, INK.gamma_multiply(hover), is_cur && c.playing);
+        p.rect_filled(img, 10, black((70.0 * hover) as u8));
+        let btn = img.right_bottom() - vec2(28.0, 28.0) + vec2(0.0, 6.0 * (1.0 - hover));
+        p.circle_filled(btn, 20.0, black((150.0 * hover) as u8));
+        p.circle_stroke(btn, 20.0, Stroke::new(1.0, white((40.0 * hover) as u8)));
+        play_glyph(p, btn, 20.0, TEXT.gamma_multiply(hover), is_cur && c.playing);
     }
     if is_cur {
-        p.rect_stroke(img, 14, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside);
+        p.rect_stroke(img, 10, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside);
         let tag = Rect::from_min_size(img.min + vec2(10.0, 10.0), vec2(28.0, 24.0));
         p.rect_filled(tag, 8, black(170));
         viz::eq(p, tag.center() + vec2(1.0, 0.0), ui.input(|i| i.time) as f32, c.level, c.playing, c.accent);
@@ -3722,12 +4356,6 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
         let a = if fav { 1.0 } else { hover };
         p.circle_filled(heart.center(), 16.0, black((150.0 * a) as u8));
         heart_icon(p, heart.center(), 16.0, fav, TEXT.gamma_multiply(a));
-    }
-    if t.is_radio() && c.why.is_some_and(|w| w.contains_key(&t.key())) {
-        let g = p.layout_no_wrap("For you".into(), FontId::proportional(11.5), TEXT);
-        let tag = Rect::from_min_size(img.min + vec2(10.0, if is_cur { 42.0 } else { 10.0 }), g.size() + vec2(16.0, 8.0));
-        p.rect_filled(tag, 8, black(170));
-        p.galley(tag.min + vec2(8.0, 4.0), g, TEXT);
     }
     let (title, artist) = shown(t);
     text(p, img.left_bottom() + vec2(2.0, 12.0), &title, 15.0, if is_cur { c.accent } else { TEXT }, cw - 4.0, semibold());
@@ -3750,23 +4378,50 @@ fn text(p: &egui::Painter, pos: egui::Pos2, s: &str, size: f32, color: Color32, 
     p.galley(pos, p.layout_job(job), color);
 }
 
+/// A row of text tabs over a hairline, the open one underlined; a count, when given, follows in a quieter tone.
+fn tab_row(ui: &mut Ui, tabs: &[(&str, Option<usize>)], selected: usize) -> Option<usize> {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0, HAIR));
+    let mut x = row.left();
+    let mut picked = None;
+    for (i, (name, n)) in tabs.iter().enumerate() {
+        let g = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(14.0), TEXT);
+        let num = n.filter(|&n| n > 0).map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(12.0), TEXT));
+        let w = g.size().x + num.as_ref().map_or(0.0, |n| n.size().x + 6.0);
+        let r = Rect::from_min_size(pos2(x, row.top()), vec2(w, row.height()));
+        let resp = ui.interact(r, ui.id().with(("tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = ui.ctx().animate_bool_with_time(resp.id, selected == i || resp.hovered(), 0.15);
+        let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected == i, 0.2);
+        let p = ui.painter();
+        let y = r.center().y - 2.0;
+        p.galley(pos2(r.left(), y - g.size().y / 2.0), g.clone(), lerp(lerp(MUTED, TEXT2, 0.5), TEXT, on));
+        if let Some(num) = num {
+            p.galley(pos2(r.left() + g.size().x + 6.0, y - num.size().y / 2.0 + 1.0), num, MUTED);
+        }
+        if sel > 0.01 {
+            let half = r.width() / 2.0 * sel;
+            p.hline(r.center().x - half..=r.center().x + half, row.bottom() - 1.0, Stroke::new(2.0, TEXT));
+        }
+        if resp.clicked() {
+            picked = Some(i);
+        }
+        x = r.right() + 24.0;
+    }
+    picked
+}
+
 fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: bool, dot: Option<Color32>, accent: Color32) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
-    p.rect_filled(r, 10, white((13.0 * hov + 16.0 * sel) as u8));
-    if sel > 0.01 {
-        let h = 16.0 * sel;
-        let bar = Rect::from_center_size(pos2(r.left() + 3.0, r.center().y), vec2(3.0, h));
-        p.rect_filled(bar, 2, accent.gamma_multiply(sel));
-    }
+    p.rect_filled(r, 8, white((13.0 * hov + 18.0 * sel) as u8));
     let col = lerp(TEXT2, TEXT, sel.max(hov));
-    let ic_col = if selected { accent } else { col };
+    let ic_col = lerp(col, accent, sel);
     p.text(r.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, ic, FontId::proportional(18.0), ic_col);
     let right_pad = if count.is_some() || dot.is_some() { 44.0 } else { 12.0 };
     let family = if selected { semibold() } else { FontFamily::Proportional };
-    text(p, r.left_center() + vec2(44.0, -10.0), label, 15.0, col, r.width() - 44.0 - right_pad, family);
+    text(p, r.left_center() + vec2(44.0, -9.0), label, 14.0, col, r.width() - 44.0 - right_pad, family);
     if let Some(c) = dot {
         p.circle_filled(r.right_center() - vec2(16.0, 0.0), 4.0, c);
     } else if let Some(n) = count.filter(|&n| n > 0) {
@@ -3808,10 +4463,6 @@ fn lib_item(
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
     p.rect_filled(r, 8, white((12.0 * hov + 18.0 * sel) as u8));
-    if sel > 0.01 {
-        let bar = Rect::from_center_size(pos2(r.left() + 3.0, r.center().y), vec2(3.0, 20.0 * sel));
-        p.rect_filled(bar, 2, accent.gamma_multiply(sel));
-    }
     let art = Rect::from_min_size(r.min + vec2(10.0, 8.0), Vec2::splat(40.0));
     if !covers.is_empty() {
         collage_art(p, cache, covers, art, 6);
@@ -3827,6 +4478,31 @@ fn lib_item(
         p.text(r.right_center() - vec2(14.0, 0.0), egui::Align2::CENTER_CENTER, icon::PUSH_PIN, FontId::proportional(13.0), accent.gamma_multiply(0.85));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The playlist an import is making, in Your library while its songs are found: it slides in, and
+/// a thin bar fills as songs are matched.
+fn import_row(ui: &mut Ui, job: &Importing, accent: Color32) {
+    let now = ui.input(|i| i.time);
+    let k = (((now - job.since) / 0.3).clamp(0.0, 1.0) as f32).powf(0.5);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0 * k), Sense::hover());
+    let p = ui.painter().with_clip_rect(r);
+    let x = -16.0 * (1.0 - k);
+    p.rect_filled(r, 8, white((14.0 * k) as u8));
+    let art = Rect::from_min_size(r.min + vec2(10.0 + x, 8.0), Vec2::splat(40.0));
+    p.rect_filled(art, 6, accent.gamma_multiply(0.3 * k));
+    egui::Spinner::new().size(18.0).color(TEXT.gamma_multiply(k)).paint_at(ui, art.shrink(11.0));
+    let w = r.right() - art.right() - 14.0;
+    let done = job.done.load(std::sync::atomic::Ordering::Relaxed).min(job.total);
+    let meta = if job.total == 0 { "Reading the playlist…".to_string() } else { format!("Finding songs · {done} of {}", job.total) };
+    text(&p, art.right_top() + vec2(12.0, 2.0), &job.name, 14.0, TEXT.gamma_multiply(k), w, semibold());
+    text(&p, art.right_top() + vec2(12.0, 21.0), &meta, 12.0, MUTED.gamma_multiply(k), w, FontFamily::Proportional);
+    let track = Rect::from_min_size(art.right_bottom() + vec2(12.0, -4.0), vec2(w, 2.0));
+    let share = if job.total == 0 { 0.0 } else { done as f32 / job.total as f32 };
+    let shown = ui.ctx().animate_value_with_time(ui.id().with("import_bar"), share, 0.3);
+    p.rect_filled(track, 1, white(24));
+    p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * shown, 2.0)), 1, accent);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
 }
 
 fn pill(ui: &mut Ui, label: &str, fill: Color32, color: Color32) -> egui::Response {
@@ -3918,6 +4594,35 @@ fn backdrop_mesh(tex: egui::TextureId, uv: Rect, tint: Color32, band: Rect) -> e
     egui::Shape::mesh(m)
 }
 
+/// One notification: an icon, what happened and, under it, the points that changed.
+fn notice(ui: &mut Ui, ic: &str, tint: Color32, title: &str, sub: &str, points: &[String], action: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 16.0, tint.gamma_multiply(0.22));
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ic, FontId::proportional(17.0), TEXT);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(title).font(FontId::new(14.0, semibold())).color(TEXT));
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(12.0).color(MUTED));
+            }
+            action(ui);
+            if !points.is_empty() {
+                ui.add_space(4.0);
+            }
+            for p in points {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(4.0, 17.0), Sense::hover());
+                    ui.painter().circle_filled(pos2(r.center().x, r.top() + 9.0), 2.0, MUTED);
+                    ui.add(egui::Label::new(RichText::new(p).size(13.0).color(TEXT2)).wrap());
+                });
+            }
+        });
+    });
+}
+
 fn icon_btn(ui: &mut Ui, ic: &str, active: Option<Color32>, size: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3929,7 +4634,7 @@ fn icon_btn(ui: &mut Ui, ic: &str, active: Option<Color32>, size: f32) -> egui::
     let transport = matches!(ic, icon::SKIP_BACK | icon::SKIP_FORWARD);
     let font = if transport { FontId::new(19.0 * press, filled()) } else { FontId::proportional(19.0 * press) };
     p.text(r.center(), egui::Align2::CENTER_CENTER, ic, font, if transport { TEXT } else { col });
-    if active.is_some() && matches!(ic, icon::REPEAT | icon::REPEAT_ONCE) {
+    if active.is_some() && matches!(ic, icon::REPEAT | icon::REPEAT_ONCE | icon::SHUFFLE) {
         p.circle_filled(r.center() + vec2(0.0, 12.0), 1.6, col);
     }
     resp
@@ -3991,6 +4696,28 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+/// Where your profile picture is kept, as a square PNG.
+fn avatar_path() -> std::path::PathBuf {
+    dirs::config_dir().unwrap_or_default().join("sonavelt").join("avatar.png")
+}
+
+fn avatar_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::open(avatar_path()).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(ctx.load_texture("avatar", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img), egui::TextureOptions::LINEAR))
+}
+
+/// Crop the middle square of a picture and keep it small enough for the profile circle.
+fn save_avatar(from: &std::path::Path) -> Result<(), String> {
+    let img = image::open(from).map_err(|e| format!("Couldn't open that picture: {e}"))?;
+    let side = img.width().min(img.height());
+    let square = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    let small = square.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+    let to = avatar_path();
+    let _ = std::fs::create_dir_all(to.parent().unwrap());
+    small.save(&to).map_err(|e| format!("Couldn't save the picture: {e}"))
 }
 
 fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -4205,6 +4932,11 @@ fn sources_reel(ui: &mut Ui, width: f32) -> bool {
 }
 
 /// Shuffle in place from a seed (xorshift): the same seed gives the same order.
+/// A different shuffle every time.
+fn seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1)
+}
+
 fn shuffle<T>(v: &mut [T], mut seed: u64) {
     for i in (1..v.len()).rev() {
         seed ^= seed << 13;
@@ -4258,6 +4990,9 @@ fn radio_picks(
     shuffle(&mut pool, seed.rotate_left(17));
     let mut list = for_you;
     list.extend(pool.into_iter().filter(|t| seen.insert(t.key())));
+    // stations of one network share a logo: two of the same picture side by side look like a mistake
+    let mut logos = HashSet::new();
+    list.retain(|t| t.art.as_ref().is_none_or(|a| logos.insert(a.clone())));
     list.truncate(40);
     (list, why)
 }
@@ -4285,6 +5020,10 @@ fn style(ctx: &egui::Context) {
         ("dmmono", &include_bytes!("../assets/fonts/DMMono.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
+    }
+    for (name, bytes, index) in theme::system_fonts() {
+        fonts.font_data.insert(name.clone(), egui::FontData { index: *index, ..egui::FontData::from_owned(bytes.clone()) }.into());
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.clone());
     }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "bricolage".into());
@@ -4363,7 +5102,9 @@ impl App {
         let gain = s.brightness;
         let r = ui.max_rect();
         let p = ui.painter();
-        match s.background {
+        // before the first song there are no colors to take, and the default ones read as a stranger's
+        let background = if self.current.is_none() { Background::Solid } else { s.background };
+        match background {
             Background::Solid => {
                 p.rect_filled(r, 0, INK);
             }
@@ -4382,36 +5123,33 @@ impl App {
         let p = ui.painter();
         let width = area.width() - 16.0;
         let n = (((width + 4.0) / 16.0).floor() as usize).clamp(12, 64);
-        let live = match &self.engine {
-            Ok(e) if self.playing() => {
-                let (samples, rate) = e.scope();
-                viz::bands(&samples, rate, n)
-            }
-            _ => vec![0.0; n],
-        };
         self.bars.resize(n, 0.0);
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        for (bar, v) in self.bars.iter_mut().zip(live) {
-            // up at once, down smoothly, so beats punch and the rest settles
-            *bar = if v > *bar { v } else { *bar + (v - *bar) * (1.0 - (-dt / 0.12).exp()) };
+        let playing = self.playing();
+        if let Ok(e) = &self.engine
+            && playing
+        {
+            let (samples, rate) = e.scope();
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            for (bar, v) in self.bars.iter_mut().zip(viz::bands(&samples, rate, n)) {
+                // up at once, down smoothly, so beats punch and the rest settles
+                *bar = if v > *bar { v } else { *bar + (v - *bar) * (1.0 - (-dt / 0.12).exp()) };
+            }
         }
+        // paused, the bars hold where the music stopped; before anything played, a still hill of them
+        let resting = self.bars.iter().all(|v| *v < 0.02);
+        let shown: Vec<f32> = if resting { (0..n).map(|i| viz::resting_bar(i, n)).collect() } else { self.bars.clone() };
         let gap = 4.0;
         let bw = (width - gap * (n - 1) as f32) / n as f32;
         let base = area.center().y + 0.35 * h;
-        let accent = self.aura.accent;
-        for (i, bar) in self.bars.iter().enumerate() {
+        let accent = if playing && !resting { self.aura.accent } else { self.aura.accent.gamma_multiply(0.45) };
+        for (i, bar) in shown.iter().enumerate() {
             let x = area.left() + i as f32 * (bw + gap);
-            let bh = h * bar;
-            if bh < 3.0 {
-                // a quiet floor, so silence and pause still show where the music goes
-                p.rect_filled(Rect::from_min_max(pos2(x, base - 3.0), pos2(x + bw, base)), 2, white(28));
-                continue;
-            }
+            let bh = (h * bar).max(3.0);
             p.rect_filled(Rect::from_min_max(pos2(x, base - bh), pos2(x + bw, base)), 3, accent);
             // the bars mirrored faintly below, as on a glossy shelf
             p.rect_filled(Rect::from_min_max(pos2(x, base + 4.0), pos2(x + bw, base + 4.0 + bh * 0.3)), 3, accent.gamma_multiply(0.16));
         }
-        if self.bars.iter().any(|v| *v > 0.001) {
+        if playing {
             ui.ctx().request_repaint();
         }
     }
@@ -4449,24 +5187,25 @@ impl App {
     }
 
     fn home_page(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                self.header(ui, "Home", "");
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                ui.add_space(8.0);
-                if self.busy.contains("home") {
-                    ui.spinner();
-                } else if icon_btn(ui, icon::ARROW_CLOCKWISE, None, 36.0).on_hover_text(format!("Find new picks ({})", self.home.age())).clicked() {
-                    self.refresh_home();
-                }
-            });
-        });
+        ui.label(RichText::new("Home").font(FontId::new(28.0, semibold())).color(TEXT));
+        ui.add_space(12.0);
+        if let Some(i) = tab_row(ui, &[("Overview", None), ("Made for you", None)], self.home_tab) {
+            self.home_tab = i;
+            let first = self.seen.insert((std::mem::discriminant(&View::Home), i));
+            self.view_since = if first { ui.input(|i| i.time) } else { 0.0 };
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.stage_page(ui);
+            if self.home_tab == 1 {
+                self.made_for_you(ui)
+            } else {
+                self.stage_page(ui)
+            }
             if self.home.shelves.is_empty() && self.busy.contains("home") {
-                ui.add_space(24.0);
-                ui.label(RichText::new("Updating picks").size(15.0).color(MUTED));
+                for _ in 0..2 {
+                    ui.add_space(16.0);
+                    ghost_heading(ui);
+                    ghost_cards(ui, 1, false);
+                }
             }
             ui.add_space(24.0);
         });
@@ -4480,7 +5219,8 @@ impl App {
         let songs: Vec<(String, String)> = self.lib.radio_songs.iter().filter(|(_, s)| seen.insert(s.to_lowercase())).cloned().collect();
         self.cover_header(ui, (icon::BROADCAST, white(24)), &[], "From the radio", "Heard on radio", &count(songs.len(), "song"));
         if songs.is_empty() {
-            ui.label(RichText::new("Play a station and its songs show up here").size(15.0).color(MUTED));
+            let sub = "Play a station and the songs it plays are listed here, ready to keep";
+            self.empty_state(ui, empty::Ghost::Covers(icon::BROADCAST), "Nothing heard yet", sub, &[empty::Go::Radio]);
             return;
         }
         let mut act: Option<(String, u8)> = None; // 0 play, 1 heart, 2 search
@@ -4633,7 +5373,10 @@ impl App {
         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
         self.art = ArtCache::new(&self.ctx); // textures belonged to the old renderer
         self.logo = logo_texture(&self.ctx);
+        self.avatar = avatar_texture(&self.ctx);
         self.view_since = 0.0;
+        self.seen = HashSet::from([(std::mem::discriminant(&self.view), 0)]);
+        self.page_since = 0.0;
         self.last_time = 0.0;
         #[cfg(windows)]
         {
@@ -4779,6 +5522,9 @@ impl App {
                         self.lib.settings = Default::default();
                     }
                     self.lib.setup_pending = false;
+                    self.lib.tour_pending = true;
+                    // a first day has nothing new to tell
+                    self.lib.seen_version = updater::VERSION.into();
                     self.lib.save();
                     self.apply_sound();
                 }
@@ -4941,8 +5687,9 @@ impl App {
         let key = library::artist_key(name);
         let mut owned = Vec::new();
         let mut seen = HashSet::new();
+        let known = discover::singers(&self.your_songs());
         for t in self.local.iter().chain(&self.lib.favorites).chain(&self.lib.recent).chain(self.lib.playlists.values().flatten()) {
-            if !t.is_radio() && library::artist_key(&shown(t).1) == key && seen.insert(t.key()) {
+            if !t.is_radio() && library::artist_key(&discover::singer(t, &known)) == key && seen.insert(t.key()) {
                 owned.push(t.clone());
             }
         }
@@ -4953,13 +5700,19 @@ impl App {
                 all.push(t.clone());
             }
         }
-        let covers: Vec<Track> = all.iter().take(4).cloned().collect();
+        let (title, photo) = match self.artist_photo(name) {
+            Some((proper, pic)) => (proper, Some(pic)),
+            None => (name.to_string(), None),
+        };
+        // the photo once it has loaded; a letter tile in the meantime would look like a missing picture
+        let photo = photo.filter(|p| self.art.get(p).is_some());
+        let covers: Vec<Track> = photo.into_iter().chain(all.iter().take(4).cloned()).collect();
         let meta = if self.busy.contains("artist") && online.is_empty() {
             format!("{} in your library · Finding more…", owned.len())
         } else {
             count(all.len(), "song")
         };
-        self.cover_header(ui, (icon::USER, white(24)), &covers, "Artist", name, &meta);
+        self.cover_header(ui, (icon::USER, white(24)), &covers, "Artist", &title, &meta);
         if !all.is_empty() && round_play(ui, self.aura.accent, false).on_hover_text("Play").clicked() {
             self.play_list(all.clone(), 0);
         }
@@ -4997,381 +5750,453 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
-        self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
         let before = self.lib.settings.clone();
         let accent = self.aura.accent;
-        ui.set_max_width(ui.available_width().min(900.0));
-        let narrow = ui.available_width() < 760.0;
-        if narrow {
-            let (_, icon, name) = CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
-            egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
-                for (category, icon, name) in CATEGORIES {
-                    ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
-                }
-            });
-        } else {
-            let tabs = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 20.0;
-                ui.spacing_mut().button_padding = vec2(0.0, 6.0);
-                for (category, icon, name) in CATEGORIES {
-                    let selected = self.category == category;
-                    let label = RichText::new(format!("{icon}  {name}")).font(FontId::new(15.0, semibold())).color(if selected { accent } else { TEXT2 });
-                    let r = ui.add(egui::Button::new(label).frame(false).min_size(vec2(0.0, 44.0))).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if r.clicked() {
-                        self.category = category;
+        let narrow = ui.available_width() < 720.0;
+        ui.horizontal_top(|ui| {
+            if !narrow {
+                // the categories down the side, as in a desktop app's preferences
+                ui.allocate_ui_with_layout(vec2(200.0, ui.available_height()), egui::Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(200.0);
+                    self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (category, icon, name) in CATEGORIES {
+                        if nav_item(ui, icon, name, None, self.category == category, None, accent) {
+                            self.category = category;
+                        }
                     }
-                    let t = ui.ctx().animate_bool_with_time(r.id.with("line"), selected, 0.16);
-                    let line = Rect::from_center_size(r.rect.center_bottom() - vec2(0.0, 1.5), vec2(r.rect.width() * t, 3.0));
-                    ui.painter().rect_filled(line, 2, accent.gamma_multiply(t));
-                }
-            });
-            ui.painter().hline(ui.max_rect().x_range(), tabs.response.rect.bottom(), Stroke::new(1.0, HAIR));
-        }
-        ui.add_space(20.0);
-        egui::ScrollArea::vertical().id_salt(self.category).auto_shrink(false).show(ui, |ui| {
-            match self.category {
-                Category::Appearance => {
-                    let s = &mut self.lib.settings;
-                    row(ui, "Background", "What fills the window behind everything", |ui| {
-                        segmented(
-                            ui,
-                            &mut s.background,
-                            &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
-                        );
-                    });
-                    row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (pal, label) in [
-                                (Palette::Artwork, "Artwork"),
-                                (Palette::Midnight, "Midnight"),
-                                (Palette::Ember, "Ember"),
-                                (Palette::Forest, "Forest"),
-                                (Palette::Rose, "Rose"),
-                                (Palette::Mono, "Mono"),
-                            ] {
-                                let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
-                                if swatch(ui, label, dot, s.palette == pal) {
-                                    s.palette = pal;
-                                }
-                            }
-                        });
-                    });
-                    row(ui, "Brightness", "Adjust the background intensity", |ui| {
-                        if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
-                            s.brightness = 0.2 + v * 0.8;
+                });
+                ui.add_space(32.0);
+            }
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width().min(780.0));
+                let (_, icon, name) = *CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
+                if narrow {
+                    self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
+                    egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
+                        for (category, icon, name) in CATEGORIES {
+                            ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
                         }
                     });
-                    row(ui, "Moving background", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
-
-                    row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
-                    row(ui, "Interface size", "Scale everything up or down", |ui| {
-                        segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
-                    });
+                    ui.add_space(16.0);
+                } else {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(name).font(FontId::new(24.0, semibold())).color(TEXT));
+                    ui.add_space(18.0);
                 }
-                Category::Playback => {
-                    let s = &mut self.lib.settings;
-                    row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
-                    row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
-                    row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
-                        segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
-                    });
-                    row(ui, "Equalizer", "Shape the sound", |ui| {
-                        segmented(ui, &mut s.eq, &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")]);
-                    });
-                    if s.eq == Eq::Custom {
-                        row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
+                egui::ScrollArea::vertical().id_salt(self.category).auto_shrink(false).show(ui, |ui| {
+                    egui::Frame::new().fill(white(8)).corner_radius(14).stroke(Stroke::new(1.0, HAIR)).inner_margin(Margin::symmetric(20, 6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.category {
+                            Category::Appearance => {
+                                let mut choose = false;
+                                let mut remove = false;
+                                let choosing = self.busy.contains("avatar");
+                                row(ui, "Profile picture", "Shown at the top right of every page", |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add_sized([54.0, 18.0], egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)));
-                                        let norm = (s.eq_bands[i] + 12.0) / 24.0;
-                                        if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
-                                            s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                                        match &self.avatar {
+                                            Some(tex) => egui::Image::new((tex.id(), Vec2::splat(40.0))).corner_radius(20).paint_at(ui, r),
+                                            None => {
+                                                ui.painter().circle_filled(r.center(), 20.0, accent.gamma_multiply(0.35));
+                                                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon::USER, FontId::proportional(18.0), TEXT);
+                                            }
                                         }
-                                        ui.add_sized(
-                                            [46.0, 18.0],
-                                            egui::Label::new(RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED)),
-                                        );
+                                        ui.add_space(8.0);
+                                        choose = ui.add_enabled(!choosing, egui::Button::new(if choosing { "Choosing…" } else { "Choose picture" })).clicked();
+                                        if self.avatar.is_some() {
+                                            remove = ui.button("Remove").clicked();
+                                        }
+                                    });
+                                });
+                                if choose {
+                                    self.spawn("avatar", || Msg::Avatar(picker::image().map(|p| save_avatar(&p))));
+                                }
+                                if remove {
+                                    let _ = std::fs::remove_file(avatar_path());
+                                    self.avatar = None;
+                                }
+                                let s = &mut self.lib.settings;
+                                row(ui, "Background", "What fills the window behind everything", |ui| {
+                                    segmented(
+                                        ui,
+                                        &mut s.background,
+                                        &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
+                                    );
+                                });
+                                row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (pal, label) in [
+                                            (Palette::Artwork, "Artwork"),
+                                            (Palette::Midnight, "Midnight"),
+                                            (Palette::Ember, "Ember"),
+                                            (Palette::Forest, "Forest"),
+                                            (Palette::Rose, "Rose"),
+                                            (Palette::Mono, "Mono"),
+                                        ] {
+                                            let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
+                                            if swatch(ui, label, dot, s.palette == pal) {
+                                                s.palette = pal;
+                                            }
+                                        }
+                                    });
+                                });
+                                row(ui, "Brightness", "Adjust the background intensity", |ui| {
+                                    if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
+                                        s.brightness = 0.2 + v * 0.8;
+                                    }
+                                });
+                                row(ui, "Moving background", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
+
+                                row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
+                                row(ui, "Interface size", "Scale everything up or down", |ui| {
+                                    segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
+                                });
+                            }
+                            Category::Playback => {
+                                let s = &mut self.lib.settings;
+                                row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
+                                row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
+                                row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
+                                    segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
+                                });
+                                row(ui, "Equalizer", "Shape the sound", |ui| {
+                                    segmented(
+                                        ui,
+                                        &mut s.eq,
+                                        &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")],
+                                    );
+                                });
+                                if s.eq == Eq::Custom {
+                                    row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_sized(
+                                                        [54.0, 18.0],
+                                                        egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)),
+                                                    );
+                                                    let norm = (s.eq_bands[i] + 12.0) / 24.0;
+                                                    if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
+                                                        s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                                    }
+                                                    ui.add_sized(
+                                                        [46.0, 18.0],
+                                                        egui::Label::new(
+                                                            RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED),
+                                                        ),
+                                                    );
+                                                });
+                                            }
+                                            if ui.button("Reset bands").clicked() {
+                                                s.eq_bands = [0.0; 5];
+                                            }
+                                        });
                                     });
                                 }
-                                if ui.button("Reset bands").clicked() {
-                                    s.eq_bands = [0.0; 5];
-                                }
-                            });
-                        });
-                    }
 
-                    row(ui, "Skip non-music parts", "Jump over intros, skits and outros in music videos, as marked on SponsorBlock", |ui| {
-                        toggle(ui, &mut s.skip_offtopic)
-                    });
-                }
-                Category::Library => {
-                    let mut rescan = false;
-                    row(ui, "Music folder", "Where Your files looks for songs", |ui| {
-                        let r = ui.add(input(&mut self.lib.music_dir, &format!("{}  Folder", icon::FOLDER_SIMPLE), ui.available_width().min(260.0), 14.0));
-                        rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                    });
-                    if rescan {
-                        self.lib.save();
-                        self.scan();
-                        self.toast("Rescanning your music folder");
-                    }
+                                row(
+                                    ui,
+                                    "Skip non-music parts",
+                                    "Jump over intros, skits and outros a music video adds to the song, where SponsorBlock users marked them",
+                                    |ui| toggle(ui, &mut s.skip_offtopic),
+                                );
+                            }
+                            Category::Library => {
+                                let mut rescan = false;
+                                row(ui, "Music folder", "Where Your files looks for songs", |ui| {
+                                    let r = ui.add(input(
+                                        &mut self.lib.music_dir,
+                                        &format!("{}  Folder", icon::FOLDER_SIMPLE),
+                                        ui.available_width().min(260.0),
+                                        14.0,
+                                    ));
+                                    rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                                });
+                                if rescan {
+                                    self.lib.save();
+                                    self.scan();
+                                    self.toast("Rescanning your music folder");
+                                }
 
-                    if self.cache_size.is_none() && !self.busy.contains("cache") {
-                        self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
-                    }
-                    let size = self.cache_size.unwrap_or(0);
-                    row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
-                        if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
-                            self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
-                        }
-                    });
-                    row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
-                        if ui.button("Import file").clicked() {
-                            self.import_modal = Some((String::new(), true));
-                        }
-                    });
-                    row(ui, "Backup & restore", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Back up library").clicked() {
-                                let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
-                                let path = (1..)
-                                    .map(|n| dir.join(if n == 1 { "sonavelt-backup.json".to_owned() } else { format!("sonavelt-backup-{n}.json") }))
-                                    .find(|p| !p.exists())
-                                    .unwrap();
-                                match self.lib.backup_to(&path) {
-                                    Ok(()) => self.toast(format!("Backup saved to {}", path.display())),
-                                    Err(e) => self.toast(format!("Couldn't back up: {e}")),
+                                if self.cache_size.is_none() && !self.busy.contains("cache") {
+                                    self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
                                 }
-                            }
-                            if ui.button("Restore").clicked() {
-                                self.restore_modal = Some((String::new(), true));
-                            }
-                        });
-                    });
-                }
-                Category::Recommendations => {
-                    let s = &mut self.lib.settings;
-                    row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
-                        segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
-                    });
-                    let fb = &self.lib.feedback;
-                    let desc =
-                        format!("{} songs and {} artists hidden from Home, {} songs un-hearted", fb.hidden.len(), fb.hidden_artists.len(), fb.unliked.len());
-                    let mut reset = false;
-                    row(ui, "What you've hidden", &desc, |ui| {
-                        reset = ui.button("Reset").clicked();
-                    });
-                    if reset {
-                        // keep blocked genres: that's a setting, not something the picks learned
-                        let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
-                        self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
-                        self.lib.save();
-                        self.refresh_home();
-                        self.toast("Recommendations reset");
-                    }
-                    let mut genres_changed = false;
-                    row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let mut remove = None;
-                            for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
-                                if chip(ui, &format!("{g}  {}", icon::X), false) {
-                                    remove = Some(i);
-                                }
-                            }
-                            if let Some(i) = remove {
-                                self.lib.feedback.hidden_genres.remove(i);
-                                genres_changed = true;
-                            }
-                            let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
-                            let g = self.genre_input.trim().to_lowercase();
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
-                                if !self.lib.feedback.hidden_genres.contains(&g) {
-                                    self.lib.feedback.hidden_genres.push(g);
-                                    genres_changed = true;
-                                }
-                                self.genre_input.clear();
-                            }
-                        });
-                    });
-                    if genres_changed {
-                        self.lib.save();
-                        self.refresh_home();
-                    }
-                }
-                Category::App => {
-                    let tray = self.tray.is_some();
-                    let s = &mut self.lib.settings;
-                    let desc =
-                        if tray { "Closing the window keeps the music going. Quit from the tray" } else { "No tray found on your desktop, so closing quits" };
-                    row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
-                    row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
-                    let mut action = None;
-                    let desc = match &self.update {
-                        Update::Idle => format!("You're on {}", updater::VERSION),
-                        Update::Checking => "Checking GitHub for a new release".into(),
-                        Update::UpToDate => format!("{} is the latest version", updater::VERSION),
-                        Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
-                        Update::Installing(v) => format!("Downloading {v}"),
-                        Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
-                        Update::Failed(e) => e.clone(),
-                    };
-                    row(ui, "Sonavelt", &desc, |ui| match &self.update {
-                        Update::Checking | Update::Installing(_) => {
-                            ui.spinner();
-                        }
-                        Update::Available(r) => {
-                            if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
-                                action = Some(1);
-                            }
-                        }
-                        Update::Ready(_) => {
-                            if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
-                                action = Some(2);
-                            }
-                        }
-                        _ => {
-                            if ui.button("Check for updates").clicked() {
-                                action = Some(0);
-                            }
-                        }
-                    });
-                    match action {
-                        Some(0) => self.check_update(false),
-                        Some(1) => self.install_update(),
-                        Some(2) => self.restart(ui.ctx()),
-                        _ => {}
-                    }
-                }
-                Category::Shortcuts => {
-                    let is_default = self.lib.settings.shortcuts.is_default();
-                    let avail = ui.available_width();
-                    let cols = if avail >= 760.0 { 2 } else { 1 };
-                    let gap = 36.0;
-                    let total_w = if cols == 2 { avail.min(860.0) } else { avail.min(480.0) };
-                    let col_w = if cols == 2 { (total_w - gap) / 2.0 } else { total_w };
-                    ui.allocate_ui_with_layout(vec2(total_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
-                        ui.set_min_width(total_w);
-                        ui.label(RichText::new("Click a shortcut, then press a new key. Esc cancels").size(13.0).color(TEXT2));
-                        if !is_default {
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Reset all").clicked() {
-                                    self.lib.settings.shortcuts = library::Shortcuts::default();
-                                    self.recording_shortcut = None;
-                                    self.shortcut_note = None;
-                                }
-                            });
-                        }
-                    });
-                    if let Some(note) = &self.shortcut_note {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(note).size(12.0).color(accent));
-                    }
-                    ui.add_space(12.0);
-                    let mut changed = false;
-                    let mut draw_row = |ui: &mut Ui, app: &mut Self, action: Action| {
-                        let recording = app.recording_shortcut == Some(action);
-                        let current = app.lib.settings.shortcuts.get(action).cloned();
-                        let is_action_default = current.as_ref() == Some(&action.default_binding());
-                        let label = if recording { "Press a key".to_owned() } else { current.as_ref().map(Binding::label).unwrap_or_else(|| "Not set".into()) };
-                        let label_color = if recording {
-                            accent
-                        } else if current.is_some() {
-                            TEXT
-                        } else {
-                            MUTED
-                        };
-                        let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
-                        let hovered = ui.rect_contains_pointer(row_rect);
-                        ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let label_w = (col_w - 186.0).max(120.0);
-                                ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
-                                    ui.set_min_width(label_w);
-                                    ui.add(egui::Label::new(RichText::new(action.label()).color(TEXT2)).truncate());
-                                });
-                                let fill = if recording { accent.gamma_multiply(0.16) } else { white(14) };
-                                let stroke = if recording { Stroke::new(1.0, accent) } else { Stroke::new(1.0, HAIR) };
-                                let btn = egui::Button::new(RichText::new(label).font(FontId::monospace(12.0)).color(label_color))
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(6));
-                                if ui.add_sized([116.0, 26.0], btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    app.recording_shortcut = if recording { None } else { Some(action) };
-                                    app.shortcut_note = None;
-                                }
-                                if current.is_some() {
-                                    let tint = if hovered { TEXT2 } else { white(55) };
-                                    if icon_btn(ui, icon::X, Some(tint), 26.0).on_hover_text("Remove shortcut").clicked() {
-                                        app.lib.settings.shortcuts.set(action, None);
-                                        app.recording_shortcut = None;
-                                        app.shortcut_note = None;
-                                        changed = true;
+                                let size = self.cache_size.unwrap_or(0);
+                                row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
+                                    if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
+                                        self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
                                     }
-                                } else {
-                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                                }
-                                if !is_action_default {
-                                    if icon_btn(ui, icon::ARROW_COUNTER_CLOCKWISE, None, 26.0).on_hover_text("Reset to default").clicked() {
-                                        app.shortcut_note = app
-                                            .lib
-                                            .settings
-                                            .shortcuts
-                                            .reset(action)
-                                            .map(|other| format!("{} moved from {}", action.default_binding().label(), other.label()));
-                                        app.recording_shortcut = None;
-                                        changed = true;
+                                });
+                                row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
+                                    if ui.button("Import file").clicked() {
+                                        self.import_modal = Some((String::new(), true));
                                     }
-                                } else {
-                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                });
+                                row(ui, "Backup & restore", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Back up library").clicked() {
+                                            let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
+                                            let path = (1..)
+                                                .map(|n| dir.join(if n == 1 { "sonavelt-backup.json".to_owned() } else { format!("sonavelt-backup-{n}.json") }))
+                                                .find(|p| !p.exists())
+                                                .unwrap();
+                                            match self.lib.backup_to(&path) {
+                                                Ok(()) => self.toast(format!("Backup saved to {}", path.display())),
+                                                Err(e) => self.toast(format!("Couldn't back up: {e}")),
+                                            }
+                                        }
+                                        if ui.button("Restore").clicked() {
+                                            self.restore_modal = Some((String::new(), true));
+                                        }
+                                    });
+                                });
+                            }
+                            Category::Recommendations => {
+                                let s = &mut self.lib.settings;
+                                row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
+                                    segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
+                                });
+                                let fb = &self.lib.feedback;
+                                let desc = format!(
+                                    "{} songs and {} artists hidden from Home, {} songs un-hearted",
+                                    fb.hidden.len(),
+                                    fb.hidden_artists.len(),
+                                    fb.unliked.len()
+                                );
+                                let mut reset = false;
+                                row(ui, "What you've hidden", &desc, |ui| {
+                                    reset = ui.button("Reset").clicked();
+                                });
+                                if reset {
+                                    // keep blocked genres: that's a setting, not something the picks learned
+                                    let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
+                                    self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
+                                    self.lib.save();
+                                    self.refresh_home();
+                                    self.toast("Recommendations reset");
                                 }
-                            });
-                        });
-                    };
-                    let draw_esc = |ui: &mut Ui| {
-                        let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
-                        ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let label_w = (col_w - 186.0).max(120.0);
-                                ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
-                                    ui.set_min_width(label_w);
-                                    ui.add(egui::Label::new(RichText::new("Close menu or cancel").color(TEXT2)).truncate());
+                                let mut genres_changed = false;
+                                row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut remove = None;
+                                        for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
+                                            if chip(ui, &format!("{g}  {}", icon::X), false) {
+                                                remove = Some(i);
+                                            }
+                                        }
+                                        if let Some(i) = remove {
+                                            self.lib.feedback.hidden_genres.remove(i);
+                                            genres_changed = true;
+                                        }
+                                        let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
+                                        let g = self.genre_input.trim().to_lowercase();
+                                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
+                                            if !self.lib.feedback.hidden_genres.contains(&g) {
+                                                self.lib.feedback.hidden_genres.push(g);
+                                                genres_changed = true;
+                                            }
+                                            self.genre_input.clear();
+                                        }
+                                    });
                                 });
-                                ui.allocate_ui_with_layout(vec2(116.0, 26.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                    ui.set_min_width(116.0);
-                                    ui.label(RichText::new("Esc").font(FontId::monospace(12.0)).color(MUTED));
-                                });
-                            });
-                        });
-                    };
-                    // Pair into two columns on wide screens so every shortcut fits without scrolling.
-                    let rows = Action::ALL.len() + 1;
-                    let per_col = rows.div_ceil(cols);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for r in 0..per_col {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for c in 0..cols {
-                                let idx = c * per_col + r;
-                                if let Some(&action) = Action::ALL.get(idx) {
-                                    draw_row(ui, self, action);
-                                } else if idx == Action::ALL.len() {
-                                    draw_esc(ui);
+                                if genres_changed {
+                                    self.lib.save();
+                                    self.refresh_home();
                                 }
                             }
-                        });
-                    }
-                    if changed {
-                        self.lib.save();
-                    }
-                }
-            }
-            ui.add_space(40.0);
+                            Category::App => {
+                                let tray = self.tray.is_some();
+                                let s = &mut self.lib.settings;
+                                let desc = if tray {
+                                    "Closing the window keeps the music going. Quit from the tray"
+                                } else {
+                                    "No tray found on your desktop, so closing quits"
+                                };
+                                row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+                                row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
+                                let mut tour = false;
+                                row(ui, "Tour", "A short look around the app, as on the first day", |ui| tour = ui.button("Show the tour").clicked());
+                                if tour {
+                                    self.start_tour();
+                                }
+                                let mut action = None;
+                                let desc = match &self.update {
+                                    Update::Idle => format!("You're on {}", updater::VERSION),
+                                    Update::Checking => "Checking GitHub for a new release".into(),
+                                    Update::UpToDate => format!("{} is the latest version", updater::VERSION),
+                                    Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
+                                    Update::Installing(v) => format!("Downloading {v}"),
+                                    Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
+                                    Update::Failed(e) => e.clone(),
+                                };
+                                row(ui, "Sonavelt", &desc, |ui| match &self.update {
+                                    Update::Checking | Update::Installing(_) => {
+                                        ui.spinner();
+                                    }
+                                    Update::Available(r) => {
+                                        if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
+                                            action = Some(1);
+                                        }
+                                    }
+                                    Update::Ready(_) => {
+                                        if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
+                                            action = Some(2);
+                                        }
+                                    }
+                                    _ => {
+                                        if ui.button("Check for updates").clicked() {
+                                            action = Some(0);
+                                        }
+                                    }
+                                });
+                                match action {
+                                    Some(0) => self.check_update(false),
+                                    Some(1) => self.install_update(),
+                                    Some(2) => self.restart(ui.ctx()),
+                                    _ => {}
+                                }
+                            }
+                            Category::Shortcuts => {
+                                let is_default = self.lib.settings.shortcuts.is_default();
+                                let avail = ui.available_width();
+                                let cols = if avail >= 760.0 { 2 } else { 1 };
+                                let gap = 36.0;
+                                let total_w = if cols == 2 { avail.min(860.0) } else { avail.min(480.0) };
+                                let col_w = if cols == 2 { (total_w - gap) / 2.0 } else { total_w };
+                                ui.allocate_ui_with_layout(vec2(total_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_min_width(total_w);
+                                    ui.label(RichText::new("Click a shortcut, then press a new key. Esc cancels").size(13.0).color(TEXT2));
+                                    if !is_default {
+                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.button("Reset all").clicked() {
+                                                self.lib.settings.shortcuts = library::Shortcuts::default();
+                                                self.recording_shortcut = None;
+                                                self.shortcut_note = None;
+                                            }
+                                        });
+                                    }
+                                });
+                                if let Some(note) = &self.shortcut_note {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(note).size(12.0).color(accent));
+                                }
+                                ui.add_space(12.0);
+                                let mut changed = false;
+                                let mut draw_row = |ui: &mut Ui, app: &mut Self, action: Action| {
+                                    let recording = app.recording_shortcut == Some(action);
+                                    let current = app.lib.settings.shortcuts.get(action).cloned();
+                                    let is_action_default = current.as_ref() == Some(&action.default_binding());
+                                    let label = if recording {
+                                        "Press a key".to_owned()
+                                    } else {
+                                        current.as_ref().map(Binding::label).unwrap_or_else(|| "Not set".into())
+                                    };
+                                    let label_color = if recording {
+                                        accent
+                                    } else if current.is_some() {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    };
+                                    let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
+                                    let hovered = ui.rect_contains_pointer(row_rect);
+                                    ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let label_w = (col_w - 186.0).max(120.0);
+                                            ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                                                ui.set_min_width(label_w);
+                                                ui.add(egui::Label::new(RichText::new(action.label()).color(TEXT2)).truncate());
+                                            });
+                                            let fill = if recording { accent.gamma_multiply(0.16) } else { white(14) };
+                                            let stroke = if recording { Stroke::new(1.0, accent) } else { Stroke::new(1.0, HAIR) };
+                                            let btn = egui::Button::new(RichText::new(label).font(FontId::monospace(12.0)).color(label_color))
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(6));
+                                            if ui.add_sized([116.0, 26.0], btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                                app.recording_shortcut = if recording { None } else { Some(action) };
+                                                app.shortcut_note = None;
+                                            }
+                                            if current.is_some() {
+                                                let tint = if hovered { TEXT2 } else { white(55) };
+                                                if icon_btn(ui, icon::X, Some(tint), 26.0).on_hover_text("Remove shortcut").clicked() {
+                                                    app.lib.settings.shortcuts.set(action, None);
+                                                    app.recording_shortcut = None;
+                                                    app.shortcut_note = None;
+                                                    changed = true;
+                                                }
+                                            } else {
+                                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                            }
+                                            if !is_action_default {
+                                                if icon_btn(ui, icon::ARROW_COUNTER_CLOCKWISE, None, 26.0).on_hover_text("Reset to default").clicked() {
+                                                    app.shortcut_note = app
+                                                        .lib
+                                                        .settings
+                                                        .shortcuts
+                                                        .reset(action)
+                                                        .map(|other| format!("{} moved from {}", action.default_binding().label(), other.label()));
+                                                    app.recording_shortcut = None;
+                                                    changed = true;
+                                                }
+                                            } else {
+                                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                            }
+                                        });
+                                    });
+                                };
+                                let draw_esc = |ui: &mut Ui| {
+                                    let (row_rect, _) = ui.allocate_exact_size(vec2(col_w, 40.0), Sense::hover());
+                                    ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, white(10)));
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let label_w = (col_w - 186.0).max(120.0);
+                                            ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                                                ui.set_min_width(label_w);
+                                                ui.add(egui::Label::new(RichText::new("Close menu or cancel").color(TEXT2)).truncate());
+                                            });
+                                            ui.allocate_ui_with_layout(
+                                                vec2(116.0, 26.0),
+                                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                                |ui| {
+                                                    ui.set_min_width(116.0);
+                                                    ui.label(RichText::new("Esc").font(FontId::monospace(12.0)).color(MUTED));
+                                                },
+                                            );
+                                        });
+                                    });
+                                };
+                                // Pair into two columns on wide screens so every shortcut fits without scrolling.
+                                let rows = Action::ALL.len() + 1;
+                                let per_col = rows.div_ceil(cols);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for r in 0..per_col {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for c in 0..cols {
+                                            let idx = c * per_col + r;
+                                            if let Some(&action) = Action::ALL.get(idx) {
+                                                draw_row(ui, self, action);
+                                            } else if idx == Action::ALL.len() {
+                                                draw_esc(ui);
+                                            }
+                                        }
+                                    });
+                                }
+                                if changed {
+                                    self.lib.save();
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(40.0);
+                });
+            });
         });
         if self.lib.settings != before {
             self.apply_sound();
@@ -5397,6 +6222,10 @@ fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
         ui.add_space(16.0);
         return;
     }
+    // a hairline between the rows of a panel, none above the first
+    if ui.min_rect().height() > 1.0 {
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() - 4.0, Stroke::new(1.0, HAIR));
+    }
     ui.horizontal(|ui| {
         // fixed-width label column so every control starts on the same line
         let label_w = (ui.available_width() * 0.42).clamp(220.0, 360.0);
@@ -5415,20 +6244,19 @@ fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
             control(ui);
         });
     });
-    let r = ui.min_rect();
-    ui.painter().hline(r.x_range(), ui.cursor().top() + 4.0, Stroke::new(1.0, HAIR));
-    ui.add_space(8.0);
+    ui.add_space(12.0);
 }
 
 fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
     let font = FontId::proportional(14.0);
     let widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), TEXT).size().x + 28.0).collect();
+    let id = ui.next_auto_id();
     let (r, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 8.0, 40.0), Sense::hover());
     ui.painter().rect_filled(r, 10, white(18));
     let mut x = r.left() + 4.0;
     for ((v, label), w) in options.iter().zip(widths) {
         let cell = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(w, 32.0));
-        let resp = ui.interact(cell, ui.id().with(label), Sense::click());
+        let resp = ui.interact(cell, id.with(label), Sense::click());
         let selected = *v == *value;
         let sel = ui.ctx().animate_bool_with_time(resp.id, selected, 0.18);
         let p = ui.painter();
@@ -5478,7 +6306,7 @@ mod tests {
 
     #[test]
     fn offline_keeps_what_plays_and_starts_at_the_next_one() {
-        let t = |n: &str| Track { title: n.into(), artist: String::new(), source: Source::YouTube(n.into()), duration: None, art: None };
+        let t = |n: &str| Track { title: n.into(), artist: String::new(), source: Source::YouTube(n.into()), duration: None, art: None, album: None };
         let list = vec![t("a"), t("b"), t("c"), t("d")];
         let ok = |x: &Track| x.title != "b" && x.title != "c";
         let (kept, i) = playable(list.clone(), 1, ok).unwrap();
@@ -5489,7 +6317,7 @@ mod tests {
     }
 
     fn station(name: &str, tags: &str) -> Track {
-        Track { title: name.into(), artist: tags.into(), source: Source::Radio(format!("http://{name}")), duration: None, art: None }
+        Track { title: name.into(), artist: tags.into(), source: Source::Radio(format!("http://{name}")), duration: None, art: None, album: None }
     }
 
     #[test]
@@ -5511,6 +6339,10 @@ mod tests {
         // same seed, same order; another seed, another order
         assert_eq!(radio_picks(&played, None, 42, cached).0.iter().map(Track::key).collect::<Vec<_>>(), list.iter().map(Track::key).collect::<Vec<_>>());
         assert_ne!(radio_picks(&played, None, 7, cached).0.iter().map(Track::key).collect::<Vec<_>>(), list.iter().map(Track::key).collect::<Vec<_>>());
+        // two stations of one network show once
+        let twin = |n: &str| Track { art: Some("https://logo".into()), ..station(n, "pop") };
+        let (list, _) = radio_picks(&[], None, 1, |tag: &str| tag.is_empty().then(|| vec![twin("x"), twin("y")]));
+        assert_eq!(list.iter().filter(|t| t.art.as_deref() == Some("https://logo")).count(), 1);
     }
 
     #[test]
@@ -5532,7 +6364,7 @@ mod tests {
 
     #[test]
     fn offline_playlist_keeps_order_without_duplicates_or_live_stations() {
-        let track = |source| Track { title: String::new(), artist: String::new(), source, duration: None, art: None };
+        let track = |source| Track { title: String::new(), artist: String::new(), source, duration: None, art: None, album: None };
         let a = track(Source::YouTube("a".into()));
         let b = track(Source::YouTube("b".into()));
         let saved = track(Source::YouTube("saved".into()));
@@ -5548,6 +6380,7 @@ mod tests {
             source: Source::Radio(title.into()),
             duration: d,
             art: None,
+            album: None,
         };
         let list =
             [t("Runaway", "AURORA", Some(250.0)), t("Hello", "Adele", None), t("Murder Song", "AURORA", Some(190.0)), t("Runaway", "AURORA", Some(250.0))];
@@ -5557,8 +6390,9 @@ mod tests {
 
     #[test]
     fn youtube_titles_are_shown_without_upload_notes() {
-        let yt =
-            |title: &str, ch: &str| shown(&Track { title: title.into(), artist: ch.into(), source: Source::YouTube("x".into()), duration: None, art: None });
+        let yt = |title: &str, ch: &str| {
+            shown(&Track { title: title.into(), artist: ch.into(), source: Source::YouTube("x".into()), duration: None, art: None, album: None })
+        };
         assert_eq!(yt("AURORA - Runaway (Official Video)", "AURORAVEVO"), ("Runaway".into(), "AURORA".into()));
         assert_eq!(yt("Runaway", "AURORA - Topic"), ("Runaway".into(), "AURORA".into()));
         assert_eq!(yt("Top 40 Songs This Week - November 28th", "Top Hits"), ("Top 40 Songs This Week - November 28th".into(), "Top Hits".into()));

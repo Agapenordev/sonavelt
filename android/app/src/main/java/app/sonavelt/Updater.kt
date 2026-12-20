@@ -14,7 +14,7 @@ object Updater {
     /** Release asset holding the APK; desktop releases without one aren't updates for this app. */
     const val ASSET = "sonavelt-android.apk"
 
-    data class Release(val version: String, val url: String)
+    data class Release(val version: String, val url: String, val notes: List<String> = emptyList())
 
     /** The latest release if it's newer than this build and has an APK; null when up to date. Throws when GitHub can't be reached. */
     fun check(): Release? {
@@ -27,7 +27,7 @@ object Updater {
             if (!newer(version, VERSION)) return null
             val assets = j.optJSONArray("assets") ?: return null
             val url = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.optString("name") == ASSET }?.optString("browser_download_url")
-            return url?.let { Release(version, it) }
+            return url?.let { Release(version, it, notes(j.optString("body"))) }
         } finally { c.disconnect() }
     }
 
@@ -55,6 +55,19 @@ object Updater {
             Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+    }
+
+    /** What changed in this build, from its CHANGELOG.md section (put in at build time). */
+    val whatsNew: List<String> by lazy { notes(BuildConfig.CHANGES) }
+
+    /** The lines under `## version` in a changelog. */
+    fun changes(changelog: String, version: String): List<String> =
+        "\n$changelog".split("\n## ").drop(1).firstOrNull { it.trim().split(Regex("\\s+")).firstOrNull() == version }?.let(::notes).orEmpty()
+
+    /** The points of a release's notes: its `- ` or `* ` lines, without GitHub's "by @someone in <link>". */
+    fun notes(text: String): List<String> = text.lines().mapNotNull { l ->
+        val t = l.trim()
+        (t.removePrefix("- ").takeIf { it != t } ?: t.removePrefix("* ").takeIf { it != t })?.substringBefore(" by @")?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     /** Numeric dotted-version comparison: is `a` newer than `b`? */

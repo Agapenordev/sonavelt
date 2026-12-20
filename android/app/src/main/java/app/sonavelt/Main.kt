@@ -6,6 +6,9 @@ import android.app.Application
 import android.content.ComponentName
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -51,6 +54,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Density
@@ -109,11 +113,14 @@ fun Root(app: AppState) {
             BackHandler(app.stack.size > 1) { app.back() }
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
-                    // each page fades in quickly, like the desktop's view change
-                    key(view, app.viewSince) {
+                    // the page glides in from the side it lies on: a tab from its place in the row, a page
+                    // opened from the right, going back from the left; a little slower the first time it opens
+                    key(view, app.navs) {
                         val a = remember { Animatable(0f) }
-                        LaunchedEffect(Unit) { a.animateTo(1f, tween(120, easing = EaseOut)) }
-                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value }) { Screen(app, view) }
+                        val first = remember { app.firstOpen }
+                        LaunchedEffect(Unit) { a.animateTo(1f, tween(if (first) 200 else 120, easing = EaseOut)) }
+                        val dir = app.pageDir
+                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationX = dir * (1 - a.value) * 24.dp.toPx() }) { Screen(app, view) }
                     }
                 }
                 if (view != View.NowPlaying) {
@@ -125,6 +132,9 @@ fun Root(app: AppState) {
             Toast(app)
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
+            if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
+            if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
+            app.tour?.let { TourOverlay(app, it) }
         }
     }
 }
@@ -140,8 +150,12 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Favorites, View.Recent, View.Queue -> ListPage(app, view)
     View.Heard -> HeardPage(app)
     View.Settings -> SettingsPage(app)
+    is View.SettingsCat -> SettingsCatPage(app, view.cat)
     is View.Playlist -> PlaylistPage(app, view.name)
     is View.Mix -> MixPage(app, view.i)
+    View.Discover -> DiscoverPage(app)
+    is View.Artist -> ArtistPage(app, view.name)
+    is View.Album -> AlbumPage(app, view.name)
 }
 
 /** The aura (or blurred cover, or plain ink) behind everything; it drifts continuously, and only a few frames a second when idle. */
@@ -182,13 +196,14 @@ private fun Dock(app: AppState) {
     val t = app.current ?: return
     val (title, artist) = shown(t)
     // a full-width strip with a hairline on top, like the desktop's player
-    Box(Modifier.fillMaxWidth().height(64.dp).background(black(150)).tap { app.go(View.NowPlaying) }) {
+    Box(Modifier.fillMaxWidth().height(64.dp).background(black(150)).mark(app, "dock").tap { app.go(View.NowPlaying) }) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(HAIR))
         Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             ArtImage(t, 8, Modifier.size(48.dp))
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 T(title, 14, TEXT, SemiBold)
                 T(if (t.isRadio) app.radioNow ?: artist else artist, 13, TEXT2)
+                if (t.isRadio) LiveMark(app)
             }
             HeartBtn(app.lib.isFav(t)) { app.toggleFav(t) }
             PlayBtn(app.playing, app.loading(), 40.dp) { app.togglePlay() }
@@ -204,13 +219,30 @@ private fun Dock(app: AppState) {
     }
 }
 
+/** Whether a station is on: the on-air mark, swelling with the music, and a word. */
+@Composable
+fun LiveMark(app: AppState) {
+    val on = app.playing && !app.loading()
+    val (word, color) = when {
+        app.loading() -> "Tuning in" to MUTED
+        on -> "Live" to app.accent
+        else -> "Live, paused" to MUTED
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OnAir(app.level, on, app.accent)
+        T(word, 12, color, SemiBold, modifier = Modifier.padding(start = 4.dp))
+    }
+}
+
 @Composable
 private fun Tabs(app: AppState) {
     val root = app.stack.first()
     Row(Modifier.fillMaxWidth().background(black(150)).navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for ((glyph, label, v) in listOf(Triple(Ic.HOUSE, "Home", View.Home), Triple(Ic.MAGNIFYING_GLASS, "Search", View.YouTube), Triple(Ic.RADIO, "Radio", View.Radio), Triple(Ic.BOOKS, "Library", View.Library))) {
+        val tabs = listOf(Triple(Ic.HOUSE, "Home", "home"), Triple(Ic.MAGNIFYING_GLASS, "Search", "search"), Triple(Ic.COMPASS, "Discover", "discover"), Triple(Ic.RADIO, "Radio", "radio"), Triple(Ic.BOOKS, "Library", "library"))
+        for ((v, tab) in TABS.zip(tabs)) {
+            val (glyph, label, mark) = tab
             val on = root == v
-            Column(Modifier.weight(1f).tap { app.tab(v) }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.weight(1f).mark(app, "tab-$mark").tap { app.tab(v) }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(glyph, 22, if (on) TEXT else TEXT2)
                 T(label, 11, if (on) TEXT else TEXT2, if (on) SemiBold else Sans)
             }
@@ -262,6 +294,84 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
             Box(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(1.dp).background(HAIR))
             MenuItem(Ic.EYE_SLASH, "Not interested") { act(RowAct.Hide(m.i)) }
             MenuItem(Ic.PROHIBIT, "Don't recommend this artist") { act(RowAct.HideArtist(m.i)) }
+        }
+    }
+}
+
+/** Notifications: a new version with what changed in it, and what's new in this one. */
+@Composable
+private fun NoticesSheet(app: AppState) = Sheet({ app.notices = false }) {
+    T("Notifications", 22, TEXT, SemiBold)
+    Spacer(Modifier.height(16.dp))
+    LazyColumn(Modifier.heightIn(max = 560.dp)) {
+        item {
+            val u = app.update
+            val update = u is Update.Available || u is Update.Installing
+            when (u) {
+                is Update.Available -> Notice(Ic.ARROW_CIRCLE_UP, app.accent, "Sonavelt ${u.release.version} is out", "You're on $VERSION", u.release.notes) {
+                    Pill("Update to ${u.release.version}", app.accent, INK, Ic.DOWNLOAD_SIMPLE) { app.installUpdate() }
+                }
+                is Update.Installing -> Notice(Ic.ARROW_CIRCLE_UP, app.accent, "Downloading Sonavelt ${u.version}", null, emptyList()) { Spinner() }
+                else -> {}
+            }
+            if (Updater.whatsNew.isNotEmpty()) {
+                if (update) Box(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(1.dp).background(HAIR))
+                Notice(Ic.SPARKLE, TEXT, "What's new in $VERSION", "The version you're on", Updater.whatsNew) {}
+            } else if (!update) T("Nothing new", 14, MUTED)
+        }
+    }
+}
+
+@Composable
+private fun Notice(glyph: String, color: androidx.compose.ui.graphics.Color, title: String, sub: String?, points: List<String>, action: @Composable () -> Unit) {
+    Row {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(white(16)), contentAlignment = Alignment.Center) { Icon(glyph, 18, color) }
+        Column(Modifier.weight(1f).padding(start = 14.dp)) {
+            T(title, 16, TEXT, SemiBold, lines = 2)
+            sub?.let { T(it, 13, TEXT2) }
+            Spacer(Modifier.height(10.dp))
+            action()
+            points.forEach { p ->
+                Row(Modifier.padding(top = 8.dp)) {
+                    Box(Modifier.padding(top = 8.dp, end = 10.dp).size(4.dp).clip(RoundedCornerShape(2.dp)).background(TEXT2))
+                    T(p, 14, TEXT2, lines = 4)
+                }
+            }
+        }
+    }
+}
+
+/** A new playlist, or one imported from a Spotify or YouTube link or a file. */
+@Composable
+private fun AddSheet(app: AppState) {
+    var name by remember { mutableStateOf("") }
+    var link by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    // the sheet stays up while the file picker is open, or its answer would have nowhere to go
+    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            app.adding = false
+            val shown = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            app.importFile(uri, shown ?: "Imported.m3u")
+        }
+    }
+    fun create() { name.trim().takeIf { it.isNotEmpty() }?.let { app.adding = false; app.newPlaylist(it) } }
+    fun import() { if (link.isNotBlank()) { app.adding = false; app.importLink(link) } }
+    Sheet({ app.adding = false }) {
+        T("New playlist", 22, TEXT, SemiBold)
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Input(name, "Name it", { name = it }, Modifier.weight(1f), 15, Ic.PLAYLIST, ImeAction.Done) { create() }
+            if (name.isNotBlank()) Box(Modifier.padding(start = 8.dp)) { Pill("Create", app.accent, INK) { create() } }
+        }
+        Box(Modifier.fillMaxWidth().padding(vertical = 20.dp).height(1.dp).background(HAIR))
+        T("Import a playlist", 22, TEXT, SemiBold)
+        T("Paste a Spotify or YouTube playlist link, or pick an .m3u file or a Spotify export .csv", 13, TEXT2, lines = 3)
+        Spacer(Modifier.height(10.dp))
+        Input(link, "https://open.spotify.com/playlist/…", { link = it }, Modifier.fillMaxWidth(), 15, Ic.LINK, ImeAction.Go) { import() }
+        Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Import", if (link.isNotBlank()) app.accent else white(26), if (link.isNotBlank()) INK else TEXT2, Ic.DOWNLOAD_SIMPLE) { import() }
+            Pill("Pick a file", white(26), TEXT, Ic.FILE_TEXT) { file.launch(arrayOf("*/*")) }
         }
     }
 }

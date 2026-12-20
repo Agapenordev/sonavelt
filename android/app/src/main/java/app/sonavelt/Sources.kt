@@ -18,6 +18,7 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
@@ -138,6 +139,18 @@ object YouTube {
         return info.name?.takeIf { it.isNotBlank() }?.let(::plainText) to out
     }
 
+    /** The first `n` songs YouTube Music finds: its own copies of the recordings, not music videos. */
+    fun songSearch(q: String, n: Int): List<Track> {
+        val handler = yt.searchQHFactory.fromQuery(q, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), "")
+        return SearchInfo.getInfo(yt, handler).relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { it.toTrack() }.take(n)
+    }
+
+    /** The first `n` albums YouTube Music finds: title, artist and address. */
+    fun albumSearch(q: String, n: Int): List<Triple<String, String, String>> {
+        val handler = yt.searchQHFactory.fromQuery(q, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS), "")
+        return SearchInfo.getInfo(yt, handler).relatedItems.filterIsInstance<PlaylistInfoItem>().take(n).map { Triple(plainText(it.name), it.uploaderName.orEmpty(), it.url) }
+    }
+
     /** YouTube Music's radio for a video: closer to the seed than the plain Mix, which drifts into hits. */
     fun mix(id: String, n: Int): List<Track> = listOf("RDAMVM$id", "RD$id").firstNotNullOfOrNull { list ->
         runCatching { PlaylistInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id&list=$list").relatedItems.mapNotNull { it.toTrack() } }
@@ -199,12 +212,23 @@ fun curatedRadios(): List<Track> = listOf(
     listOf("Lush", "SomaFM · sensual vocals", "https://ice1.somafm.com/lush-128-mp3", "https://somafm.com/img3/lush-400.jpg"),
     listOf("Radio Paradise", "eclectic rock & more", "https://stream.radioparadise.com/mp3-192", "https://radioparadise.com/apple-touch-icon.png"),
     listOf("FIP", "Radio France · jazz/world/everything", "https://icecast.radiofrance.fr/fip-midfi.mp3", "https://www.fip.fr/dist/favicons/logo-120.png"),
-    listOf("FIP Groove", "Radio France · funk & soul", "https://icecast.radiofrance.fr/fipgroove-midfi.mp3", "https://www.fip.fr/dist/favicons/logo-120.png"),
+    listOf("FIP Groove", "Radio France · funk & soul", "https://icecast.radiofrance.fr/fipgroove-midfi.mp3", "https://www.radiofrance.fr/dist/favicons/logo-120.png"),
     listOf("KEXP 90.3", "Seattle · indie", "https://kexp-mp3-128.streamguys1.com/kexp128.mp3", "https://www.kexp.org/apple-touch-icon.png"),
     listOf("NTS 1", "London · underground", "https://stream-relay-geo.ntslive.net/stream", "https://www.nts.live/apple-touch-icon.png"),
     listOf("Nightride FM", "synthwave", "https://stream.nightride.fm/nightride.mp3", "https://nightride.fm/thumbnail.png"),
     listOf("Chillsynth", "chill synthwave", "https://stream.nightride.fm/chillsynth.mp3", "https://nightride.fm/thumbnail.png"),
     listOf("Jazz24", "straight-ahead jazz", "https://live.wostreaming.net/direct/ppm-jazz24mp3-ibc1", "https://www.jazz24.org/apple-touch-icon.png"),
+    listOf("Indie Pop Rocks", "SomaFM · indie pop", "https://ice1.somafm.com/indiepop-128-mp3", "https://somafm.com/img3/indiepop-400.jpg"),
+    listOf("Boot Liquor", "SomaFM · americana", "https://ice1.somafm.com/bootliquor-128-mp3", "https://somafm.com/img3/bootliquor-400.jpg"),
+    listOf("Space Station Soma", "SomaFM · space electronica", "https://ice1.somafm.com/spacestation-128-mp3", "https://somafm.com/img3/spacestation-400.jpg"),
+    listOf("Seven Inch Soul", "SomaFM · vintage soul", "https://ice1.somafm.com/7soul-128-mp3", "https://somafm.com/img3/7soul-400.jpg"),
+    listOf("Sonic Universe", "SomaFM · jazz from far out", "https://ice1.somafm.com/sonicuniverse-128-mp3", "https://somafm.com/img3/sonicuniverse-400.jpg"),
+    listOf("Beat Blender", "SomaFM · deep house", "https://ice1.somafm.com/beatblender-128-mp3", "https://somafm.com/img3/beatblender-400.jpg"),
+    listOf("Fluid", "SomaFM · instrumental hip-hop", "https://ice1.somafm.com/fluid-128-mp3", "https://somafm.com/img3/fluid-400.jpg"),
+    listOf("Suburbs of Goa", "SomaFM · desi beats", "https://ice1.somafm.com/suburbsofgoa-128-mp3", "https://somafm.com/img3/suburbsofgoa-400.jpg"),
+    listOf("Folk Forward", "SomaFM · indie folk", "https://ice1.somafm.com/folkfwd-128-mp3", "https://somafm.com/img3/folkfwd-400.jpg"),
+    listOf("Radio Meuh", "France · grooves from everywhere", "https://radiomeuh.ice.infomaniak.ch/radiomeuh-128.mp3", "https://www.radiomeuh.com/android-icon-192x192.png"),
+    listOf("WFMU", "New Jersey · freeform", "https://stream0.wfmu.org/freeform-128k", "https://www.wfmu.org/apple-touch-icon.png"),
     listOf(
         "BBC Radio 1", "UK · pop & dance",
         "http://as-hls-ww-live.akamaized.net/pool_904/live/ww/bbc_radio_one/bbc_radio_one.isml/bbc_radio_one-audio%3d96000.norewind.m3u8",
@@ -237,10 +261,15 @@ fun radioSearch(cache: File, q: String, byTag: Boolean): List<Track> {
     val stations = (0 until list.length()).map { list.getJSONObject(it) }.filter { q.isNotEmpty() && !byTag || musicStation(it) }.mapNotNull(::station)
     // radio-browser still lists some streams that have moved or died; check them all at once
     val alive = runBlocking(Dispatchers.IO) { stations.map { async { streamAlive(it.ref) != false } }.awaitAll() }
-    val live = stations.filterIndexed { i, _ -> alive[i] }
+    // radio-browser often lists one station several times: each once, with the most votes
+    val seen = HashSet<String>()
+    val live = stations.filterIndexed { i, t -> alive[i] && seen.add(sameName(t.title)) }
     radioListFile(cache, q, byTag)?.let { f -> f.parentFile?.mkdirs(); runCatching { f.writeText(Library.json.encodeToString(live)) } }
     return live
 }
+
+/** A station name with only its letters and digits, lowercased: "Radio 1 (UK)" and "RADIO 1 UK" match. */
+fun sameName(name: String) = name.filter { it.isLetterOrDigit() }.lowercase()
 
 /** Tags of talk, news, sport and religious stations. */
 private val TALK = setOf(
@@ -303,11 +332,21 @@ fun cleanIcy(title: String): String? {
 
 // ---------- lyrics ----------
 
-class Lyrics(val synced: Boolean, val lines: List<Pair<Double, String>>)
+/** A song's words. Synced ones also keep LRCLIB's own timings (`raw`, for the album recording of `length` seconds
+ *  by `artist`), so they can be fitted to the upload; `fit` is how they were. */
+class Lyrics(
+    val synced: Boolean,
+    val lines: List<Pair<Double, String>>,
+    val raw: List<Pair<Double, String>> = emptyList(),
+    val length: Double = 0.0,
+    val artist: String = "",
+    val title: String = "",
+    val fit: Fit? = null,
+)
 
 fun lyrics(t: Track): Lyrics {
     // the search drops "(Instrumental)" with the other brackets, and would find the sung version's words
-    if ("instrumental" in t.title.lowercase()) throw java.io.IOException("No lyrics: instrumental")
+    if ("instrumental" in plainText(t.title).lowercase()) throw java.io.IOException("No lyrics: instrumental")
     val (artist, title) = cleanTitle(t)
     fun search(vararg q: Pair<String, String>): List<JSONObject> {
         val a = JSONArray(getText(query("https://lrclib.net/api/search", *q)))
@@ -318,25 +357,53 @@ fun lyrics(t: Track): Lyrics {
     // the channel isn't always the artist (lyrics channels, re-uploads)
     if (hits.isEmpty()) hits = search("q" to title)
     // "Artist - Song" names the artist for sure; a bare song title only has the channel
-    val hit = bestLyrics(hits, artist, " - " in t.title, t.duration) ?: throw java.io.IOException("No lyrics found")
-    hit.str("syncedLyrics")?.let { return Lyrics(true, stretch(parseLrc(it), t, hit.optDouble("duration", Double.NaN))) }
-    return Lyrics(false, hit.str("plainLyrics").orEmpty().lines().map { 0.0 to it })
+    val sure = " - " in t.title || artist != t.artist.removeSuffix(" - Topic")
+    val hit = bestLyrics(hits, artist, sure, title, t.duration) ?: throw java.io.IOException("No lyrics found")
+    return lyricsFrom(t, hit)
 }
 
-/** A slowed or sped-up upload only finds the original's lyrics: spread its timings over this version's length. */
-fun stretch(lines: List<Pair<Double, String>>, t: Track, theirs: Double): List<Pair<Double, String>> {
-    val variant = listOf("slowed", "sped up", "speed up", "nightcore", "reverb").any { it in t.title.lowercase() }
-    val k = t.duration?.let { it / theirs } ?: Double.NaN
-    // a music video's intro also changes the length; only scale versions that say they're remakes
-    return if (variant && k in 0.5..2.0 && kotlin.math.abs(k - 1) > 0.02) lines.map { (ts, l) -> ts * k to l } else lines
+/** Where a lyric line at `ts` falls in the upload: after the parts without music that come before it (a music
+ *  video's intro, a skit). */
+fun lyricTime(ts: Double, offtopic: List<Pair<Double, Double>>): Double {
+    var v = ts
+    for ((a, b) in offtopic.sortedBy { it.first }) if (a <= v) v += b - a
+    return v
+}
+
+/** A slowed, sped-up or nightcore upload: the whole recording runs at another speed. */
+fun speedEdit(title: String): Boolean {
+    val lower = plainText(title).lowercase().replace('-', ' ')
+    return listOf("slowed", "slower", "sped up", "speed up", "nightcore").any { it in lower }
+}
+
+/** A hit's lines; a speed edit's timings stretched to its own length. Out of step lyrics show unsynced. */
+fun lyricsFrom(t: Track, hit: JSONObject): Lyrics {
+    hit.str("syncedLyrics")?.let { synced ->
+        var lines = parseLrc(synced)
+        var reliable = true
+        val actual = t.duration ?: 0.0
+        val original = hit.optDouble("duration", 0.0)
+        if (actual > 0 && original > 0 && kotlin.math.abs(actual - original) > 2) {
+            // reverb rings on for a few seconds after the music ends: not part of the stretch
+            val tail = if ("reverb" in plainText(t.title).lowercase()) 2.5 else 0.0
+            val ratio = (actual - tail) / original
+            // only a speed edit stretches the whole recording; a video's intro or outro doesn't
+            if (speedEdit(t.title) && ratio in 0.65..1.5) lines = lines.map { (ts, l) -> ts * ratio to l }
+            else reliable = kotlin.math.abs(actual - original) < 8
+        }
+        if (lines.isNotEmpty()) return Lyrics(reliable, lines, parseLrc(synced), original, hit.optString("artistName"), hit.optString("trackName"))
+    }
+    val plain = hit.str("plainLyrics")?.takeIf { it.isNotBlank() } ?: throw java.io.IOException("No lyrics found")
+    return Lyrics(false, plain.lines().map { 0.0 to it })
 }
 
 private fun JSONObject.str(k: String): String? = if (isNull(k)) null else optString(k)
 
-/** The hit that is this song: same artist (or, when the artist is a guess, same length), synced if possible. */
-fun bestLyrics(hits: List<JSONObject>, artist: String, artistSure: Boolean, duration: Double?): JSONObject? {
+/** The hit that is this song: same artist (or, when the artist is a guess, same length), then the same
+ *  title, synced, and closest in length. A title-only search otherwise finds another artist's song. */
+fun bestLyrics(hits: List<JSONObject>, artist: String, artistSure: Boolean, title: String, duration: Double?): JSONObject? {
     val want = artistKey(artist)
-    data class Rank(val sameArtist: Boolean, val sameLength: Boolean, val synced: Boolean, val i: Int)
+    data class Rank(val sameArtist: Boolean, val sameLength: Boolean, val exact: Boolean, val synced: Boolean, val delta: Double, val i: Int)
     return hits.withIndex()
         .filter { (_, h) -> h.str("syncedLyrics") != null || h.str("plainLyrics") != null }
         .map { (i, h) ->
@@ -344,43 +411,114 @@ fun bestLyrics(hits: List<JSONObject>, artist: String, artistSure: Boolean, dura
             val sameArtist = want.isEmpty() || (theirs.isNotEmpty() && (want in theirs || theirs in want))
             // music videos often run a few seconds longer than the song
             val len = h.optDouble("duration", Double.NaN)
-            val sameLength = duration != null && !len.isNaN() && kotlin.math.abs(duration - len) < 8.0
-            Rank(sameArtist, sameLength, h.str("syncedLyrics") != null, -i) to h
+            val delta = if (duration == null || len.isNaN()) Double.POSITIVE_INFINITY else kotlin.math.abs(duration - len)
+            val exact = h.optString("trackName").equals(title, ignoreCase = true)
+            Rank(sameArtist, delta < 8.0, exact, h.str("syncedLyrics")?.isNotBlank() == true, delta, i) to h
         }
         .filter { (r, _) -> r.sameArtist || (!artistSure && r.sameLength) }
-        .maxWithOrNull(compareBy<Pair<Rank, JSONObject>>({ it.first.sameArtist }, { it.first.sameLength }, { it.first.synced }, { it.first.i }))?.second
+        .maxWithOrNull(compareBy<Pair<Rank, JSONObject>>({ it.first.sameArtist }, { it.first.sameLength }, { it.first.exact }, { it.first.synced }, { -it.first.delta }, { -it.first.i }))?.second
 }
 
 /** "Artist - Song (Official Video) [4K]" -> ("Artist", "Song") */
 fun cleanTitle(t: Track): Pair<String, String> {
     val s = StringBuilder()
     var depth = 0
-    for (c in t.title) when (c) {
+    for (c in plainText(t.title)) when (c) {
         '(', '[' -> depth++
         ')', ']' -> depth--
         else -> if (depth == 0) s.append(c)
     }
-    val clean = s.toString().replace("Official Video", "").replace("Lyrics", "")
-    val i = clean.indexOf(" - ")
+    val clean = s.toString().replace("Official Video", "").replace("Lyrics", "").replace("–", " - ").replace("—", " - ")
+    // "lady gaga-applause slowed": a bare dash splits only a speed edit's title, after a name of more than one word
+    val i = clean.indexOf(" - ").takeIf { it >= 0 }
+    val pair = i?.let { clean.substring(0, it) to clean.substring(it + 3) }
+        ?: clean.indexOf('-').takeIf { it >= 0 && speedEdit(t.title) }?.let { clean.substring(0, it) to clean.substring(it + 1) }?.takeIf { (a, b) -> ' ' in a && b.isNotBlank() }
     // an artist's own upload is often just "SONG", with the artist as the channel
-    return if (i >= 0) clean.substring(0, i).trim() to clean.substring(i + 3).trim() else t.artist to clean.trim()
+    return pair?.let { (a, b) -> a.trim() to b.trim() } ?: (t.artist.removeSuffix(" - Topic") to clean.trim())
 }
 
 fun parseLrc(s: String): List<Pair<Double, String>> {
     val lines = mutableListOf<Pair<Double, String>>()
+    var offset = 0.0
     for (l in s.lines()) {
+        // "[offset:+250]": the whole song's timing moved, in milliseconds
+        l.trim().removePrefix("[offset:").takeIf { it != l.trim() }?.removeSuffix("]")?.trim()?.toIntOrNull()?.let { offset = it / 1000.0; continue }
         // "[00:12.00][00:45.00]chorus": one line, sung at every timestamp in front of it
         val stamps = mutableListOf<Double>()
         var rest = l.trim()
         while (rest.startsWith('[') && ']' in rest) {
             val stamp = rest.substring(1, rest.indexOf(']'))
             val t = stamp.split(':', limit = 2).takeIf { it.size == 2 }?.let { (m, sec) -> m.toDoubleOrNull()?.let { mm -> sec.toDoubleOrNull()?.let { mm * 60 + it } } } ?: break
-            stamps += t
+            if (t.isFinite() && t >= 0) stamps += t
             rest = rest.substring(rest.indexOf(']') + 1)
         }
         stamps.forEach { lines += it to rest.trim() }
     }
-    return lines.sortedBy { it.first }
+    return lines.map { (ts, l) -> (ts - offset).coerceAtLeast(0.0) to l }.sortedBy { it.first }
+}
+
+// ---------- importing ----------
+
+const val PLAYER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+/** The kind ("playlist" or "album") and id of an open.spotify.com link. */
+fun spotifyLink(url: String): Pair<String, String>? {
+    var rest = url.trim().split("open.spotify.com/").getOrNull(1) ?: return null
+    // localized links: open.spotify.com/intl-de/playlist/…
+    if (rest.startsWith("intl-")) rest = rest.substringAfter('/', "").ifEmpty { return null }
+    if ('/' !in rest) return null
+    val kind = rest.substringBefore('/')
+    val id = rest.substringAfter('/').split('?', '/', '#').first()
+    return if (kind in setOf("playlist", "album") && id.isNotEmpty() && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) kind to id else null
+}
+
+/** A public Spotify playlist or album, read from its embed page, which needs no login (and lists up to 100 songs). */
+class SpotifyList(val name: String, val album: Boolean, val songs: List<Wanted>, val cover: String?)
+
+fun spotifyList(url: String): SpotifyList {
+    val (kind, id) = spotifyLink(url) ?: throw java.io.IOException("Not a Spotify playlist or album link")
+    val html = runCatching { getText("https://open.spotify.com/embed/$kind/$id", PLAYER_UA) }.getOrElse { throw java.io.IOException("Couldn't reach Spotify") }
+    val (name, songs, cover) = spotifyEmbed(html) ?: throw java.io.IOException("Couldn't read that playlist. Is it public?")
+    return SpotifyList(name, kind == "album", songs, cover)
+}
+
+fun spotifyEmbed(html: String): Triple<String, List<Wanted>, String?>? = runCatching {
+    val json = html.split("<script id=\"__NEXT_DATA__\" type=\"application/json\">").getOrNull(1)?.substringBefore("</script>") ?: return null
+    val entity = JSONObject(json).getJSONObject("props").getJSONObject("pageProps").getJSONObject("state").getJSONObject("data").getJSONObject("entity")
+    val name = (entity.optString("name").ifEmpty { entity.optString("title") }).trim().ifEmpty { return null }
+    val list = entity.getJSONArray("trackList")
+    val songs = (0 until list.length()).map { list.getJSONObject(it) }.mapNotNull { t ->
+        val title = t.optString("title").trim().ifEmpty { return@mapNotNull null }
+        val secs = t.optDouble("duration", Double.NaN).takeIf { !it.isNaN() }?.div(1000)
+        Wanted(title, t.optString("subtitle").replace('\u00a0', ' ').trim(), secs)
+    }
+    // the largest of the sizes offered; the embed often gives one without a size
+    val sources = entity.optJSONObject("coverArt")?.optJSONArray("sources")
+    val cover = sources?.let { s -> (0 until s.length()).map { s.getJSONObject(it) }.maxByOrNull { it.optInt("width", 0) }?.optString("url") }?.takeIf { it.startsWith("https://") }
+    if (songs.isEmpty()) null else Triple(name, songs, cover)
+}.getOrNull()
+
+/** Each wanted song's best YouTube match, in order, six searches at a time; songs not found are left out.
+ *  `done` counts the songs looked up so far, for showing progress. */
+fun findOnYouTube(wanted: List<Wanted>, done: java.util.concurrent.atomic.AtomicInteger): List<Track> = runBlocking(Dispatchers.IO) {
+    val gate = kotlinx.coroutines.sync.Semaphore(6)
+    wanted.map { w ->
+        async {
+            gate.acquire()
+            try {
+                val results = runCatching { YouTube.search("${w.artist} ${w.title}".trim(), 3) }.getOrNull()
+                done.incrementAndGet()
+                results?.let { bestMatch(it, w.secs) }?.let { it.copy(duration = it.duration ?: w.secs) }
+            } finally { gate.release() }
+        }
+    }.awaitAll().filterNotNull()
+}
+
+/** The upload closest in length to the song (within 15 s) is the song itself, not a live take or an
+ *  extended mix; without a length to compare, the first result. */
+fun bestMatch(results: List<Track>, secs: Double?): Track? {
+    fun off(t: Track) = if (t.duration != null && secs != null) kotlin.math.abs(t.duration - secs) else Double.POSITIVE_INFINITY
+    return results.filter { off(it) <= 15 }.minByOrNull(::off) ?: results.firstOrNull()
 }
 
 /** The parts of a music video that aren't music (intros, skits, outros), as SponsorBlock's users

@@ -32,18 +32,22 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 |---|---|
 | `src/main.rs` | `App` state, every view, the dock, widgets, styling, and the window loop in `main()` |
 | `src/audio.rs` | `Engine`: ffmpeg reader thread, buffer, cpal callback, position, levels |
-| `src/sources.rs` | Local scan and tags, YouTube search/stream/download, radio directory and on-air song, lyrics |
+| `src/sources.rs` | Local scan and tags, YouTube search/stream/download, radio directory and on-air song, lyrics, albums for you and artist photos (Deezer; an album's songs from YouTube Music when opened) |
+| `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
+| `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > App |
+| `src/empty.rs` | Empty places: the small scene, words and next-step buttons a page shows before there is anything on it |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`) |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
 | `src/art.rs` | Artwork workers, disk cache, textures, 4×4 color grid, eviction |
 | `src/viz.rs` | Aura and blurred-cover backgrounds, palettes, the playing equalizer, fallback covers |
 | `src/theme.rs` | Colors and font families. All UI colors come from here |
 | `src/logo.rs` | The logo, drawn from distance fields at any size |
+| `src/picker.rs` | The desktop's open-file dialog (XDG portal on Linux, the common dialog on Windows), for the profile picture |
 | `src/tray.rs` | Tray: StatusNotifierItem (ksni) on Linux, tray-icon on its own message thread on Windows; `TrayCmd` is also the command channel for MPRIS |
 | `src/mpris.rs` | MPRIS media controls over D-Bus (zbus, Linux only): media keys, lock screen, desktop widgets |
 | `src/discord.rs` | Discord Rich Presence over Discord's local IPC socket (any client: Discord, Vesktop, Flatpak/Snap), off unless enabled in Settings |
 | `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request |
-| `src/updater.rs` | GitHub release check, download, validation and swap |
+| `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
 | `bucket/sonavelt.json` | The Scoop manifest (Windows installs). The Release workflow updates its version, URL and hash |
 | `winget/` | The first winget manifests, for the one-time submission to `microsoft/winget-pkgs`; later versions are submitted by the Release workflow's `winget` job |
@@ -104,14 +108,14 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 The look is deliberate. Keep it.
 
 - Colors only from `theme.rs`. The accent is dynamic (`self.aura.accent`, from the cover art). Don't
-  hard-code a second accent.
+  hard-code a second accent. Playback modes that are on (shuffle, repeat) use `ON`.
 - Icons are Phosphor (`egui_phosphor::regular`), 16 to 19 px, colored with a text color. No emoji
   anywhere in the interface.
 - Fonts: Bricolage Grotesque for the interface, with `semibold()` for page and section titles;
-  Instrument Serif (`serif()`) only for the logo, the Now playing title and lyrics; DM Mono
+  Instrument Serif (`serif()`) only for the Now playing title, lyrics (on Android both are SemiBold instead, for reading at phone sizes), section headings (`home::section`), empty-page and tour card titles; the wordmark beside the logo is `semibold()`; DM Mono
   (`FontId::monospace`) for key labels and small technical figures. Times use the interface font.
-- Layout: sidebar (places, then Your library), the page with its top bar (back, forward, search,
-  Settings), and the queue panel, in one flat window: the sidebar and queue are a darker tint
+- Layout: sidebar (places, Discover, then Your library), the page with its top bar (profile, notices,
+  Settings), and the queue panel, in one flat window; Now playing takes the whole window: the sidebar and queue are a darker tint
   with a hairline edge, the player is a full-width strip. No floating boxes around regions.
   Collection pages open with `cover_header`; song lists have no column header.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
@@ -125,13 +129,15 @@ For any visible change, run the app and look at it. Include a screenshot in the 
 ## Releasing (maintainers)
 
 Releases are automatic. Bump `version` in `Cargo.toml` (and `Cargo.lock`, which `cargo build`
-updates), commit, push to `main`. The *Release* workflow (`.github/workflows/release.yml`) then
+updates), add a `## X.Y.Z` section to `CHANGELOG.md` (plain lines starting `- `, the words users see
+under Notifications; a test fails without it), commit, push to `main`. The *Release* workflow (`.github/workflows/release.yml`) then
 tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros too) and publishes
 `vX.Y.Z` with:
 
 - `sonavelt-X.Y.Z-x86_64-linux.tar.gz` (binary, README, LICENSE, icon)
 - `sonavelt-x86_64-linux` (the bare binary: the in-app updater downloads exactly this name)
 - `SHA256SUMS`
+- the version's `CHANGELOG.md` section as the release text, which installed copies show before updating
 - `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from a
   Windows job that runs after the Linux one and adds them to the same release; it then commits the
   new version and hash to `bucket/sonavelt.json` so `scoop update` finds it

@@ -16,11 +16,15 @@ data class Track(
     val duration: Double? = null,
     /** Artwork: radio logo candidates, space-separated (listed logo, then the station's website). */
     val art: String? = null,
+    /** The album, when known (Spotify albums you import, albums opened on Discover). */
+    val album: String? = null,
 ) {
     val key get() = src
     val isRadio get() = src.startsWith("r:")
     val isYouTube get() = src.startsWith("y:")
     val isLocal get() = src.startsWith("l:")
+    /** A picture standing in for a song: an artist's photo or a release's cover, by address. */
+    val isPicture get() = src.startsWith("p:")
     /** Video id, stream url or content uri, without the prefix. */
     val ref get() = src.substring(2)
 }
@@ -78,7 +82,17 @@ class Library(
     val positions: MutableMap<String, Double> = mutableMapOf(),
     /** Your last searches, newest first. */
     val searches: MutableList<String> = mutableListOf(),
+    /** Set for a new library; the first-run tour clears it. */
+    var tourPending: Boolean = false,
+    /** The version whose "What's new" was opened; a newer build shows its notes as unread. */
+    var seenVersion: String = "",
+    /** A playlist's own picture, by playlist name: the cover of an imported Spotify playlist. */
+    val covers: MutableMap<String, String> = mutableMapOf(),
 ) {
+    /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
+    fun playlistCovers(name: String): List<Track> =
+        covers[name]?.let { listOf(picture(it, name)) } ?: playlists[name].orEmpty().take(4)
+
     fun isFav(t: Track) = favorites.any { it.src == t.src }
 
     fun toggleFav(t: Track) {
@@ -203,6 +217,87 @@ fun toM3u(tracks: List<Track>): String = buildString {
         val at = if (t.isYouTube) "https://www.youtube.com/watch?v=${t.ref}" else t.ref
         val secs = t.duration?.roundToLong() ?: -1 // -1: unknown length, per the format
         append("#EXTINF:$secs,${t.artist} - ${t.title}\n$at\n")
+    }
+}
+
+/** A picture (an artist's photo, a release's cover) as a track the artwork cache can load. */
+fun picture(url: String, title: String, artist: String = "") = Track(title, artist, "p:$url")
+
+/** A song to find on YouTube: title, artist and length in seconds when known. */
+data class Wanted(val title: String, val artist: String, val secs: Double?)
+
+/** The 11-character video id in a YouTube link (watch, youtu.be, shorts). */
+fun youtubeId(url: String): String? {
+    val rest = listOf("youtu.be/", "v=", "/shorts/").firstNotNullOfOrNull { k -> url.indexOf(k).takeIf { it >= 0 }?.let { url.substring(it + k.length) } } ?: return null
+    val id = rest.split('&', '?', '#', '/').first()
+    return id.takeIf { it.length == 11 && it.all { c -> c.isLetterOrDigit() && c.code < 128 || c == '-' || c == '_' } }
+}
+
+/** An M3U playlist: YouTube links and stations as they are; files, which only the computer that made it can
+ *  open, as songs to look up on YouTube by their name. */
+fun fromM3u(text: String): Pair<List<Track>, List<Wanted>> {
+    val tracks = mutableListOf<Track>()
+    val wanted = mutableListOf<Wanted>()
+    var pending: Wanted? = null
+    for (raw in text.lines()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        if (line.startsWith("#EXTINF:")) {
+            val info = line.removePrefix("#EXTINF:")
+            val rest = info.substringAfter(',', "")
+            val dur = info.substringBefore(',').trim().toDoubleOrNull()?.takeIf { it > 0 }
+            pending = if (" - " in rest) Wanted(rest.substringAfter(" - ").trim(), rest.substringBefore(" - ").trim(), dur) else Wanted(rest.trim(), "", dur)
+            continue
+        }
+        if (line.startsWith('#')) continue
+        val p = pending
+        pending = null
+        val id = youtubeId(line)
+        when {
+            id != null -> tracks += Track(p?.title?.ifEmpty { null } ?: line, p?.artist.orEmpty(), "y:$id", p?.secs)
+            line.startsWith("http://") || line.startsWith("https://") -> tracks += Track(p?.title?.ifEmpty { null } ?: line, p?.artist.orEmpty(), "r:$line")
+            else -> wanted += p?.takeIf { it.title.isNotEmpty() } ?: Wanted(line.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.'), "", null)
+        }
+    }
+    return tracks to wanted
+}
+
+/** One CSV line, with quoted fields and doubled quotes inside them. */
+fun parseCsvRow(line: String): List<String> {
+    val fields = mutableListOf<String>()
+    val cur = StringBuilder()
+    var quoted = false
+    var i = 0
+    while (i < line.length) {
+        val c = line[i++]
+        when {
+            quoted && c == '"' && line.getOrNull(i) == '"' -> { cur.append('"'); i++ }
+            quoted && c == '"' -> quoted = false
+            quoted -> cur.append(c)
+            c == '"' -> quoted = true
+            c == ',' -> { fields += cur.toString(); cur.clear() }
+            else -> cur.append(c)
+        }
+    }
+    fields += cur.toString()
+    return fields
+}
+
+/** The songs of a Spotify playlist export (Exportify and the like): title, artist and length. */
+fun fromSpotifyCsv(text: String): List<Wanted> {
+    val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val header = lines.firstOrNull() ?: return emptyList()
+    val cols = parseCsvRow(header.trimStart('\uFEFF')).map { it.lowercase() }
+    fun col(vararg names: String) = cols.indexOfFirst { c -> names.any { it in c } }.takeIf { it >= 0 }
+    val titleI = col("track name", "title", "song") ?: return emptyList()
+    val artistI = col("artist name", "artist")
+    val durI = col("duration (ms)", "duration_ms")
+    return lines.drop(1).mapNotNull { line ->
+        val row = parseCsvRow(line)
+        val title = row.getOrNull(titleI)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val artist = artistI?.let { row.getOrNull(it) }?.replace(";", ", ")?.trim().orEmpty()
+        val dur = durI?.let { row.getOrNull(it) }?.trim()?.toDoubleOrNull()?.takeIf { it > 0 }?.div(1000)
+        Wanted(title, artist, dur)
     }
 }
 

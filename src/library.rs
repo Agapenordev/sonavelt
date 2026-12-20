@@ -21,6 +21,9 @@ pub struct Track {
     /// Artwork URL when the source provides one (radio favicons).
     #[serde(default)]
     pub art: Option<String>,
+    /// The album, when known (tags of your files, Spotify albums you import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
 }
 
 /// Small-capital look-alikes for A..Z (`x` has none, so a NUL placeholder keeps the order).
@@ -445,6 +448,10 @@ impl Default for Settings {
 #[serde(default)]
 pub struct Library {
     pub setup_pending: bool,
+    /// Set when first-run setup is done; the tour clears it
+    pub tour_pending: bool,
+    /// The version whose "What's new" was opened; a newer build shows its notes as unread
+    pub seen_version: String,
     pub settings: Settings,
     pub music_dir: String,
     pub favorites: Vec<Track>,
@@ -471,6 +478,8 @@ pub struct Library {
     /// Queue preserved across restarts, with `qpos` pointing at the current entry.
     pub queue: Vec<Track>,
     pub qpos: usize,
+    /// A playlist's own picture, by playlist name: the cover of an imported Spotify playlist.
+    pub covers: BTreeMap<String, String>,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -527,9 +536,12 @@ impl Default for Library {
             resume: 0.0,
             positions: HashMap::new(),
             setup_pending: false,
+            tour_pending: false,
+            seen_version: String::new(),
             searches: vec![],
             queue: vec![],
             qpos: 0,
+            covers: BTreeMap::new(),
         }
     }
 }
@@ -573,6 +585,21 @@ impl Library {
         }
     }
 
+    /// What a playlist's tile shows: its own picture, else its first four songs' covers.
+    pub fn playlist_covers(&self, name: &str) -> Vec<Track> {
+        match self.covers.get(name) {
+            Some(url) => vec![Track {
+                title: name.to_owned(),
+                artist: String::new(),
+                source: Source::YouTube(format!("cover:{url}")),
+                duration: None,
+                art: Some(url.clone()),
+                album: None,
+            }],
+            None => self.playlists.get(name).map_or_else(Vec::new, |v| v.iter().take(4).cloned().collect()),
+        }
+    }
+
     pub fn playlist_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.playlists.keys().cloned().collect();
         names.sort_by_key(|name| !self.pinned.contains(name));
@@ -604,6 +631,9 @@ impl Library {
         self.playlists.insert(name.to_owned(), tracks);
         if self.pinned.remove(from) {
             self.pinned.insert(name.to_owned());
+        }
+        if let Some(cover) = self.covers.remove(from) {
+            self.covers.insert(name.to_owned(), cover);
         }
         Some(name.to_owned())
     }
@@ -792,7 +822,7 @@ pub fn from_m3u(text: &str) -> Vec<Track> {
         };
         let (title, artist, duration) = pending.take().unwrap_or((fallback_title, String::new(), None));
         let title = if title.is_empty() { line.to_owned() } else { title };
-        out.push(Track { title, artist, source, duration, art: None });
+        out.push(Track { title, artist, source, duration, art: None, album: None });
     }
     out
 }
@@ -871,7 +901,14 @@ mod tests {
 
     #[test]
     fn m3u_export() {
-        let t = Track { title: "Runaway".into(), artist: "AURORA".into(), source: Source::YouTube("d_HlPboLRL8".into()), duration: Some(249.6), art: None };
+        let t = Track {
+            title: "Runaway".into(),
+            artist: "AURORA".into(),
+            source: Source::YouTube("d_HlPboLRL8".into()),
+            duration: Some(249.6),
+            art: None,
+            album: None,
+        };
         assert_eq!(to_m3u(&[t]), "#EXTM3U\n#EXTINF:250,AURORA - Runaway\nhttps://www.youtube.com/watch?v=d_HlPboLRL8\n");
     }
 
@@ -889,10 +926,22 @@ mod tests {
 
     #[test]
     fn genres_match_whole_words_and_station_tags() {
-        let song =
-            |title: &str, artist: &str| Track { title: title.into(), artist: artist.into(), source: Source::YouTube(title.into()), duration: None, art: None };
-        let station =
-            Track { title: "Deep Space".into(), artist: "DE · deep house, lo-fi".into(), source: Source::Radio("http://x".into()), duration: None, art: None };
+        let song = |title: &str, artist: &str| Track {
+            title: title.into(),
+            artist: artist.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        let station = Track {
+            title: "Deep Space".into(),
+            artist: "DE · deep house, lo-fi".into(),
+            source: Source::Radio("http://x".into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
         assert!(in_genre(&song("Brazilian PHONK mix", "x"), "phonk"));
         assert!(!in_genre(&song("Phonky Town", "x"), "phonk"));
         assert!(in_genre(&station, "deep house") && !in_genre(&station, "lofi") && in_genre(&station, "lo-fi"));
@@ -915,7 +964,7 @@ mod tests {
     #[test]
     fn rename_playlist_preserves_tracks_and_pin() {
         let mut lib = Library::default();
-        let track = Track { title: "One".into(), artist: "Artist".into(), source: Source::YouTube("abc".into()), duration: None, art: None };
+        let track = Track { title: "One".into(), artist: "Artist".into(), source: Source::YouTube("abc".into()), duration: None, art: None, album: None };
         lib.playlists.insert("Old".into(), vec![track.clone()]);
         lib.playlists.insert("Taken".into(), vec![]);
         lib.pinned.insert("Old".into());
@@ -955,13 +1004,21 @@ mod tests {
         assert_eq!(restored.searches.last().unwrap(), "lofi");
         assert!(!restored.setup_pending);
         assert!(!serde_json::from_str::<Library>("{}").unwrap().setup_pending);
+        // libraries from before the tour don't get it
+        assert!(!serde_json::from_str::<Library>("{}").unwrap().tour_pending);
     }
 
     #[test]
     fn unhearting_and_hiding_dismiss() {
         let mut lib = Library::default();
-        let song =
-            |title: &str, artist: &str| Track { title: title.into(), artist: artist.into(), source: Source::YouTube(title.into()), duration: None, art: None };
+        let song = |title: &str, artist: &str| Track {
+            title: title.into(),
+            artist: artist.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
         // toggle_fav and hide save to disk, so set the feedback directly
         let s = song("NEW SAMARA - YA 7OUMA", "Samara Officiel");
         lib.feedback.unliked.push(s.clone());
@@ -1018,7 +1075,14 @@ mod tests {
         s.level = false;
         assert_eq!(s.audio_filter(false), None);
 
-        let yt = Track { title: "Song".into(), artist: "Artist".into(), source: Source::YouTube("dQw4w9WgXcQ".into()), duration: Some(212.0), art: None };
+        let yt = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            source: Source::YouTube("dQw4w9WgXcQ".into()),
+            duration: Some(212.0),
+            art: None,
+            album: None,
+        };
         let parsed = from_m3u(&to_m3u(std::slice::from_ref(&yt)));
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].source, yt.source);

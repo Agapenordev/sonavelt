@@ -3,6 +3,10 @@
 package app.sonavelt
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -11,7 +15,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
@@ -27,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
@@ -49,7 +57,26 @@ sealed interface View {
     data class Playlist(val name: String) : View
     /** A playlist made for you, by its place in `Home.mixes`. */
     data class Mix(val i: Int) : View
+    /** Discover: your artists and ones like them, new songs, and albums by the artists you play. */
+    data object Discover : View
+    data class Artist(val name: String) : View
+    data class Album(val name: String) : View
+    data class SettingsCat(val cat: Category) : View
 }
+
+/** The bottom tabs, in the order they sit: a page slides in from the side its tab is on. */
+val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Library)
+
+enum class DiscoverTab { Artists, Songs, Albums }
+
+enum class Category { Appearance, Playback, Recommendations, App }
+
+/** An import on its way into Your library: its name once known, how many songs and how many are looked up. */
+class Importing(val name: String, val total: Int, val cover: String? = null) {
+    val done = AtomicInteger()
+}
+
+fun count(n: Int, word: String) = if (n == 1) "1 $word" else "$n ${word}s"
 
 enum class Repeat { Off, All, One }
 
@@ -77,7 +104,9 @@ class AppState(val ctx: Context) {
     val player get() = playback.player
     private val libFile = File(ctx.filesDir, "library.json")
     private val homeFile = File(ctx.cacheDir, "home-v1.json")
-    private val raw = Library.load(libFile)
+    private val avatarFile = File(ctx.filesDir, "avatar.png")
+    private val firstRun = !libFile.exists()
+    private val raw = Library.load(libFile).also { if (firstRun) it.tourPending = true }
     private var dirty = false
 
     /** Bumped on every library change, so anything showing the library redraws. */
@@ -87,6 +116,31 @@ class AppState(val ctx: Context) {
     val stack = mutableStateListOf<View>(View.Home)
     val view get() = stack.last()
     var viewSince by mutableStateOf(System.nanoTime())
+    /** Which side the page came in from: 1 from the right, -1 from the left. */
+    var pageDir by mutableIntStateOf(0)
+    /** The page is open for the first time this session: it plays its opening, later it shows at once. */
+    var firstOpen by mutableStateOf(true)
+    private val opened = HashSet<String>()
+    /** Counts page changes: a new page comes in with its entrance. */
+    var navs by mutableIntStateOf(0)
+
+    var discoverTab by mutableStateOf(DiscoverTab.Artists)
+    /** Artist photos by `artistKey`; null for a name Deezer doesn't know as an artist. */
+    val artistPhotos = mutableStateMapOf<String, ArtistInfo?>()
+    /** Artists like yours, each with the one of yours that led to it. */
+    var artistIdeas by mutableStateOf(emptyList<Pair<ArtistInfo, String>>())
+    var albumPicks by mutableStateOf(emptyList<AlbumPick>())
+    /** An artist's songs from YouTube, by `artistKey`. */
+    val artistTracks = mutableStateMapOf<String, List<Track>>()
+    var importing by mutableStateOf<Importing?>(null)
+    var avatar by mutableStateOf<ImageBitmap?>(null)
+    /** Sheets: Notifications, and New playlist or import. */
+    var notices by mutableStateOf(false)
+    var adding by mutableStateOf(false)
+    private var bellSeen by mutableStateOf(false)
+    /** The tour's step while it runs, and where the places it lights up are on screen. */
+    var tour by mutableStateOf<Int?>(null)
+    val marks = mutableStateMapOf<String, Rect>()
 
     var local by mutableStateOf(emptyList<Track>())
     var yt by mutableStateOf(emptyList<Track>())
@@ -163,6 +217,9 @@ class AppState(val ctx: Context) {
             (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
         }
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
+        main.launch { avatar = io { BitmapFactory.decodeFile(avatarFile.path)?.asImageBitmap() }.getOrNull() }
+        // a new library starts with the tour, once the first page is up
+        if (raw.tourPending) main.launch { delay(900); tour = 0 }
         checkUpdate(quiet = true)
     }
 
@@ -185,26 +242,165 @@ class AppState(val ctx: Context) {
     fun go(v: View) {
         if (view == v) return
         stack.add(v)
-        viewSince = System.nanoTime()
-        filter = ""
-        sort = null
+        pageDir = 1
+        entered()
     }
 
     /** A bottom tab: its page on its own, like the desktop sidebar. */
     fun tab(v: View) {
         if (v == View.Home && !home.newerThan(60)) refreshHome() // the current picks stay up while new ones are found
         if (stack.size == 1 && view == v) return
+        pageDir = (TABS.indexOf(v) - TABS.indexOf(stack.first())).coerceIn(-1, 1).takeIf { it != 0 } ?: -1
         stack.clear(); stack.add(v)
-        viewSince = System.nanoTime()
-        filter = ""
-        sort = null
+        entered()
     }
 
     fun back(): Boolean {
         if (stack.size <= 1) return false
         stack.removeAt(stack.lastIndex)
-        viewSince = System.nanoTime()
+        pageDir = -1
+        entered()
         return true
+    }
+
+    /** A page opened: start what it needs looking up. */
+    private fun entered() {
+        viewSince = System.nanoTime()
+        navs++
+        firstOpen = opened.add(view::class.simpleName.orEmpty())
+        filter = ""
+        sort = null
+        when (val v = view) {
+            View.Discover -> discover(discoverTab)
+            is View.Artist -> {
+                findArtistPhotos(listOf(v.name))
+                val key = artistKey(v.name)
+                if (key !in artistTracks) task("artist") { io { YouTube.search("${v.name} official audio", 24) }.onSuccess { artistTracks[key] = it } }
+            }
+            is View.Album -> findAlbumSongs(v.name)
+            else -> {}
+        }
+    }
+
+    // ---------- Discover ----------
+
+    fun discover(t: DiscoverTab) {
+        if (discoverTab != t) { discoverTab = t; viewSince = System.nanoTime() }
+        when (t) {
+            DiscoverTab.Artists -> { findArtistPhotos(artistNames()); findArtistIdeas() }
+            DiscoverTab.Albums -> if (albumPicks.isEmpty() && "albums" !in busy) {
+                val artists = topArtists(10)
+                if (artists.isNotEmpty()) task("albums") { io { albumsFor(ctx.cacheDir, artists) }.onSuccess { albumPicks = it } }
+            }
+            DiscoverTab.Songs -> {}
+        }
+    }
+
+    /** Every song in your library, once: favorites, playlists, history and your files. */
+    fun yourSongs(): List<Track> = songsAndSingers().first
+
+    /** How often each artist turns up in your songs, for telling who sings an upload. */
+    fun knownSingers(): Map<String, Int> = songsAndSingers().second
+
+    // worked out again only when the library or your files change, not on every frame of a page
+    private var songsMemo: Triple<Int, List<Track>, Pair<List<Track>, Map<String, Int>>>? = null
+
+    private fun songsAndSingers(): Pair<List<Track>, Map<String, Int>> {
+        val (r, files) = rev to local
+        songsMemo?.let { (mr, mf, v) -> if (mr == r && mf === files) return v }
+        val seen = HashSet<String>()
+        val songs = (lib.favorites.asSequence() + lib.playlists.values.asSequence().flatten() + lib.recent + files).filter { !it.isRadio && seen.add(it.key) }.toList()
+        return (songs to singers(songs)).also { songsMemo = Triple(r, files, it) }
+    }
+
+    /** Songs you haven't got yet, from the picks made for you: a song from each shelf in turn. */
+    fun newSongs(): List<Track> = fresh((home.shelves + home.mixes).map { it.tracks }, yourSongs().map { it.key }.toSet())
+
+    /** The artists you play most, most first; channels and uploaders left out once Deezer says so. */
+    fun topArtists(n: Int): List<String> {
+        val known = knownSingers()
+        val plays = HashMap<String, Pair<String, Int>>()
+        for (t in (lib.recent + lib.favorites + lib.playlists.values.flatten()).filter { !it.isRadio }) {
+            val name = singer(t, known)
+            val key = artistKey(name)
+            if (name.isNotBlank() && !(key in artistPhotos && artistPhotos[key] == null)) plays[key] = name to (plays[key]?.second ?: 0) + 1
+        }
+        return plays.values.sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first }).take(n).map { it.first }
+    }
+
+    /** Everyone on the Artists page. */
+    fun artistNames(): List<String> {
+        val songs = yourSongs()
+        val known = knownSingers()
+        val seen = HashSet<String>()
+        return songs.map { singer(it, known) }.filter { it.isNotBlank() && seen.add(artistKey(it)) }
+    }
+
+    fun artistPhoto(name: String): ArtistInfo? = artistPhotos[artistKey(name)]
+
+    private fun findArtistPhotos(names: List<String>) {
+        val missing = names.filter { artistKey(it) !in artistPhotos }
+        if (missing.isEmpty() || "photos" in busy) return
+        task("photos") {
+            io { artistPhotos(ctx.cacheDir, missing) }.onSuccess { artistPhotos.putAll(it) }
+            if (view == View.Discover && discoverTab == DiscoverTab.Artists) findArtistIdeas()
+        }
+    }
+
+    /** Artists like yours, once the photos say which of the names you play are artists. */
+    private fun findArtistIdeas() {
+        if (artistIdeas.isNotEmpty() || "ideas" in busy || "photos" in busy) return
+        val yours = topArtists(40).mapNotNull(::artistPhoto).map { it.id to it.name }
+        if (yours.isNotEmpty()) task("ideas") { io { relatedArtists(yours) }.onSuccess { artistIdeas = it } }
+    }
+
+    /** An album's songs: from your library when you have it, else from the albums for you. */
+    fun albumSongs(name: String): List<Track> =
+        yourSongs().filter { it.album == name }.ifEmpty { albumPicks.firstOrNull { it.title == name }?.tracks.orEmpty() }
+
+    private fun findAlbumSongs(name: String) {
+        val a = albumPicks.firstOrNull { it.title == name && it.tracks.isEmpty() } ?: return
+        if (albumSongs(name).isNotEmpty() || "album" in busy) return
+        task("album") {
+            io { albumTracks(ctx.cacheDir, a.artist, a.title) }.onSuccess { found -> albumPicks = albumPicks.map { if (it.title == name) it.copy(tracks = found) else it } }
+        }
+    }
+
+    // ---------- your picture, notifications, the tour ----------
+
+    /** A picture from the phone as your profile picture: the middle square, kept small. */
+    fun setAvatar(uri: Uri) = main.launch {
+        io {
+            val src = ImageDecoder.createSource(ctx.contentResolver, uri)
+            val bmp = ImageDecoder.decodeBitmap(src) { d, info, _ ->
+                d.setTargetSampleSize(maxOf(1, minOf(info.size.width, info.size.height) / 512))
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+            val side = minOf(bmp.width, bmp.height)
+            val square = Bitmap.createScaledBitmap(Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side), 256, 256, true)
+            val tmp = File(avatarFile.path + ".tmp")
+            tmp.outputStream().use { square.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            tmp.renameTo(avatarFile)
+            square
+        }.onSuccess { avatar = it.asImageBitmap() }.onFailure { toast("Couldn't use that picture") }
+    }
+
+    fun removeAvatar() { avatarFile.delete(); avatar = null }
+
+    /** A new version to get, or this one's notes not opened yet. */
+    val unread get() = (update is Update.Available && !bellSeen) || (lib.seenVersion != VERSION && Updater.whatsNew.isNotEmpty())
+
+    fun openNotices() {
+        notices = true
+        bellSeen = true
+        if (raw.seenVersion != VERSION) { raw.seenVersion = VERSION; changed() }
+    }
+
+    fun startTour() { tab(View.Home); tour = 0 }
+
+    fun endTour() {
+        tour = null
+        if (raw.tourPending) { raw.tourPending = false; changed() }
     }
 
     fun toast(s: String) { toast = s to System.nanoTime() }
@@ -242,16 +438,69 @@ class AppState(val ctx: Context) {
     }
 
     fun clearSearches() { raw.searches.clear(); changed() }
+    fun forgetSearch(q: String) { raw.searches.remove(q); changed() }
 
-    fun importPlaylist(url: String) = task("import") {
-        io { YouTube.playlist(url) }.onSuccess { (title, tracks) ->
-            val base = title ?: "YouTube playlist"
-            val name = generateSequence(1) { it + 1 }.map { if (it == 1) base else "$base $it" }.first { it !in raw.playlists }
-            raw.playlists[name] = tracks.toMutableList()
-            changed()
-            toast("Saved ${tracks.size} songs to $name")
-            go(View.Playlist(name))
-        }.onFailure { toast("Couldn't load the playlist") }
+    /** A Spotify or YouTube playlist link, saved as a playlist of the same songs. */
+    fun importLink(url: String) {
+        val u = url.trim()
+        when {
+            spotifyLink(u) != null -> importSpotify(u)
+            u.startsWith("http") && "list=" in u -> importYouTube(u)
+            else -> toast("Paste a Spotify or YouTube playlist link")
+        }
+    }
+
+    private fun startImport(job: Importing): Boolean {
+        if ("import" in busy) { toast("Still importing the last one"); return false }
+        importing = job
+        return true
+    }
+
+    /** A public Spotify playlist or album, saved as a playlist of the same songs found on YouTube. */
+    private fun importSpotify(url: String) {
+        if (!startImport(Importing("Spotify playlist", 0))) return
+        task("import") {
+            io { spotifyList(url) }.onSuccess { list ->
+                val job = Importing(list.name, list.songs.size, list.cover)
+                importing = job
+                val tracks = io { findOnYouTube(list.songs, job.done) }.getOrDefault(emptyList())
+                imported(list.name, if (list.album) tracks.map { it.copy(album = list.name) } else tracks)
+            }.onFailure { importing = null; toast(it.message ?: "Couldn't read that playlist") }
+        }
+    }
+
+    /** A YouTube playlist link, saved under its own name. */
+    private fun importYouTube(url: String) {
+        if (!startImport(Importing("YouTube playlist", 0))) return
+        task("import") {
+            io { YouTube.playlist(url) }.onSuccess { (title, tracks) -> imported(title, tracks) }.onFailure { importing = null; toast("Couldn't load the playlist") }
+        }
+    }
+
+    /** An .m3u playlist or a Spotify export .csv; songs only on another computer are looked up on YouTube. */
+    fun importFile(uri: Uri, fileName: String) {
+        val text = runCatching { ctx.contentResolver.openInputStream(uri)!!.use { it.bufferedReader().readText() } }.getOrElse { toast("Couldn't read that file"); return }
+        val stem = fileName.substringBeforeLast('.').ifBlank { "Imported" }
+        val (tracks, wanted) = if (fileName.endsWith(".csv", ignoreCase = true)) emptyList<Track>() to fromSpotifyCsv(text).take(150) else fromM3u(text)
+        if (tracks.isEmpty() && wanted.isEmpty()) return toast("No songs found in that file")
+        if (wanted.isEmpty()) return imported(stem, tracks, tracks.size)
+        val job = Importing(stem, tracks.size + wanted.size)
+        if (!startImport(job)) return
+        job.done.set(0)
+        task("import") { imported(stem, tracks + io { findOnYouTube(wanted, job.done) }.getOrDefault(emptyList())) }
+    }
+
+    private fun imported(title: String?, tracks: List<Track>, wanted: Int = importing?.total ?: 0) {
+        val job = importing
+        importing = null
+        if (tracks.isEmpty()) return toast("None of those songs were found on YouTube")
+        val base = title ?: "YouTube playlist"
+        val name = generateSequence(1) { it + 1 }.map { if (it == 1) base else "$base $it" }.first { it !in raw.playlists }
+        toast(if (wanted > tracks.size) "Added $name · found ${tracks.size} of $wanted songs" else "Added $name · ${count(tracks.size, "song")}")
+        job?.cover?.let { raw.covers[name] = it }
+        raw.playlists[name] = tracks.toMutableList()
+        changed()
+        go(View.Playlist(name))
     }
 
     fun searchRadio(q: String, byTag: Boolean, label: String) {
@@ -269,7 +518,14 @@ class AppState(val ctx: Context) {
     private fun fetchLyrics() {
         val t = current ?: return
         if (t.isRadio || t.key in lyrics) return
-        task("lyrics") { lyrics[t.key] = io { lyrics(t) }.getOrNull() }
+        task("lyrics") {
+            val l = io { lyrics(t) }.getOrNull()
+            lyrics[t.key] = l
+            // then line them up with this upload by its sound, when there's a recording to compare it with
+            if (l == null || !t.isYouTube || l.length <= 0 || l.raw.isEmpty()) return@task
+            val fit = io { lyricFit(ctx.cacheDir, t, l) }.getOrNull() ?: return@task
+            if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit)
+        }
     }
 
     fun refreshHome() {
@@ -358,6 +614,14 @@ class AppState(val ctx: Context) {
         if (private || t.isRadio || d < LONG) return
         if (at > 60 && at < d - 60) raw.positions[t.key] = at else raw.positions.remove(t.key)
         dirty = true
+    }
+
+    /** When a synced lyric line should show in this upload: fitted lines already are in its time, apart from
+     *  parts without music after the stretch that was compared. */
+    fun lyricTime(t: Track, ts: Double): Double {
+        val parts = if (t.isYouTube) offtopic[t.ref].orEmpty() else emptyList()
+        val until = lyrics[t.key]?.fit?.until ?: return lyricTime(ts, parts)
+        return lyricTime(ts, parts.filter { it.first >= until })
     }
 
     /** Jump over a part of a music video without music. */
@@ -485,6 +749,7 @@ class AppState(val ctx: Context) {
 
     fun deletePlaylist(name: String) {
         raw.playlists.remove(name)
+        raw.covers.remove(name)
         changed()
         back()
     }
@@ -522,7 +787,7 @@ class AppState(val ctx: Context) {
         update = Update.Checking
         main.launch {
             update = io { Updater.check() }.fold(
-                { r -> r?.let { if (quiet) toast("Sonavelt ${it.version} is available. Update it from Settings"); Update.Available(it) } ?: Update.UpToDate },
+                { r -> r?.let { if (quiet) toast("Sonavelt ${it.version} is available. See Notifications"); Update.Available(it) } ?: Update.UpToDate },
                 { e -> if (quiet) Update.Idle else Update.Failed(e.message ?: "Couldn't reach GitHub") },
             )
         }
@@ -607,8 +872,8 @@ class AppState(val ctx: Context) {
         if (!private) { raw.played(t); changed() }
         sessionHeard = 0.0
         sessionCounted = false
-        // the starter page gives way to real picks once there's some listening to go on
-        if (!home.seeded && raw.recent.count { !it.isRadio } >= 3) refreshHome()
+        // the starter page gives way to real picks once there is a taste to go on, from songs or stations
+        if (!home.seeded && "home" !in busy && taste(raw).interests.isNotEmpty()) refreshHome()
         warmUp(queue.drop(qpos + 1).take(3))
     }
 
@@ -629,7 +894,8 @@ class AppState(val ctx: Context) {
                     player.seekTo((at * 1000).toLong())
                     toast("Picking up at ${fmtTime(at)}")
                 }
-                if (t.isYouTube && raw.settings.skipOfftopic && t.ref !in offtopic) main.launch { offtopic[t.ref] = io { offtopic(t.ref) }.getOrDefault(emptyList()) }
+                // fetched even when not skipping: lyrics line up after the parts without music
+                if (t.isYouTube && t.ref !in offtopic) main.launch { offtopic[t.ref] = io { offtopic(t.ref) }.getOrDefault(emptyList()) }
             }
             radioNow = null
             lastPos = 0.0

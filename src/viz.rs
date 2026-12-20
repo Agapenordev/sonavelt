@@ -119,6 +119,34 @@ pub fn eq(p: &Painter, center: Pos2, t: f32, level: f32, playing: bool, color: C
     }
 }
 
+/// A short waveform around the playhead of the seek bar, moving with the music.
+pub fn wave(p: &Painter, at: Pos2, t: f32, level: f32, playing: bool, color: Color32) {
+    for k in -10i32..=10 {
+        let f = k as f32;
+        let fade = 1.0 - f.abs() / 11.0;
+        let motion = if playing { (0.3 + 0.7 * level) * ((t * 7.0 + f * 1.3).sin() * (t * 3.1 - f * 0.7).cos()).abs() } else { 0.15 };
+        let h = 3.0 + 9.0 * motion * fade;
+        let x = at.x + f * 3.0;
+        p.rect_filled(Rect::from_center_size(pos2(x, at.y), vec2(1.5, h)), 1, color.gamma_multiply(0.35 + 0.65 * fade));
+    }
+}
+
+/// A station's on-air mark: a dot sending out two arcs each way, which reach further the louder the music.
+pub fn on_air(p: &Painter, at: Pos2, level: f32, playing: bool, color: Color32) {
+    let l = if playing { level.clamp(0.0, 1.0) } else { 0.0 };
+    p.circle_filled(at, 2.5, if playing { color } else { color.gamma_multiply(0.6) });
+    for (r, a) in [(5.5, 0.45 + 0.55 * l), (9.0, 0.12 + 0.88 * l * l)] {
+        let alpha = if playing { a } else { 0.25 * a };
+        for side in [0.0, std::f32::consts::PI] {
+            let pts = (0..=8).map(|i| {
+                let t = side + (i as f32 / 8.0 - 0.5) * 1.6;
+                at + vec2(t.cos(), t.sin()) * r
+            });
+            p.add(egui::Shape::line(pts.collect(), egui::Stroke::new(1.5, color.gamma_multiply(alpha))));
+        }
+    }
+}
+
 /// Loudness per frequency band, 0 to 1, of the last samples played: `n` bands evenly spaced in
 /// pitch from 40 Hz to 16 kHz, as on a hi-fi spectrum analyzer.
 pub fn bands(samples: &[f32], rate: u32, n: usize) -> Vec<f32> {
@@ -184,20 +212,33 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 /// A station with no logo to find (its site is down, or has none): its name on a tile of its own color.
 pub fn station_cover(p: &Painter, r: Rect, key: &str, name: &str, radius: u8) {
     let _ = key;
-    // the same quiet tile station logos sit on
-    p.rect_filled(r, radius, white(14));
-    let size = (r.width() * 0.13).clamp(11.0, 36.0);
-    let mut job = egui::text::LayoutJob::single_section(name.to_string(), egui::text::TextFormat::simple(FontId::new(size, serif()), white(230)));
-    job.wrap = egui::text::TextWrapping { max_width: r.width() * 0.8, max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
-    job.halign = egui::Align::Center;
-    let g = p.layout_job(job);
-    let icon = size * 0.9;
-    let top = r.center().y - (g.size().y + icon * 1.4) / 2.0;
-    p.text(pos2(r.center().x, top), egui::Align2::CENTER_TOP, egui_phosphor::regular::RADIO, FontId::proportional(icon), white(150));
-    p.galley(pos2(r.center().x, top + icon * 1.4), g, white(230));
+    // a station without a logo gets a monogram on a deep color of its own, steady for its name
+    let h = name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let tone = |s: f32, v: f32| -> Color32 { egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, s, v, 1.0).into() };
+    p.rect_filled(r, radius, tone(0.55, 0.32));
+    p.circle_stroke(r.center(), r.width() * 0.34, egui::Stroke::new((r.width() * 0.012).max(1.0), tone(0.45, 0.5)));
+    let letters: String = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).flat_map(char::to_uppercase).collect();
+    let letters = if letters.is_empty() { "FM".to_string() } else { letters };
+    p.text(r.center(), egui::Align2::CENTER_CENTER, letters, FontId::new(r.height() * 0.3, semibold()), white(235));
+    let icon = (r.height() * 0.09).clamp(10.0, 22.0);
+    p.text(
+        pos2(r.center().x, r.center().y + r.height() * 0.24),
+        egui::Align2::CENTER_CENTER,
+        egui_phosphor::regular::BROADCAST,
+        FontId::proportional(icon),
+        white(150),
+    );
 }
 
 /// Cover used before artwork arrives or when there is none.
+/// Bar `i` of `n` in the still shape Now playing shows before any music: a low hill, uneven like a spectrum.
+pub fn resting_bar(i: usize, n: usize) -> f32 {
+    let x = (i as f32 + 0.5) / n.max(1) as f32;
+    let hill = (x * std::f32::consts::PI).sin().powf(1.5);
+    let grain = 0.7 + 0.3 * ((i as f32 * 2.3).sin() * 0.5 + (i as f32 * 0.9).cos() * 0.5);
+    0.04 + 0.16 * hill * grain
+}
+
 pub fn fallback_cover(p: &Painter, r: Rect, key: &str, title: &str, radius: u8) {
     let h = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     let hue = (h % 360) as f32 / 360.0;
@@ -206,6 +247,33 @@ pub fn fallback_cover(p: &Painter, r: Rect, key: &str, title: &str, radius: u8) 
     p.rect_filled(r.shrink(r.width() * 0.18), r.width() * 0.4, c(0.4, 0.32));
     let initial = title.chars().find(|c| c.is_alphanumeric()).unwrap_or('#').to_uppercase().to_string();
     p.text(r.center() + vec2(0.0, r.height() * 0.02), egui::Align2::CENTER_CENTER, initial, FontId::new(r.height() * 0.46, serif()), white(200));
+}
+
+/// A record in its sleeve, slid `out` (0 to 1) of the way out to the right: what an empty place
+/// for songs shows. The record turns as it slides, the way a real one rolls.
+pub fn sleeve(p: &Painter, r: Rect, out: f32, accent: Color32, radius: u8) {
+    let rad = r.height() * 0.47;
+    let c = pos2(r.center().x + out * r.width() * 0.62, r.center().y);
+    p.circle_filled(c, rad, INK);
+    p.circle_stroke(c, rad - 0.5, egui::Stroke::new(1.0, white(34)));
+    for k in 0..7 {
+        p.circle_stroke(c, rad * (0.4 + k as f32 * 0.085), egui::Stroke::new(1.0, white(16)));
+    }
+    // light caught on the grooves, on both sides, turned by the slide
+    let turn = 0.6 + out * 5.0;
+    for half in [0.0, std::f32::consts::PI] {
+        let arc: Vec<Pos2> = (0..=14).map(|i| turn + half + i as f32 * 0.05).map(|a| c + vec2(a.cos(), a.sin()) * rad * 0.74).collect();
+        p.add(egui::Shape::line(arc, egui::Stroke::new(3.0, white(48))));
+    }
+    p.circle_filled(c, rad * 0.32, accent);
+    p.circle_stroke(c, rad * 0.32, egui::Stroke::new(1.0, black(60)));
+    p.circle_filled(c, rad * 0.035, INK);
+    // the sleeve, worn in a ring where the record pressed on it
+    p.rect_filled(r, radius, MENU);
+    p.rect_filled(r, radius, white(6));
+    p.circle_stroke(r.center(), r.height() * 0.38, egui::Stroke::new(1.5, white(10)));
+    p.rect_stroke(r, radius, egui::Stroke::new(1.0, white(28)), egui::StrokeKind::Inside);
+    p.text(r.center(), egui::Align2::CENTER_CENTER, egui_phosphor::regular::MUSIC_NOTES, FontId::proportional(r.height() * 0.17), white(80));
 }
 
 #[cfg(test)]

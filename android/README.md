@@ -1,11 +1,12 @@
 # Sonavelt for Android
 
-The same player on your phone: YouTube, internet radio and your own files, with synced lyrics and
-picks that learn from what you play. Kotlin and Jetpack Compose; playback through Media3
+The same player on your phone: YouTube, internet radio and your own files, with synced lyrics,
+picks that learn from what you play, Discover (your artists, new songs and albums) and playlists
+imported from Spotify, YouTube or a file. Kotlin and Jetpack Compose; playback through Media3
 (ExoPlayer), YouTube through [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor).
 
 Download `sonavelt-android.apk` from the [latest release](https://github.com/Agapenordev/sonavelt/releases/latest).
-After that, Sonavelt updates itself: Settings › Updates.
+After that, Sonavelt updates itself: Settings › App.
 
 ## Build
 

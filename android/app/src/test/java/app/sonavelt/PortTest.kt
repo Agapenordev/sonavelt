@@ -85,13 +85,15 @@ class PortTest {
             .put("plainLyrics", "words").also { if (synced) it.put("syncedLyrics", "[00:01.00] words") }
         val hits = listOf(hit("JMSN", 262.0, true), hit("David Kushner", 181.0, false), hit("David Kushner", 181.0, true))
         fun who(h: JSONObject?) = h?.let { it.getString("artistName") to it.has("syncedLyrics") }
-        assertEquals("David Kushner" to true, who(bestLyrics(hits, "David Kushner", false, 183.0)))
+        assertEquals("David Kushner" to true, who(bestLyrics(hits, "David Kushner", false, "Dirty Dog", 183.0)))
         // a lyrics channel uploaded it: the length still finds it
-        assertEquals("David Kushner" to true, who(bestLyrics(hits, "7clouds", false, 183.0)))
-        assertNull(bestLyrics(hits, "7clouds", false, 400.0))
-        assertEquals("JMSN" to true, who(bestLyrics(hits, "", false, null)))
+        assertEquals("David Kushner" to true, who(bestLyrics(hits, "7clouds", false, "Dirty Dog", 183.0)))
+        assertNull(bestLyrics(hits, "7clouds", false, "Dirty Dog", 400.0))
+        assertEquals("JMSN" to true, who(bestLyrics(hits, "", false, "Dirty Dog", null)))
         // "Marvel83' - Dirty Dog", an instrumental: another artist's song of the same length is not it
-        assertNull(bestLyrics(hits, "Marvel83'", true, 183.0))
+        assertNull(bestLyrics(hits, "Marvel83'", true, "Dirty Dog", 183.0))
+        val versions = listOf(hit("Band", 186.0, true), hit("Band", 181.0, true))
+        assertEquals(181.0, bestLyrics(versions, "Band", true, "Dirty Dog", 180.0)!!.getDouble("duration"), 0.0)
     }
 
     @Test fun pageIconsBestFirst() {
@@ -143,6 +145,15 @@ class PortTest {
         assertTrue("40 s of a station is not a genre interest", t.interests.none { it.stations.isNotEmpty() })
     }
 
+    @Test fun stationsYouHeartOrKeepOnAreATaste() {
+        val pop = radio("hits", "pop, top 40")
+        val latin = radio("salsa", "salsa, latin")
+        val brief = radio("talk", "rock")
+        val lib = Library(recent = mutableListOf(pop, latin, brief), favorites = mutableListOf(latin))
+        lib.listened.putAll(mapOf(pop.key to 900.0, latin.key to 10.0, brief.key to 30.0))
+        assertEquals(setOf("Pop", "Latin"), taste(lib).interests.map { it.title }.toSet())
+    }
+
     @Test fun blendInterleavesByWeight() {
         val a = (1..10).map { yt("a$it", "A$it") }
         val b = (1..10).map { yt("b$it", "B$it") }
@@ -190,12 +201,195 @@ class PortTest {
         assertEquals(listOf(0, 1), sortIdx(list, listOf(0, 1), null))
     }
 
-    @Test fun slowedVersionsStretchTheOriginalsLyrics() {
-        val lines = listOf(10.0 to "a", 100.0 to "b")
-        assertEquals(listOf(12.0 to "a", 120.0 to "b"), stretch(lines, Track("Song (slowed + reverb)", "x", "y:1", 300.0), 250.0))
-        // a music video with a long intro keeps the song's timings
-        assertEquals(lines, stretch(lines, Track("Song (Official Video)", "x", "y:1", 300.0), 250.0))
-        assertEquals(lines, stretch(lines, Track("Song slowed", "x", "y:1", null), 250.0))
+    @Test fun lyricTimingMatchesTheRecording() {
+        var t = Track("Demo Artist-Song (slowed +reverb)", "Uploader", "y:test", 267.0)
+        assertEquals("Demo Artist" to "Song", cleanTitle(t))
+        val hit = JSONObject().put("duration", 220.0).put("syncedLyrics", "[01:50.50]halfway\n[offset:+500]")
+        val l = lyricsFrom(t, hit)
+        assertTrue(l.synced)
+        assertEquals(132.25, l.lines[0].first, 0.001)
+        // measured on a real upload: 308 s from a 265 s song, really slowed 1.153 times
+        t = t.copy(title = "lana del rey - summertime sadness (𝘴𝘭𝘰𝘸𝘦𝘥 + 𝘳𝘦𝘷𝘦𝘳𝘣)", duration = 308.0)
+        assertEquals("lana del rey" to "summertime sadness", cleanTitle(t))
+        val real = JSONObject().put("duration", 265.0).put("syncedLyrics", "[01:39.32]Oh, oh-oh, oh-oh")
+        assertEquals(99.32 * 1.153, lyricsFrom(t, real).lines[0].first, 0.15)
+        t = t.copy(title = "Song (sped-up)", duration = 180.0)
+        assertEquals(90.0, lyricsFrom(t, hit).lines[0].first, 0.0)
+        // a music video with a long intro: out of step, so shown unsynced
+        t = t.copy(title = "Song (Official Video)")
+        assertFalse(lyricsFrom(t, hit).synced)
+        t = t.copy(duration = 224.0)
+        assertEquals(110.0, lyricsFrom(t, hit).lines[0].first, 0.0)
+    }
+
+    @Test fun lyricsWaitOutAVideosIntroAndSkits() {
+        // a 12 s intro and a 20 s skit after the first chorus; an outro changes nothing
+        val parts = listOf(150.0 to 170.0, 0.0 to 12.0, 230.0 to 260.0)
+        assertEquals(22.0, lyricTime(10.0, parts), 0.0)
+        assertEquals(172.0, lyricTime(140.0, parts), 0.0)
+        assertEquals(10.0, lyricTime(10.0, emptyList()), 0.0)
+    }
+
+    @Test fun lyricsLineUpWithTheUploadBySound() {
+        // onsets of a 90 s recording; the upload opens with 6 s of something else, then plays it 1.15 times slower
+        val rnd = java.util.Random(7)
+        val rec = FloatArray(90 * FPS) { if (rnd.nextInt(6) == 0) rnd.nextFloat() else 0f }
+        val intro = FloatArray(6 * FPS) { rnd.nextFloat() * 0.2f }
+        assertEquals(1.0 to 6 * FPS, bestFit(rec, intro + rec + FloatArray(30 * FPS), listOf(1.0)))
+        val slow = stretch(rec, 1.15)
+        val (ratio, lag) = bestFit(rec, intro + slow + FloatArray(30 * FPS), (-6..6).map { 1.15 * (1 + it * 0.004) })!!
+        assertEquals(1.15, ratio, 0.005)
+        assertEquals(6 * FPS, lag)
+        // another song doesn't line up anywhere
+        val other = FloatArray(150 * FPS) { if (rnd.nextInt(6) == 0) rnd.nextFloat() else 0f }
+        assertNull(bestFit(rec, other, listOf(1.0)))
+    }
+
+    @Test fun spotifyLinksGiveKindAndId() {
+        assertEquals("playlist" to "37i9dQZF1DXcBWIGoYBM5M", spotifyLink("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=ab12"))
+        assertEquals("album" to "4yP0hdKOZPNshxUOjY0cZj", spotifyLink("open.spotify.com/intl-de/album/4yP0hdKOZPNshxUOjY0cZj"))
+        assertNull(spotifyLink("https://open.spotify.com/track/abc"))
+        assertNull(spotifyLink("https://example.com/playlist/abc"))
+    }
+
+    @Test fun spotifyEmbedPageGivesNameAndSongs() {
+        val html = """<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Road trip","coverArt":{"sources":[{"url":"https://i.scdn.co/image/small","width":60},{"url":"https://i.scdn.co/image/big","width":640}]},"trackList":[{"title":"Dreams","subtitle":"Fleetwood\u00a0Mac","duration":257800},{"title":"","subtitle":"x"}]}}}}}}</script></html>"""
+        val (name, songs, cover) = spotifyEmbed(html)!!
+        assertEquals("Road trip", name)
+        assertEquals("https://i.scdn.co/image/big", cover)
+        assertEquals(listOf(Wanted("Dreams", "Fleetwood Mac", 257.8)), songs)
+        assertNull(spotifyEmbed("<html></html>"))
+    }
+
+    @Test fun playlistFilesBecomeSongs() {
+        val (tracks, wanted) = fromM3u("#EXTM3U\n#EXTINF:250,AURORA - Runaway\nhttps://www.youtube.com/watch?v=d_HlPboLRL8\n#EXTINF:-1,Groove Salad\nhttp://ice.somafm.com/groovesalad\n#EXTINF:212,Daft Punk - One More Time\n/home/x/Music/one.flac\nC:\\Music\\Track 2.mp3\n")
+        assertEquals(listOf("y:d_HlPboLRL8", "r:http://ice.somafm.com/groovesalad"), tracks.map { it.src })
+        assertEquals("Runaway" to "AURORA", tracks[0].title to tracks[0].artist)
+        assertEquals(listOf(Wanted("One More Time", "Daft Punk", 212.0), Wanted("Track 2", "", null)), wanted)
+        val csv = "Track URI,Track Name,Artist Name(s),Duration (ms)\nspotify:track:1,\"Dreams, Live\",Fleetwood Mac;Stevie Nicks,257800\n,,,\n"
+        assertEquals(listOf(Wanted("Dreams, Live", "Fleetwood Mac, Stevie Nicks", 257.8)), fromSpotifyCsv(csv))
+        assertEquals("d_HlPboLRL8", youtubeId("https://youtu.be/d_HlPboLRL8?t=3"))
+        assertNull(youtubeId("https://example.com/x"))
+    }
+
+    @Test fun theClosestLengthWins() {
+        fun pick(secs: Double?) = bestMatch(listOf(yt("live", "x", 300.0), yt("song", "x", 212.0), yt("edit", "x", 205.0)), secs)!!.title
+        assertEquals("song", pick(211.0))
+        assertEquals("live", pick(null))
+        assertEquals("live", pick(100.0))
+    }
+
+    @Test fun everyArtistShowsBeforeAnyoneGetsASecondAlbum() {
+        fun a(t: String) = AlbumPick(t, "")
+        assertEquals(listOf("A1", "B1", "B2", "A2"), mixArtists(listOf(listOf(a("A1"), a("b1"), a("A2")), listOf(a("B1"), a("B2")))).map { it.title })
+    }
+
+    @Test fun artistPhotosOnlyForTheSameNameWithFans() {
+        val body = JSONObject(
+            """{"data":[{"id":1,"name":"KeyChange","nb_fan":6,"picture_xl":"https://x/artist/abc/1.jpg"},
+            {"id":2,"name":"Lady Gaga","nb_fan":9000000,"picture_xl":"https://x/artist/def/1.jpg"},
+            {"id":3,"name":"Nobody","nb_fan":5000,"picture_xl":"https://x/images/artist//1.jpg"}]}""",
+        )
+        assertEquals("Lady Gaga" to "https://x/artist/def/1.jpg", artistMatch(body, "lady gaga")?.let { it.name to it.photo })
+        assertNull(artistMatch(body, "keychange"))
+        assertNull(artistMatch(body, "nobody"))
+    }
+
+    @Test fun artistsSeveralOfYoursLeadToComeFirstAndYoursAreLeftOut() {
+        fun a(id: Long, fans: Long) = ArtistInfo("a$id", "", id, fans)
+        val yours = listOf(1L to "One", 2L to "Two")
+        val lists = listOf(listOf(a(10, 5), a(11, 900), a(2, 1)), listOf(a(10, 5), a(12, 50)))
+        assertEquals(listOf(10L to "One", 11L to "One", 12L to "Two"), rankRelated(lists, yours).map { (a, why) -> a.id to why })
+    }
+
+    @Test fun releasesAreTheBestKnownOnceEachWithoutCompilations() {
+        val body = JSONObject(
+            """{"data": [
+            {"title": "Mayhem", "record_type": "album", "fans": 10, "release_date": "2025-09-03", "cover_xl": "https://c/2"},
+            {"title": "MAYHEM", "record_type": "album", "fans": 40, "release_date": "2025-03-07", "cover_xl": "https://c/1"},
+            {"title": "Hits", "record_type": "compile", "fans": 99},
+            {"title": "Abracadabra", "record_type": "single", "fans": 30},
+            {"title": "The Fame Monster", "record_type": "ep", "fans": 20},
+            {"title": "Mayhem (Deluxe) [Remastered]", "record_type": "album", "fans": 5},
+            {"title": "(Untitled)", "record_type": "single", "fans": 1}
+        ]}""",
+        )
+        val r = releasesFrom(body, "Lady Gaga", 10)
+        assertEquals(
+            listOf(Triple("MAYHEM", "Album", "2025"), Triple("Abracadabra", "Single", ""), Triple("The Fame Monster", "EP", ""), Triple("(Untitled)", "Single", "")),
+            r.map { Triple(it.title, it.kind, it.year) },
+        )
+        assertEquals("https://c/1", r[0].cover)
+        assertEquals(1, releasesFrom(body, "Lady Gaga", 1).size)
+    }
+
+    @Test fun anAlbumOpensOnlyWithItsOwnSongs() {
+        fun pick(names: List<String>, t: String) = closestAlbum(names.map { it to emptyList<Track>() }, t)?.first
+        assertEquals("Harlequin", pick(listOf("Harlequin (Deluxe)", "Harlequin"), "Harlequin"))
+        assertEquals("Harlequin (Deluxe)", pick(listOf("Chromatica", "Harlequin (Deluxe)"), "Harlequin"))
+        assertNull(pick(listOf("Chromatica"), "Harlequin"))
+    }
+
+    @Test fun newSongsTakeTurnsAndSkipWhatYouHave() {
+        fun t(id: String) = Track(id, "x", "y:$id")
+        val mix = Track("Top 40 this week", "x", "y:top", 547.0)
+        val a = listOf(t("a1"), t("a2"), t("a3"))
+        val b = listOf(t("b1"), t("a1"), mix, t("b2"))
+        assertEquals(listOf("a1", "b1", "a3", "b2"), fresh(listOf(a, b), setOf(t("a2").key)).map { it.title })
+    }
+
+    @Test fun groupsKeepSongOrderAndPutTheBiggestFirst() {
+        val songs = listOf(Track("a", "One", "y:a"), Track("b", "Two", "y:b"), Track("c", "Two", "y:c"), Track("d", "", "y:d"))
+        val g = group(songs) { t -> t.artist.takeIf { it.isNotEmpty() }?.let { it.lowercase() to it } }
+        assertEquals(listOf("Two", "One"), g.map { it.first })
+        assertEquals(listOf("b", "c"), g[0].second.map { it.title })
+    }
+
+    @Test fun theSingerIsTheSideOfTheDashYouKnow() {
+        fun y(title: String, ch: String) = Track(title, ch, "y:x")
+        assertEquals("Lady Gaga", singer(y("Lady Gaga - Applause (slowed + reverb)", "veil")))
+        assertEquals("Daft Punk", singer(y("Daft Punk - Get Lucky ft. Pharrell Williams", "Daft Punk")))
+        assertEquals("Kordhell", singer(y("Kordhell x Scarlxrd - Live Another Day", "Kordhell")))
+        assertEquals("AURORA", singer(y("Runaway", "AURORA - Topic")))
+        val songs = listOf(
+            y("Lady Gaga - Applause (slowed + reverb)", "veil"),
+            y("lady gaga - applause // slowed + reverb", "darkedxz"),
+            y("poker face - lady gaga ( slowed + reverb )", "v e i l"),
+            y("lady gaga-applause (slowed +reverb)", "aqua.noir7"),
+            y("Timecop1983 - On the Run", "Timecop1983"),
+            y("Ocean Drive - Night Ride", "someone"),
+        )
+        val known = singers(songs)
+        assertEquals(listOf("lady gaga", "lady gaga", "lady gaga", "lady gaga", "timecop1983", "ocean drive"), songs.map { singer(it, known).lowercase() })
+        assertEquals("JAY-Z", singer(y("Jay-Z Empire State", "JAY-Z"), known))
+        assertEquals("Daddy Yankee", singer(y("Con Calma - Daddy Yankee & Snow (Lyrics)", "Musical Reality"), known))
+        assertEquals("Born This Way", withoutEdition("Born This Way (International Special Edition Version)"))
+    }
+
+    @Test fun releaseNotesAndThisVersionsChanges() {
+        val log = "# Changelog\n\n## 0.7.0\n\n- Discover\n- Notifications\n\n## 0.6.0\n- Older\n"
+        assertEquals(listOf("Discover", "Notifications"), Updater.changes(log, "0.7.0"))
+        assertEquals(emptyList<String>(), Updater.changes(log, "0.5.0"))
+        assertEquals(listOf("Faster albums"), Updater.notes("## What's changed\n* Faster albums by @someone in https://x/1\n"))
+        // every version says what changed: the build put this version's lines in
+        assertTrue(Updater.whatsNew.isNotEmpty())
+    }
+
+    @Test fun aLogoOnWhiteComesOffIt() {
+        val white = argb(255, 255, 255)
+        val img = Px(64, 64, IntArray(64 * 64) { i ->
+            val d = Math.hypot(i % 64 - 31.5, i / 64 - 31.5)
+            if (d >= 10 && d < 26) argb(250, 140, 20) else white
+        })
+        val fitted = fitLogo(img)!!
+        assertTrue("a dark tile, not a white one", (fitted[0, 0] shr 16 and 255) < 60)
+    }
+
+    @Test fun picturesToTheEdgeStayAndSmudgesAreLeftOut() {
+        val photo = Px(64, 64, IntArray(64 * 64) { i -> val (x, y) = i % 64 to i / 64; argb((x * 37 + y * 91) % 256, (x * 11) % 256, (y * 53) % 256) })
+        assertTrue(fitLogo(photo)!!.p.contentEquals(photo.p))
+        assertNull(fitLogo(Px(128, 128, IntArray(128 * 128) { i -> argb(i % 128, i / 128, 120) })))
+        assertNull(fitLogo(Px(64, 64, IntArray(64 * 64) { argb(250, 214, 90) })))
     }
 
     @Test fun offtopicSegmentsOnlyForThisVideo() {

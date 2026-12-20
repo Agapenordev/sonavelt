@@ -152,15 +152,6 @@ impl Home {
     pub fn newer_than(&self, secs: u64) -> bool {
         now_secs().saturating_sub(self.made_at) < secs
     }
-
-    /// "updated 2 h ago"
-    pub fn age(&self) -> String {
-        match now_secs().saturating_sub(self.made_at) / 60 {
-            0 => "updated just now".into(),
-            m if m < 60 => format!("updated {m} min ago"),
-            m => format!("updated {} h ago", m / 60),
-        }
-    }
 }
 
 /// A song's name short enough for a playlist title: "1986 - Lost in Lights – Vaporwave Night Drive" -> "1986 - Lost in Lights".
@@ -557,22 +548,37 @@ pub fn build(taste: Taste) -> Home {
     let seeded = !taste.interests.is_empty();
     if !seeded {
         // nothing to go on yet: something to start with
-        if let Ok(popular) = sources::youtube_search("top hits this week", 20) {
-            let tracks: Vec<Track> = popular
-                .into_iter()
-                .filter(|t| {
-                    song_length(t)
-                        && music(t)
-                        && !foreign(t, &taste)
-                        && !taste.blocked.iter().any(|a| by_artist(t, a))
-                        && !taste.genres.iter().any(|g| in_genre(t, g))
-                })
-                .collect();
+        // "top hits" finds hour-long chart mixes; asking for official audio finds the songs themselves
+        if let Ok(popular) = sources::youtube_search("popular songs official audio", 20) {
+            let ok = |t: &Track| {
+                song_length(t)
+                    && music(t)
+                    && !foreign(t, &taste)
+                    && !taste.blocked.iter().any(|a| by_artist(t, a))
+                    && !taste.genres.iter().any(|g| in_genre(t, g))
+            };
+            let tracks: Vec<Track> = popular.into_iter().filter(ok).collect();
+            // a radio of each of the two biggest, so a new library has more than a handful to try
+            let radios: Vec<Shelf> = std::thread::scope(|s| {
+                let jobs: Vec<_> = tracks
+                    .iter()
+                    .take(2)
+                    .map(|seed| {
+                        s.spawn(move || Shelf {
+                            title: format!("{} radio", radio_name(seed)),
+                            subtitle: format!("Songs like {}", radio_name(seed)),
+                            tracks: mix_for(seed).into_iter().filter(|t| ok(t) && t.key() != seed.key()).collect(),
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().filter_map(|j| j.join().ok()).filter(|r| r.tracks.len() >= 8).collect()
+            });
             shelves.push(Shelf {
                 title: "Popular right now".into(),
                 subtitle: "Heart a few songs or listen a while and this page learns your taste".into(),
                 tracks,
             });
+            shelves.extend(radios);
         }
     } else {
         // Fetch interests in parallel, one mix at a time per interest.
@@ -715,11 +721,11 @@ mod tests {
     }
 
     fn yt(id: &str, artist: &str, secs: f64) -> Track {
-        Track { title: id.into(), artist: artist.into(), source: Source::YouTube(id.into()), duration: Some(secs), art: None }
+        Track { title: id.into(), artist: artist.into(), source: Source::YouTube(id.into()), duration: Some(secs), art: None, album: None }
     }
 
     fn radio(name: &str, tags: &str) -> Track {
-        Track { title: name.into(), artist: format!("DE · {tags}"), source: Source::Radio(format!("http://{name}")), duration: None, art: None }
+        Track { title: name.into(), artist: format!("DE · {tags}"), source: Source::Radio(format!("http://{name}")), duration: None, art: None, album: None }
     }
 
     fn song_seeds(lib: &Library) -> Vec<String> {

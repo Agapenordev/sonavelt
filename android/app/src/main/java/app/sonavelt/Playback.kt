@@ -100,7 +100,9 @@ class Playback(ctx: Context) {
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
                 DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(TeeAudioProcessor(scope))).build()
         }
-        val http = DefaultHttpDataSource.Factory().setUserAgent(BROWSER_UA).setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
+        // the browser's name as a default only: setUserAgent would override the one a YouTube stream must be fetched with
+        val http = DefaultHttpDataSource.Factory().setUserAgent(null).setDefaultRequestProperties(mapOf("User-Agent" to BROWSER_UA))
+            .setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
         // "yt://<id>" becomes the video's audio address only when the cache doesn't have it
         val youtube = ResolvingDataSource.Factory(http) { spec ->
             if (spec.uri.scheme != "yt") return@Factory spec

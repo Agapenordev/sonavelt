@@ -1,0 +1,524 @@
+//! Discover: everything you listen to, as songs, artists and albums.
+
+use super::*;
+
+/// Who sings a song, without knowing your other songs.
+pub(crate) fn song_artist(t: &Track) -> String {
+    singer(t, &HashMap::new())
+}
+
+/// Who sings a song: in "Lady Gaga - Applause (slowed)" on someone else's channel, the side of the dash
+/// that `known` names more often (so "applause - lady gaga" is Lady Gaga too), else the channel or tag
+/// artist. Only the main artist of "A x B" or "A feat. B".
+pub(crate) fn singer(t: &Track, known: &HashMap<String, usize>) -> String {
+    let (title, artist) = shown(t);
+    let seen = |name: &str| known.get(&library::artist_key(main_name(name))).copied().unwrap_or(0);
+    let named = match dashed(&title) {
+        // "Con Calma - Daddy Yankee & Snow": with neither side known, the side with a credit is the artists
+        Some((a, b)) => Some(if seen(b) > seen(a) || (seen(b) == seen(a) && credits(b) && !credits(a)) { b } else { a }),
+        // "lady gaga-applause": only when the name before the dash is one you know
+        None => title.split_once('-').map(|(a, _)| a.trim()).filter(|a| seen(a) > 0),
+    };
+    let who = match named {
+        Some(a) if matches!(t.source, Source::YouTube(_)) && !a.is_empty() && a.chars().count() <= 40 => a,
+        _ => artist.trim(),
+    };
+    main_name(who).to_string()
+}
+
+/// How often each artist turns up in `songs`, before a title's dash or as the channel.
+pub(crate) fn singers(songs: &[Track]) -> HashMap<String, usize> {
+    let mut known = HashMap::new();
+    for t in songs {
+        let (title, artist) = shown(t);
+        let before = dashed(&title).map(|(a, _)| a);
+        for name in before.into_iter().chain([artist.as_str()]) {
+            *known.entry(library::artist_key(main_name(name))).or_default() += 1;
+        }
+    }
+    known
+}
+
+/// The two sides of "A - B (extra)", B without what follows it.
+fn dashed(title: &str) -> Option<(&str, &str)> {
+    let (a, b) = [" - ", " – ", " — "].iter().find_map(|d| title.split_once(d))?;
+    let end = [" // ", " (", " [", " {", " | ", " - ", " – ", " — ", " :"].iter().filter_map(|sep| b.find(sep)).min();
+    Some((a.trim(), end.map_or(b, |i| &b[..i]).trim()))
+}
+
+/// Whether a name lists more than one artist.
+fn credits(who: &str) -> bool {
+    let lower = who.to_lowercase();
+    [" x ", " & ", ", ", " feat. ", " feat ", " ft. ", " ft ", " vs "].iter().any(|sep| lower.contains(sep))
+}
+
+/// "A" of "A x B", "A & B", "A feat. B".
+fn main_name(who: &str) -> &str {
+    let lower = who.to_lowercase();
+    let cut = [" x ", " & ", ", ", " feat. ", " feat ", " ft. ", " ft ", " vs "].iter().filter_map(|sep| lower.find(sep)).min();
+    cut.and_then(|i| who.get(..i)).unwrap_or(who).trim()
+}
+
+/// An artist's photo as a track the artwork cache can load.
+fn photo_track(a: &sources::ArtistInfo) -> Track {
+    Track {
+        title: a.name.clone(),
+        artist: a.name.clone(),
+        source: Source::YouTube(format!("artist:{}", a.id)),
+        duration: None,
+        art: Some(a.photo.clone()),
+        album: None,
+    }
+}
+
+/// A release's cover, as a track the artwork cache can load.
+fn cover_track(a: &sources::AlbumPick) -> Option<Track> {
+    let url = a.cover.clone()?;
+    Some(Track {
+        title: a.title.clone(),
+        artist: a.artist.clone(),
+        source: Source::YouTube(format!("cover:{url}")),
+        duration: None,
+        art: Some(url),
+        album: None,
+    })
+}
+
+/// One artist or album on a Discover grid.
+struct Group {
+    name: String,
+    meta: String,
+    tracks: Vec<Track>,
+    /// A picture in place of the first song's cover: the artist's photo
+    pic: Option<Track>,
+}
+
+/// Group `songs` by `by`, biggest group first, keeping each group's songs in order.
+fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Vec<(String, String, Vec<Track>)> {
+    let mut order: Vec<String> = vec![];
+    let mut groups: HashMap<String, (String, String, Vec<Track>)> = HashMap::new();
+    for t in songs {
+        let Some((key, name)) = by(t) else { continue };
+        let g = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (name, song_artist(t), vec![])
+        });
+        g.2.push(t.clone());
+    }
+    let mut out: Vec<_> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
+    out.sort_by_key(|g| std::cmp::Reverse(g.2.len()));
+    out
+}
+
+impl App {
+    /// Every song in your library, once: favorites, playlists, downloads, history and your files.
+    pub(crate) fn your_songs(&self) -> Vec<Track> {
+        let lib = &self.lib;
+        let mut seen = HashSet::new();
+        lib.favorites
+            .iter()
+            .chain(lib.playlists.values().flatten())
+            .chain(&lib.downloads)
+            .chain(&lib.recent)
+            .chain(&self.local)
+            .filter(|t| !t.is_radio() && seen.insert(t.key()))
+            .cloned()
+            .collect()
+    }
+
+    /// Songs you haven't got yet, from the picks made for you: a song from each shelf in turn, so no one seed fills the top.
+    pub(crate) fn new_songs(&self) -> Vec<Track> {
+        let shelves: Vec<&[Track]> = self.home.shelves.iter().chain(&self.home.mixes).map(|s| s.tracks.as_slice()).collect();
+        fresh(&shelves, self.your_songs().iter().map(Track::key).collect())
+    }
+
+    /// The artists you play most, most first.
+    pub(crate) fn top_artists(&self, n: usize) -> Vec<String> {
+        let known = singers(&self.your_songs());
+        let mut plays: HashMap<String, (String, usize)> = HashMap::new();
+        for t in self.lib.recent.iter().chain(&self.lib.favorites).chain(self.lib.playlists.values().flatten()).filter(|t| !t.is_radio()) {
+            let name = singer(t, &known);
+            // a channel or uploader, as far as Deezer knows
+            let not_artist = matches!(self.artist_photos.get(&library::artist_key(&name)), Some(None));
+            if !name.trim().is_empty() && !not_artist {
+                plays.entry(library::artist_key(&name)).or_insert((name, 0)).1 += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = plays.into_values().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.into_iter().take(n).map(|(name, _)| name).collect()
+    }
+
+    /// An album's songs: from your library when you have it, else from the albums for you.
+    pub(crate) fn album_songs(&self, name: &str) -> Vec<Track> {
+        let own: Vec<Track> = self.your_songs().into_iter().filter(|t| t.album.as_deref() == Some(name)).collect();
+        if !own.is_empty() {
+            return own;
+        }
+        self.album_picks.iter().find(|a| a.title == name).map(|a| a.tracks.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
+        if self.songs.is_empty() {
+            self.header(ui, "Songs", "");
+            if self.busy.contains("home") {
+                ui.add_space(76.0);
+                return ghost_cards(ui, 2, false);
+            }
+            let sub = "Play a few songs and new ones picked from them show up here";
+            return self.empty_state(
+                ui,
+                crate::empty::Ghost::Covers(icon::MUSIC_NOTES),
+                "Nothing new yet",
+                sub,
+                &[crate::empty::Go::Search, crate::empty::Go::Import],
+            );
+        }
+        let from = if self.home.seeded { "picked from what you play" } else { "popular right now" };
+        self.header(ui, "Songs", &format!("{} new to you, {from}", count(self.songs.len(), "song")));
+        self.play_buttons(ui, View::Songs);
+        ui.add_space(20.0);
+        self.list(ui, View::Songs);
+    }
+
+    pub(crate) fn artists_page(&mut self, ui: &mut Ui) {
+        let songs = self.your_songs();
+        let known = singers(&songs);
+        // only names Deezer knows as artists: channels and uploaders aren't
+        let yours: Vec<Group> = group(&songs, |t| {
+            let name = singer(t, &known);
+            (!name.trim().is_empty()).then(|| (library::artist_key(&name), name))
+        })
+        .into_iter()
+        .filter_map(|(name, _, tracks)| {
+            let (proper, pic) = self.artist_photo(&name)?;
+            Some(Group { meta: count(tracks.len(), "song"), name: proper, tracks, pic: Some(pic) })
+        })
+        .collect();
+        let ideas: Vec<Group> = self
+            .artist_ideas
+            .iter()
+            .map(|(a, because)| Group { name: a.name.clone(), meta: format!("Like {because}"), tracks: vec![], pic: Some(photo_track(a)) })
+            .collect();
+        self.header(ui, "Artists", "");
+        let since = self.view_since;
+        let open = egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let mut open = None;
+                home::section(ui, "Your artists", "The artists you play most", rise(ui, since, 0));
+                if yours.is_empty() && self.busy.contains("photos") {
+                    ghost_cards(ui, 1, true);
+                } else if yours.is_empty() {
+                    let sub = "Play a few songs and the people behind them show up here";
+                    self.empty_state(ui, crate::empty::Ghost::Faces, "No artists yet", sub, &[crate::empty::Go::Search, crate::empty::Go::Import]);
+                } else {
+                    open = self.group_grid(ui, &yours, true, "");
+                }
+                if !ideas.is_empty() || self.busy.contains("ideas") {
+                    ui.add_space(8.0);
+                    home::section(ui, "Artists for you", "Like the ones you play", rise(ui, since, 1));
+                    if ideas.is_empty() {
+                        ghost_cards(ui, 1, true);
+                    } else if let Some(name) = self.group_grid(ui, &ideas, true, "") {
+                        open = Some(name);
+                    }
+                }
+                ui.add_space(24.0);
+                open
+            })
+            .inner;
+        if let Some(name) = open {
+            self.set_view(View::Artist(name));
+        }
+    }
+
+    /// Look up artists like yours, once the photos say which of the names you play are artists.
+    pub(crate) fn find_artist_ideas(&mut self) {
+        if !self.artist_ideas.is_empty() || self.busy.contains("ideas") || self.busy.contains("photos") {
+            return;
+        }
+        let yours: Vec<(u64, String)> = self.top_artists(40).iter().filter_map(|n| self.artist_photo_info(n)).map(|a| (a.id, a.name)).collect();
+        if !yours.is_empty() {
+            self.spawn("ideas", move || Msg::ArtistIdeas(sources::related_artists(yours)));
+        }
+    }
+
+    /// Ask for the photos of every artist on the Artists page that hasn't been looked up yet.
+    pub(crate) fn find_artist_photos(&mut self, names: Vec<String>) {
+        let missing: Vec<String> = names.into_iter().filter(|n| !self.artist_photos.contains_key(&library::artist_key(n))).collect();
+        if !missing.is_empty() && !self.busy.contains("photos") {
+            self.spawn("photos", move || Msg::ArtistPhotos(sources::artist_photos(missing)));
+        }
+    }
+
+    /// Everyone on the Artists page.
+    pub(crate) fn artist_names(&self) -> Vec<String> {
+        let songs = self.your_songs();
+        let known = singers(&songs);
+        let mut seen = HashSet::new();
+        songs.iter().map(|t| singer(t, &known)).filter(|n| !n.trim().is_empty() && seen.insert(library::artist_key(n))).collect()
+    }
+
+    /// The artist's name as they write it and their photo, as a track the artwork cache can load.
+    pub(crate) fn artist_photo(&self, name: &str) -> Option<(String, Track)> {
+        let a = self.artist_photo_info(name)?;
+        Some((a.name.clone(), photo_track(&a)))
+    }
+
+    pub(crate) fn artist_photo_info(&self, name: &str) -> Option<sources::ArtistInfo> {
+        self.artist_photos.get(&library::artist_key(name))?.clone()
+    }
+
+    /// Looks up the songs of the release on screen, when they aren't known yet.
+    pub(crate) fn find_album_songs(&mut self) {
+        let View::Album(name) = &self.view else { return };
+        let release = self.album_picks.iter().find(|a| &a.title == name && a.tracks.is_empty());
+        if let Some(a) = release.filter(|_| self.songs.is_empty() && !self.busy.contains("album")) {
+            let (artist, title) = (a.artist.clone(), a.title.clone());
+            self.spawn("album", move || Msg::AlbumTracks(title.clone(), sources::album_tracks(&artist, &title)));
+        }
+    }
+
+    pub(crate) fn albums_page(&mut self, ui: &mut Ui) {
+        let kinds = [
+            ("Album", "Albums", "Full albums by the artists you play most"),
+            ("EP", "EPs", "Shorter releases"),
+            ("Single", "Singles", "One song, or two or three"),
+        ];
+        let sections: Vec<(&str, &str, Vec<Group>)> = kinds
+            .iter()
+            .map(|(kind, title, sub)| {
+                let groups = self
+                    .album_picks
+                    .iter()
+                    .filter(|a| a.kind == *kind)
+                    .map(|a| Group {
+                        name: a.title.clone(),
+                        meta: if a.year.is_empty() { a.artist.clone() } else { format!("{} · {}", a.artist, a.year) },
+                        tracks: a.tracks.clone(),
+                        pic: cover_track(a),
+                    })
+                    .collect();
+                (*title, *sub, groups)
+            })
+            .filter(|(_, _, g): &(&str, &str, Vec<Group>)| !g.is_empty())
+            .collect();
+        let meta = if self.album_picks.is_empty() { String::new() } else { count(self.album_picks.len(), "release") };
+        self.header(ui, "Albums", &meta);
+        let since = self.view_since;
+        let open = egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let mut open = None;
+                if sections.is_empty() && self.busy.contains("albums") {
+                    ghost_heading(ui);
+                    ghost_cards(ui, 2, false);
+                } else if sections.is_empty() {
+                    let sub = "Albums, EPs and singles by the artists you play show up here";
+                    self.empty_state(ui, crate::empty::Ghost::Covers(icon::VINYL_RECORD), "No albums yet", sub, &[crate::empty::Go::Search]);
+                }
+                for (i, (title, sub, groups)) in sections.iter().enumerate() {
+                    home::section(ui, title, sub, rise(ui, since, i));
+                    if let Some(name) = self.group_grid(ui, groups, false, "") {
+                        open = Some(name);
+                    }
+                    ui.add_space(8.0);
+                }
+                ui.add_space(24.0);
+                open
+            })
+            .inner;
+        if let Some(name) = open {
+            self.set_view(View::Album(name));
+        }
+    }
+
+    pub(crate) fn album_page(&mut self, ui: &mut Ui, name: &str) {
+        let release = self.album_picks.iter().find(|a| a.title == name).cloned();
+        let covers: Vec<Track> = release.as_ref().and_then(cover_track).into_iter().chain(self.songs.iter().take(1).cloned()).take(1).collect();
+        let artist = release.as_ref().map(|a| a.artist.clone()).or_else(|| self.songs.first().map(song_artist)).unwrap_or_default();
+        let kind = release.as_ref().map_or("Album", |a| a.kind.as_str());
+        let meta = if self.songs.is_empty() { artist } else { format!("{artist} · {}", count(self.songs.len(), "song")) };
+        self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &covers, kind, name, &meta);
+        if self.songs.is_empty() && release.is_some() {
+            if self.busy.contains("album") {
+                ui.add_space(64.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ghost_rows(ui, 8);
+            } else {
+                ui.label(RichText::new("Couldn't find this one on YouTube Music").size(15.0).color(MUTED));
+            }
+            return;
+        }
+        let saved = self.lib.playlists.contains_key(name);
+        let pick = !saved && release.is_some();
+        ui.horizontal(|ui| {
+            self.play_buttons(ui, View::Album(name.to_string()));
+            if pick && pill(ui, &format!("{}  Save to your playlists", icon::PLUS), white(26), TEXT).clicked() {
+                self.lib.playlists.insert(name.to_string(), self.songs.clone());
+                self.lib.save();
+                self.toast(format!("Saved {name} to your playlists"));
+            }
+            filter_box(ui, &mut self.filter);
+        });
+        ui.add_space(20.0);
+        self.list(ui, View::Album(name.to_string()));
+    }
+
+    /// Artists (round) or albums (square) as a grid of cards; returns the one clicked.
+    fn group_grid(&mut self, ui: &mut Ui, groups: &[Group], round: bool, empty: &str) -> Option<String> {
+        if groups.is_empty() {
+            if !empty.is_empty() {
+                ui.label(RichText::new(empty).size(15.0).color(MUTED));
+            }
+            return None;
+        }
+        let mut open = None;
+        let mut play = None;
+        let playing = match (&self.current, round) {
+            (Some(c), true) => library::artist_key(&singer(c, &singers(&self.your_songs()))),
+            _ => String::new(),
+        };
+        {
+            let gap = 20.0;
+            let width = ui.available_width() - 12.0;
+            let (cols, cw) = card_columns(width, 168.0, gap);
+            let rows = groups.len().div_ceil(cols);
+            let id = ui.next_auto_id();
+            let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (cw + 64.0 + gap)), Sense::hover());
+            let accent = self.aura.accent;
+            for (i, g) in groups.iter().enumerate() {
+                let min = area.min + vec2((i % cols) as f32 * (cw + gap), (i / cols) as f32 * (cw + 64.0 + gap));
+                let rect = Rect::from_min_size(min, vec2(cw, cw + 64.0));
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let resp = ui.interact(rect, id.with(i), Sense::click());
+                let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+                let img = Rect::from_min_size(rect.min, Vec2::splat(cw)).translate(vec2(0.0, -4.0 * hover));
+                let radius = if round { (cw / 2.0).min(255.0) as u8 } else { 10 };
+                // the photo once it has loaded, the first song's cover until then
+                // the photo, or its place while it loads; a song's cover only when there is no photo to be had
+                let Some(shown) = g.pic.as_ref().filter(|t| g.tracks.is_empty() || !self.art.failed(t)).or(g.tracks.first()) else { continue };
+                let p = ui.painter();
+                art_img(p, &mut self.art, shown, img, radius);
+                let btn = img.right_bottom() - vec2(28.0, 28.0) + vec2(0.0, 6.0 * (1.0 - hover));
+                if hover > 0.0 {
+                    p.rect_filled(img, radius, black((50.0 * hover) as u8));
+                }
+                // suggested artists have no songs here yet: their page finds them
+                if hover > 0.0 && !g.tracks.is_empty() {
+                    p.circle_filled(btn, 20.0, black((150.0 * hover) as u8));
+                    p.circle_stroke(btn, 20.0, Stroke::new(1.0, white((40.0 * hover) as u8)));
+                    play_glyph(p, btn, 20.0, TEXT.gamma_multiply(hover), false);
+                }
+                let align = if round { cw / 2.0 } else { 2.0 };
+                for (line, y, size, color, family) in [(&g.name, 12.0, 15.0, TEXT, semibold()), (&g.meta, 33.0, 13.0, TEXT2, FontFamily::Proportional)] {
+                    let mut job = egui::text::LayoutJob::single_section(line.clone(), egui::TextFormat::simple(FontId::new(size, family), color));
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(cw - 4.0);
+                    let galley = p.layout_job(job);
+                    let x = if round { rect.left() + align - galley.size().x / 2.0 } else { rect.left() + align };
+                    p.galley(pos2(x, rect.top() + cw + y), galley, color);
+                }
+                if round && !playing.is_empty() && playing == library::artist_key(&g.name) {
+                    p.circle_stroke(img.center(), cw / 2.0 - 1.0, Stroke::new(2.0, accent));
+                }
+                if resp.clicked() {
+                    let on_btn = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| q.distance(btn) < 22.0);
+                    if on_btn && !g.tracks.is_empty() { play = Some(i) } else { open = Some(g.name.clone()) }
+                }
+            }
+        }
+        if let Some(i) = play {
+            self.play_list(groups[i].tracks.clone(), 0);
+        }
+        open
+    }
+}
+
+/// Each shelf's first song, then each one's second, and so on, without the ones in `have` or twice,
+/// nor long chart compilations, which are videos, not songs.
+fn fresh(shelves: &[&[Track]], mut have: HashSet<String>) -> Vec<Track> {
+    let longest = shelves.iter().map(|s| s.len()).max().unwrap_or(0);
+    (0..longest)
+        .flat_map(|i| shelves.iter().filter_map(move |s| s.get(i)))
+        .filter(|t| !t.is_radio() && t.duration.is_none_or(|d| d < 480.0) && have.insert(t.key()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_songs_take_turns_and_skip_what_you_have() {
+        let t = |id: &str| Track { title: id.into(), artist: "x".into(), source: Source::YouTube(id.into()), duration: None, art: None, album: None };
+        let mix = Track { duration: Some(547.0), ..t("Top 40 this week") };
+        let (a, b) = ([t("a1"), t("a2"), t("a3")], [t("b1"), t("a1"), mix, t("b2")]);
+        let have = HashSet::from([t("a2").key()]);
+        let titles: Vec<String> = fresh(&[&a, &b], have).into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["a1", "b1", "a3", "b2"]);
+    }
+
+    #[test]
+    fn groups_keep_song_order_and_put_the_biggest_first() {
+        let t = |title: &str, artist: &str| Track {
+            title: title.into(),
+            artist: artist.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        let songs = [t("a", "One"), t("b", "Two"), t("c", "Two"), t("d", "")];
+        let g = group(&songs, |t| (!t.artist.is_empty()).then(|| (t.artist.to_lowercase(), t.artist.clone())));
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].0, "Two");
+        assert_eq!(g[0].2.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(g[1].0, "One");
+    }
+
+    #[test]
+    fn the_singer_comes_before_the_dash_even_on_someone_elses_channel() {
+        let yt = |title: &str, channel: &str| Track {
+            title: title.into(),
+            artist: channel.into(),
+            source: Source::YouTube("x".into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        assert_eq!(song_artist(&yt("Lady Gaga - Applause (slowed + reverb)", "veil")), "Lady Gaga");
+        assert_eq!(song_artist(&yt("Daft Punk - Get Lucky ft. Pharrell Williams", "Daft Punk")), "Daft Punk");
+        assert_eq!(song_artist(&yt("Kordhell x Scarlxrd - Live Another Day", "Kordhell")), "Kordhell");
+        assert_eq!(song_artist(&yt("Midnight City", "M83VEVO")), "M83VEVO");
+        assert_eq!(song_artist(&yt("Runaway", "AURORA - Topic")), "AURORA");
+    }
+
+    #[test]
+    fn the_singer_is_the_side_of_the_dash_you_know() {
+        let yt = |title: &str, channel: &str| Track {
+            title: title.into(),
+            artist: channel.into(),
+            source: Source::YouTube("x".into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        let songs = [
+            yt("Lady Gaga - Applause (slowed + reverb)", "veil"),
+            yt("lady gaga - applause // slowed + reverb", "darkedxz"),
+            yt("poker face - lady gaga ( slowed + reverb )", "v e i l"),
+            yt("lady gaga-applause (slowed +reverb)", "aqua.noir7"),
+            yt("Timecop1983 - On the Run", "Timecop1983"),
+            yt("Ocean Drive - Night Ride", "someone"),
+        ];
+        let known = singers(&songs);
+        let names: Vec<String> = songs.iter().map(|t| singer(t, &known).to_lowercase()).collect();
+        assert_eq!(names, ["lady gaga", "lady gaga", "lady gaga", "lady gaga", "timecop1983", "ocean drive"]);
+        assert_eq!(singer(&yt("Jay-Z Empire State", "JAY-Z"), &known), "JAY-Z");
+        assert_eq!(singer(&yt("Con Calma - Daddy Yankee & Snow (Lyrics)", "Musical Reality"), &known), "Daddy Yankee");
+    }
+}

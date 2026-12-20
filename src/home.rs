@@ -9,22 +9,23 @@ fn faded(ui: &Ui, a: f32) -> egui::Painter {
     p
 }
 
-fn section(ui: &mut Ui, title: &str, sub: &str, a: f32) {
+pub(crate) fn section(ui: &mut Ui, title: &str, sub: &str, a: f32) {
     ui.add_space(28.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if sub.is_empty() { 28.0 } else { 48.0 }), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if sub.is_empty() { 36.0 } else { 56.0 }), Sense::hover());
     let p = faded(ui, a);
     let o = vec2(0.0, 10.0 * (1.0 - a));
-    text(&p, r.min + o, title, 22.0, TEXT, r.width(), semibold());
+    text(&p, r.min + o, title, 32.0, TEXT, r.width(), serif());
     if !sub.is_empty() {
-        text(&p, r.min + o + vec2(0.0, 30.0), sub, 13.0, TEXT2, r.width(), FontFamily::Proportional);
+        text(&p, r.min + o + vec2(0.0, 38.0), sub, 13.0, MUTED, r.width(), FontFamily::Proportional);
     }
     ui.add_space(14.0);
 }
 
 /// A dark fade up from the bottom of a tile, under its caption.
-fn play_badge(p: &egui::Painter, c: egui::Pos2, r: f32, accent: Color32, a: f32) {
-    p.circle_filled(c, r, accent.gamma_multiply(a));
-    play_glyph(p, c, r, INK.gamma_multiply(a), false);
+fn play_badge(p: &egui::Painter, c: egui::Pos2, r: f32, a: f32, pause: bool) {
+    p.circle_filled(c, r, black((150.0 * a) as u8));
+    p.circle_stroke(c, r, Stroke::new(1.0, white((40.0 * a) as u8)));
+    play_glyph(p, c, r, TEXT.gamma_multiply(a), pause);
 }
 
 impl App {
@@ -54,31 +55,37 @@ impl App {
 
     // ---------- Stage ----------
 
+    /// Overview: the songs you played lately, on the turning stage.
     pub(crate) fn stage_page(&mut self, ui: &mut Ui) {
         let since = self.view_since;
-        // the stage shows picks for you; everything under it is your own
-        let first = self.home.shelves.iter().find(|s| !s.tracks.is_empty()).cloned();
-        let mut k = 0;
-        let mut stage_shown = false;
-        if let Some(first) = first {
-            let picks: Vec<Track> = first.tracks.iter().filter(|t| !self.lib.dismissed(t)).take(9).cloned().collect();
-            if !picks.is_empty() {
-                section(ui, &first.title, &first.subtitle, rise(ui, since, 0));
-                self.stage(ui, &picks, rise(ui, since, 1));
-                k = 2;
-                stage_shown = true;
-            }
-        }
         let mut seen = HashSet::new();
         let recent: Vec<Track> = self.lib.recent.iter().filter(|t| seen.insert(t.key())).take(12).cloned().collect();
-        if !recent.is_empty() {
-            section(ui, "Jump back in", "What you played lately", rise(ui, since, k));
-            self.own_row(ui, "recent", &recent, rise(ui, since, k + 1));
-            k += 2;
+        section(ui, "Jump back in", "What you played lately", rise(ui, since, 0));
+        if recent.is_empty() {
+            let sub = "Every song you play lands here, ready to pick up where you left off";
+            self.empty_state(
+                ui,
+                crate::empty::Ghost::Records,
+                "Nothing played yet",
+                sub,
+                &[crate::empty::Go::Search, crate::empty::Go::Radio, crate::empty::Go::Import],
+            );
+            return;
         }
-        // the rest of the picks, one row each, with the playlists made for you after the first
-        let rest: Vec<recommend::Shelf> = self.home.shelves.iter().skip(usize::from(stage_shown)).filter(|s| !s.tracks.is_empty()).cloned().collect();
-        for (n, mut shelf) in rest.into_iter().enumerate() {
+        self.stage(ui, &recent, rise(ui, since, 1));
+    }
+
+    /// Made for you: the playlists made for you, then every row of picks.
+    pub(crate) fn made_for_you(&mut self, ui: &mut Ui) {
+        let since = self.view_since;
+        let mut k = 0;
+        if !self.home.mixes.is_empty() {
+            section(ui, "Playlists for you", "Made from what you play", rise(ui, since, 0));
+            self.mix_shelf(ui, rise(ui, since, 1));
+            k = 2;
+        }
+        let shelves: Vec<recommend::Shelf> = self.home.shelves.clone();
+        for (n, mut shelf) in shelves.into_iter().enumerate() {
             shelf.tracks.retain(|t| !self.lib.dismissed(t));
             if shelf.tracks.is_empty() {
                 continue;
@@ -86,57 +93,6 @@ impl App {
             section(ui, &shelf.title, &shelf.subtitle, rise(ui, since, k));
             self.shelf(ui, n, &shelf, rise(ui, since, k + 1));
             k += 2;
-            if n == 0 && !self.home.mixes.is_empty() {
-                section(ui, "Playlists for you", "Made from what you play", rise(ui, since, k));
-                self.mix_shelf(ui, rise(ui, since, k + 1));
-                k += 2;
-            }
-        }
-        let mut seen = HashSet::new();
-        let stations: Vec<Track> =
-            self.lib.favorites.iter().chain(&self.lib.recent).filter(|t| t.is_radio() && seen.insert(t.key())).take(12).cloned().collect();
-        if !stations.is_empty() {
-            section(ui, "Your stations", "", rise(ui, since, k));
-            self.own_row(ui, "stations", &stations, rise(ui, since, k + 1));
-        }
-    }
-
-    /// A row of song or station cards from your own library.
-    fn own_row(&mut self, ui: &mut Ui, salt: &str, tracks: &[Track], a: f32) {
-        let gap = 20.0;
-        let width = ui.available_width() - 12.0;
-        let (cols, cw) = card_columns(width, 176.0, gap);
-        let (band, _) = ui.allocate_exact_size(vec2(width, cw + 64.0), Sense::hover());
-        let band = band.translate(vec2(0.0, 14.0 * (1.0 - a)));
-        let names = self.lib.playlist_names();
-        let none = HashSet::new();
-        let row = RowCtx {
-            lib: &self.lib,
-            current: self.current.as_ref(),
-            playing_idx: None,
-            names: &names,
-            removable: false,
-            suggested: false,
-            why: None,
-            playing: self.playing(),
-            level: self.level,
-            accent: self.aura.accent,
-            selected: &none,
-            reorderable: false,
-            offline: self.offline,
-        };
-        let mut act = None;
-        ui.scope(|ui| {
-            ui.multiply_opacity(a);
-            for (i, t) in tracks.iter().take(cols).enumerate() {
-                let rect = Rect::from_min_size(band.min + vec2(i as f32 * (cw + gap), 0.0), vec2(cw, cw + 64.0));
-                if let Some(x) = card(ui, rect, cw, i, t, &row, &mut self.art, salt) {
-                    act = Some(x);
-                }
-            }
-        });
-        if let Some(x) = act {
-            self.apply(x, tracks);
         }
     }
 
@@ -194,18 +150,17 @@ impl App {
         let (band, _) = ui.allocate_exact_size(vec2(width, cw + 64.0), Sense::hover());
         let band = band.translate(vec2(0.0, 14.0 * (1.0 - a)));
         let p = faded(ui, a);
-        let accent = self.aura.accent;
         let (mut open, mut play) = (None, None);
         for (i, mix) in self.home.mixes.iter().take(cols).enumerate() {
             let rect = Rect::from_min_size(band.min + vec2(i as f32 * (cw + gap), 0.0), vec2(cw, cw + 64.0));
             let resp = ui.interact(rect, ui.id().with(("mix", i)), Sense::click());
             let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
             let img = Rect::from_min_size(rect.min, vec2(cw, cw)).translate(vec2(0.0, -4.0 * hover));
-            collage_art(&p, &mut self.art, &mix.tracks, img, 14);
+            collage_art(&p, &mut self.art, &mix.tracks, img, 10);
             let btn = img.right_bottom() - vec2(30.0, 30.0);
             if hover > 0.0 {
-                p.rect_filled(img, 14, black((50.0 * hover) as u8));
-                play_badge(&p, btn + vec2(0.0, 6.0 * (1.0 - hover)), 22.0, accent, hover);
+                p.rect_filled(img, 10, black((50.0 * hover) as u8));
+                play_badge(&p, btn + vec2(0.0, 6.0 * (1.0 - hover)), 20.0, hover, false);
             }
             text(&p, rect.min + vec2(2.0, cw + 12.0), &mix.title, 15.0, TEXT, cw - 4.0, semibold());
             text(&p, rect.min + vec2(2.0, cw + 33.0), &count(mix.tracks.len(), "song"), 13.0, TEXT2, cw - 4.0, FontFamily::Proportional);
@@ -230,6 +185,8 @@ impl App {
         let p = faded(ui, a);
         let (mut idx, mut pos) = self.stage;
         idx = idx.min(n - 1);
+        // the sweep starts three covers in, past the end when fewer have been played
+        pos = pos.min((n - 1) as f32);
         // sideways scrolling (touchpad, Shift+wheel) turns the stage
         if resp.hovered() {
             let dx = ui.input(|i| i.smooth_scroll_delta.x);
@@ -277,7 +234,14 @@ impl App {
             // the edge facing the middle stays full height, the far edge shrinks: a cover turned toward you
             let far = 1.0 - 0.14 * d.min(1.0);
             let (hl, hr) = if *o > 0.0 { (1.0, far) } else { (far, 1.0) };
+            // the cover in front glows softly in the color of what's playing and stands flat, with round corners
+            let front = (1.0 - d * 2.0).clamp(0.0, 1.0);
+            if front > 0.0 {
+                let glow = egui::Shadow { offset: [0, 14], blur: 60, spread: 0, color: accent.gamma_multiply(0.3 * front) };
+                p.add(glow.as_shape(*r, 14));
+            }
             match self.art.get(t) {
+                _ if d < 0.02 => art_img(&p, &mut self.art, t, *r, 14),
                 Some(art) => {
                     let uv = art::cover_uv(art.aspect, Rect::from_center_size(r.center(), Vec2::splat(r.height())));
                     let mut mesh = Mesh::with_texture(art.tex.id());
@@ -307,14 +271,21 @@ impl App {
                     pos2(r.right(), y + r.height() * hr / 2.0),
                     pos2(r.left(), y + r.height() * hl / 2.0),
                 ];
-                p.add(egui::Shape::closed_line(corners, Stroke::new(2.5, accent.gamma_multiply(k))));
+                if d < 0.02 {
+                    p.rect_stroke(*r, 14, Stroke::new(2.5, accent), egui::StrokeKind::Inside);
+                } else {
+                    p.add(egui::Shape::closed_line(corners, Stroke::new(2.5, accent.gamma_multiply(k))));
+                }
                 let tag = Rect::from_min_size(pos2(r.left() + 10.0, y - r.height() * hl / 2.0 + 10.0), vec2(28.0, 24.0));
                 p.rect_filled(tag, 8, black((170.0 * k) as u8));
                 viz::eq(&p, tag.center() + vec2(1.0, 0.0), ui.input(|i| i.time) as f32, self.level, playing, accent.gamma_multiply(k));
             }
-            if d < 0.05 && hovered == Some(*i) {
-                p.circle_filled(r.center(), 30.0, accent);
-                play_glyph(&p, r.center(), 30.0, INK, cur_idx == Some(*i) && playing);
+            if d < 0.02 && cur_idx != Some(*i) {
+                p.rect_stroke(*r, 14, Stroke::new(1.0, white(40)), egui::StrokeKind::Inside);
+            }
+            if front > 0.0 {
+                let h = ui.ctx().animate_bool_with_time(ui.id().with("stage-play"), hovered == Some(*i), 0.15);
+                play_badge(&p, r.center(), 26.0 + 2.0 * h, front * (0.8 + 0.2 * h), cur_idx == Some(*i) && playing);
             }
         }
         // arrows
@@ -324,7 +295,8 @@ impl App {
             let id = ui.id().with(("stage-arrow", dir));
             let r = ui.interact(Rect::from_center_size(c, Vec2::splat(40.0)), id, Sense::click());
             let h = ui.ctx().animate_bool_with_time(id, r.hovered(), 0.15);
-            p.circle_filled(c, 20.0, white((20.0 + 22.0 * h) as u8));
+            p.circle_filled(c, 18.0, black((90.0 + 40.0 * h) as u8));
+            p.circle_stroke(c, 18.0, Stroke::new(1.0, white((22.0 + 20.0 * h) as u8)));
             p.text(c, egui::Align2::CENTER_CENTER, ic, FontId::proportional(18.0), TEXT);
             if r.clicked() {
                 step = dir;

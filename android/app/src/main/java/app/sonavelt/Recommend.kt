@@ -24,6 +24,14 @@ private const val PLAY_SECS = 180.0
 /** A station needs this much listening before its genre becomes an interest. */
 private const val STATION_SECS = 300.0
 
+/** What a new library starts with: genres and what to search YouTube for, a few picked at random. */
+private val STARTER_GENRES = listOf(
+    "Pop" to "pop songs", "Hip hop" to "hip hop songs", "Rock" to "rock songs", "Indie" to "indie songs",
+    "Dance & electronic" to "dance electronic songs", "R&B" to "r&b songs", "Latin" to "latin songs", "Soul" to "soul songs",
+    "Jazz" to "jazz songs", "Lofi" to "lofi songs", "Synthwave" to "synthwave songs", "Country" to "country songs",
+    "Afrobeats" to "afrobeats songs", "Reggae" to "reggae songs", "Metal" to "metal songs", "Classical" to "classical music",
+)
+
 /** Genre families: radio-browser tags that belong together. */
 private val FAMILIES = listOf(
     "Dance & electronic" to setOf("dance", "electronic", "electronica", "electro", "house", "deep house", "edm", "techno", "trance", "bass", "club", "mashup", "#mashup", "remix", "dj"),
@@ -34,6 +42,11 @@ private val FAMILIES = listOf(
     "Rock" to setOf("rock", "alternative", "indie", "metal", "punk", "grunge"),
     "Synthwave" to setOf("synthwave", "retrowave", "darksynth", "chillsynth", "outrun", "80s"),
     "Classical" to setOf("classical", "orchestra", "piano", "baroque", "opera"),
+    "Pop" to setOf("pop", "top 40", "top40", "hits", "charts", "dance pop"),
+    "Latin" to setOf("latin", "latino", "reggaeton", "salsa", "bachata", "cumbia", "merengue"),
+    "Country & folk" to setOf("country", "folk", "americana", "bluegrass"),
+    "Reggae" to setOf("reggae", "dancehall", "ska", "dub"),
+    "Oldies" to setOf("oldies", "60s", "70s", "classic hits", "golden oldies"),
 )
 
 @Serializable
@@ -212,8 +225,9 @@ fun taste(lib: Library): Taste {
     val tagTime = HashMap<String, Double>()
     val seenStations = HashSet<String>()
     for (t in (lib.recent + lib.favorites).filter { it.isRadio && !lib.dismissed(it) && seenStations.add(it.key) }) {
-        val secs = listened(lib, t)
-        if (secs < STATION_SECS) continue // tuned in for a moment: not an interest
+        // tuned in for a moment: not an interest; a hearted station is one however long you listened
+        val secs = if (lib.isFav(t)) max(listened(lib, t), STATION_SECS) else listened(lib, t)
+        if (secs < STATION_SECS) continue
         val list = t.artist.substringAfterLast(" · ", "").takeIf { " · " in t.artist } ?: continue
         val tags = list.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         tags.forEach { tagTime.merge(it, secs, Double::plus) }
@@ -329,10 +343,15 @@ suspend fun buildHome(taste: Taste, cache: File): Home = withContext(Dispatchers
     val mixes = mutableListOf<Shelf>()
     val seeded = taste.interests.isNotEmpty()
     if (!seeded) {
-        // nothing to go on yet: something to start with
-        runCatching { YouTube.search("top hits this week", 20) }.getOrNull()?.let { popular ->
-            val tracks = popular.filter { t -> songLength(t) && music(t) && !foreign(t, taste) && taste.blocked.none { byArtist(t, it) } && taste.genres.none { inGenre(t, it) } }
-            shelves += Shelf("Popular right now", "Heart a few songs or listen a while and this page learns your taste", tracks)
+        // nothing to go on yet: a few genres picked at random, a different few each time, until your listening says more
+        val ok = { t: Track -> songLength(t) && music(t) && !foreign(t, taste) && taste.blocked.none { byArtist(t, it) } && taste.genres.none { inGenre(t, it) } }
+        val picks = STARTER_GENRES.filter { (name, _) -> taste.genres.none { name.lowercase().contains(it) } }.shuffled().take(4)
+        val found = coroutineScope {
+            picks.map { (name, q) -> async { name to runCatching { YouTube.search("$q official audio", 20) }.getOrDefault(emptyList()).filter(ok) } }.awaitAll()
+        }
+        val seen = HashSet<String>()
+        found.map { (name, tracks) -> name to tracks.filter { seen.add(it.key) }.shuffled().take(12) }.filter { it.second.size >= 6 }.forEachIndexed { i, (name, tracks) ->
+            shelves += Shelf(name, if (i == 0) "Heart a few songs or listen a while and this page learns your taste" else "A few to try", tracks)
         }
     } else {
         // every interest's seeds and mixes, all in parallel
