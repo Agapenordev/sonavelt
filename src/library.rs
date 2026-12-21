@@ -904,7 +904,6 @@ pub fn from_spotify_csv(text: &str) -> Vec<(String, String, Option<f64>)> {
 }
 
 /// A fresh playlist id: 16 hex chars from a randomly keyed hasher and the clock.
-#[allow(dead_code)] // used by the sync tasks that follow
 pub fn new_playlist_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();

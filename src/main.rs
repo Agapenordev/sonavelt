@@ -12,6 +12,7 @@ mod mpris;
 mod picker;
 mod recommend;
 mod sources;
+mod sync;
 mod theme;
 mod tools;
 mod tour;

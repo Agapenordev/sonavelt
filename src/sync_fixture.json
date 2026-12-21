@@ -1,0 +1,49 @@
+{
+  "secret_key": "5c0f1e4a9b3d7f2e8c6a1b0d4e9f3a7c2b8d6e1f0a5c9b3e7d2f4a8c1e6b0d9f",
+  "now": 1766400000,
+  "merge": [
+    {
+      "name": "same_name_lists_fold",
+      "local": {
+        "playlists": {"v":1,"set":{"items":[{"id":"bbbbbbbbbbbbbbbb","at":1766300005,"name":"Gym","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:bbbbbbbbbbbbbbbb": {"v":1,"order_at":1766300005,"order":["y:b"],"set":{"items":[{"id":"y:b","at":1766300008,"title":"Bee","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}}
+      },
+      "remote": {
+        "playlists": {"v":1,"set":{"items":[{"id":"aaaaaaaaaaaaaaaa","at":1766300003,"name":"Gym","pinned":true,"cover":null}],"gone":[]}},
+        "playlist:aaaaaaaaaaaaaaaa": {"v":1,"order_at":1766300003,"order":["y:a"],"set":{"items":[{"id":"y:a","at":1766300003,"title":"Ay","artist":"Band","duration":201.5,"album":"Record","art":null}],"gone":[]}}
+      },
+      "expected": {
+        "playlists": {"v":1,"set":{"items":[{"id":"aaaaaaaaaaaaaaaa","at":1766300003,"name":"Gym","pinned":true,"cover":null}],"gone":[{"id":"bbbbbbbbbbbbbbbb","at":1766300009}]}},
+        "playlist:aaaaaaaaaaaaaaaa": {"v":1,"order_at":1766300005,"order":["y:b","y:a"],"set":{"items":[{"id":"y:a","at":1766300003,"title":"Ay","artist":"Band","duration":201.5,"album":"Record","art":null},{"id":"y:b","at":1766300008,"title":"Bee","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}},
+        "playlist:bbbbbbbbbbbbbbbb": {"v":1,"order_at":1766300005,"order":["y:b"],"set":{"items":[{"id":"y:b","at":1766300008,"title":"Bee","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}}
+      }
+    },
+    {
+      "name": "order_follows_newer_side",
+      "local": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:1","y:2","y:3"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:3","at":1766300001,"title":"Three","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "remote": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300009,"order":["y:3","y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:3","at":1766300001,"title":"Three","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "expected": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300009,"order":["y:3","y:1","y:2"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:3","at":1766300001,"title":"Three","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      }
+    },
+    {
+      "name": "set_merge_tie_keeps_item",
+      "local": {
+        "favorites": {"v":1,"set":{"items":[{"id":"y:a","at":1766300007,"title":"Ay","artist":"Band","duration":201.5,"album":null,"art":null},{"id":"y:b","at":1766300002,"title":"Song","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}}
+      },
+      "remote": {
+        "favorites": {"v":1,"set":{"items":[{"id":"y:b","at":1766300002,"title":"Song (Official video)","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[{"id":"y:a","at":1766300007}]}}
+      },
+      "expected": {
+        "favorites": {"v":1,"set":{"items":[{"id":"y:a","at":1766300007,"title":"Ay","artist":"Band","duration":201.5,"album":null,"art":null},{"id":"y:b","at":1766300002,"title":"Song (Official video)","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}}
+      }
+    }
+  ]
+}

@@ -1,0 +1,916 @@
+//! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
+#![allow(dead_code)] // wired into the app by the sync tasks that follow
+
+use crate::library::{Library, Source, Track, new_playlist_id};
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Gone {
+    pub id: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Set<E> {
+    pub items: Vec<E>,
+    pub gone: Vec<Gone>,
+}
+
+impl<E> Default for Set<E> {
+    fn default() -> Self {
+        Self { items: Vec::new(), gone: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackEntry {
+    pub id: String,
+    pub at: u64,
+    pub title: String,
+    pub artist: String,
+    pub duration: Option<f64>,
+    pub album: Option<String>,
+    pub art: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlainEntry {
+    pub id: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListEntry {
+    pub id: String,
+    pub at: u64,
+    pub name: String,
+    pub pinned: bool,
+    pub cover: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedbackDoc {
+    pub unliked: Set<TrackEntry>,
+    pub hidden: Set<PlainEntry>,
+    pub artists: Set<PlainEntry>,
+    pub genres: Set<PlainEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListDoc {
+    pub order_at: u64,
+    pub order: Vec<String>,
+    pub set: Set<TrackEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Docs {
+    pub favorites: Set<TrackEntry>,
+    pub feedback: FeedbackDoc,
+    pub index: Set<ListEntry>,
+    /// `playlist:<id>` documents by playlist id
+    pub lists: BTreeMap<String, ListDoc>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DocError {
+    /// Written by a newer Sonavelt (`v` above 1): left alone
+    Unsupported,
+    Malformed,
+}
+
+impl Docs {
+    /// One document as it goes on the wire, without tombstones older than 90 days at `now`; `None` for an unknown name.
+    pub fn doc_json(&self, name: &str, now: u64) -> Option<String> {
+        match name {
+            "favorites" => wire(InSet { set: pruned(&self.favorites, now) }),
+            "feedback" => {
+                let f = &self.feedback;
+                let (unliked, hidden, artists, genres) = (pruned(&f.unliked, now), pruned(&f.hidden, now), pruned(&f.artists, now), pruned(&f.genres, now));
+                wire(FeedbackDoc { unliked, hidden, artists, genres })
+            }
+            "playlists" => wire(InSet { set: pruned(&self.index, now) }),
+            _ => {
+                let l = self.lists.get(name.strip_prefix("playlist:")?)?;
+                wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
+            }
+        }
+    }
+
+    /// Puts one document read from the relays in place of what `self` has for it.
+    pub fn put_doc(&mut self, name: &str, json: &str) -> Result<(), DocError> {
+        fn parse<T: serde::de::DeserializeOwned>(doc: serde_json::Value) -> Result<T, DocError> {
+            serde_json::from_value(doc).map_err(|_| DocError::Malformed)
+        }
+        let doc: serde_json::Value = serde_json::from_str(json).map_err(|_| DocError::Malformed)?;
+        match doc.get("v").and_then(serde_json::Value::as_u64) {
+            Some(v) if v > VERSION => return Err(DocError::Unsupported),
+            Some(_) => {}
+            None => return Err(DocError::Malformed),
+        }
+        match name {
+            "favorites" => self.favorites = parse::<InSet<_>>(doc)?.set,
+            "feedback" => self.feedback = parse(doc)?,
+            "playlists" => self.index = parse::<InSet<_>>(doc)?.set,
+            _ => {
+                let id = name.strip_prefix("playlist:").filter(|id| !id.is_empty()).ok_or(DocError::Malformed)?;
+                self.lists.insert(id.to_owned(), parse(doc)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The format version this build writes; a doc with a higher one is left alone.
+const VERSION: u64 = 1;
+/// Tombstones only need to outlive the longest a device stays offline.
+const KEEP_GONE: u64 = 90 * 86400;
+
+#[derive(Serialize)]
+struct Wire<T> {
+    v: u64,
+    #[serde(flatten)]
+    doc: T,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InSet<S> {
+    set: S,
+}
+
+fn wire<T: Serialize>(doc: T) -> Option<String> {
+    serde_json::to_string(&Wire { v: VERSION, doc }).ok()
+}
+
+trait Entry: Clone {
+    fn id(&self) -> &str;
+    fn at(&self) -> u64;
+    fn set_at(&mut self, at: u64);
+    /// Between two adds of one id in the same second, whether this one supplies the fields: the same answer on every device.
+    fn wins_tie(&self, other: &Self) -> bool;
+}
+
+impl Entry for TrackEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn set_at(&mut self, at: u64) {
+        self.at = at;
+    }
+    fn wins_tie(&self, o: &Self) -> bool {
+        (&self.title, &self.artist, &self.album, &self.art, self.duration.map(f64::to_bits))
+            > (&o.title, &o.artist, &o.album, &o.art, o.duration.map(f64::to_bits))
+    }
+}
+
+impl Entry for PlainEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn set_at(&mut self, at: u64) {
+        self.at = at;
+    }
+    fn wins_tie(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl Entry for ListEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn set_at(&mut self, at: u64) {
+        self.at = at;
+    }
+    fn wins_tie(&self, o: &Self) -> bool {
+        (&self.name, self.pinned, &self.cover) > (&o.name, o.pinned, &o.cover)
+    }
+}
+
+fn sorted<E: Entry>(mut s: Set<E>) -> Set<E> {
+    s.items.sort_by(|a, b| a.id().cmp(b.id()));
+    s.gone.sort_by(|a, b| a.id.cmp(&b.id));
+    s
+}
+
+fn pruned<E: Entry>(s: &Set<E>, now: u64) -> Set<E> {
+    let mut s = sorted(s.clone());
+    s.gone.retain(|g| g.at.saturating_add(KEEP_GONE) >= now);
+    s
+}
+
+/// A time after `t` for something this device saw at `t`, so its own change wins even when its clock is behind.
+fn after(now: u64, t: u64) -> u64 {
+    now.max(t.saturating_add(1))
+}
+
+fn is_local(key: &str) -> bool {
+    key.starts_with("l:")
+}
+
+fn entry_of(t: &Track, id: String) -> TrackEntry {
+    TrackEntry { id, at: 0, title: t.title.clone(), artist: t.artist.clone(), duration: t.duration, album: t.album.clone(), art: t.art.clone() }
+}
+
+fn track(e: &TrackEntry, key: &str) -> Option<Track> {
+    let source = match key.strip_prefix("y:") {
+        Some(id) => Source::YouTube(id.to_owned()),
+        None => Source::Radio(key.strip_prefix("r:")?.to_owned()),
+    };
+    Some(Track { title: e.title.clone(), artist: e.artist.clone(), source, duration: e.duration, art: e.art.clone(), album: e.album.clone() })
+}
+
+/// A playlist entry's track key: its id without the `#n` of a repeat.
+fn base(id: &str) -> &str {
+    match id.rsplit_once('#') {
+        Some((key, n)) if n.parse::<u32>().is_ok_and(|n| n >= 2) => key,
+        _ => id,
+    }
+}
+
+fn track_set(tracks: &[Track]) -> Set<TrackEntry> {
+    let mut seen = HashSet::new();
+    let items = tracks.iter().map(|t| (t, t.key())).filter(|(_, k)| !is_local(k) && seen.insert(k.clone())).map(|(t, k)| entry_of(t, k)).collect();
+    Set { items, gone: Vec::new() }
+}
+
+fn plain_set<'a>(ids: impl IntoIterator<Item = &'a String>) -> Set<PlainEntry> {
+    let mut seen = HashSet::new();
+    let items = ids.into_iter().filter(|id| seen.insert(*id)).map(|id| PlainEntry { id: id.clone(), at: 0 }).collect();
+    Set { items, gone: Vec::new() }
+}
+
+/// The library as documents, with no times decided yet. Desktop shows every synced field, so `snapshot`
+/// only gives back playlist ids the library lost.
+pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
+    let mut used = HashSet::new();
+    let mut ids = BTreeMap::new();
+    for name in lib.playlists.keys() {
+        let old = lib.playlist_ids.get(name).filter(|id| !used.contains(*id)).cloned();
+        // an older Sonavelt saving the library drops `playlist_ids`; the snapshot still knows them
+        let known = || {
+            let free = |id: &String| !used.contains(id) && !lib.playlist_ids.values().any(|i| i == id);
+            snapshot.index.items.iter().find(|e| e.name == *name && free(&e.id)).map(|e| e.id.clone())
+        };
+        let id = old.or_else(known).unwrap_or_else(new_playlist_id);
+        used.insert(id.clone());
+        ids.insert(name.clone(), id);
+    }
+    lib.playlist_ids = ids;
+
+    let fb = &lib.feedback;
+    let feedback = FeedbackDoc {
+        unliked: track_set(&fb.unliked),
+        hidden: plain_set(fb.hidden.iter().filter(|k| !is_local(k))),
+        artists: plain_set(&fb.hidden_artists),
+        genres: plain_set(&fb.hidden_genres),
+    };
+    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, ..Default::default() };
+    for (name, tracks) in &lib.playlists {
+        let pid = lib.playlist_ids[name].clone();
+        docs.index.items.push(ListEntry {
+            id: pid.clone(),
+            at: 0,
+            name: name.clone(),
+            pinned: lib.pinned.contains(name),
+            cover: lib.covers.get(name).cloned(),
+        });
+        let mut repeats: HashMap<String, usize> = HashMap::new();
+        let mut list = ListDoc::default();
+        for (t, key) in tracks.iter().map(|t| (t, t.key())).filter(|(_, k)| !is_local(k)) {
+            let n = repeats.entry(key.clone()).or_default();
+            *n += 1;
+            let id = if *n == 1 { key } else { format!("{key}#{n}") };
+            list.order.push(id.clone());
+            list.set.items.push(entry_of(t, id));
+        }
+        docs.lists.insert(pid, list);
+    }
+    docs
+}
+
+fn diff_set<E: Entry>(view: &Set<E>, snap: &Set<E>, now: u64, changed: impl Fn(&E, &E) -> bool, eff: impl Fn(&E) -> u64) -> Set<E> {
+    let old: HashMap<&str, &E> = snap.items.iter().map(|e| (e.id(), e)).collect();
+    let was_gone: HashMap<&str, u64> = snap.gone.iter().map(|g| (g.id.as_str(), g.at)).collect();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for e in view.items.iter().filter(|e| seen.insert(e.id())) {
+        let at = match old.get(e.id()) {
+            Some(s) if changed(e, s) => after(now, s.at()),
+            Some(s) => s.at(),
+            None => now.max(was_gone.get(e.id()).copied().unwrap_or(0)),
+        };
+        let mut e = e.clone();
+        e.set_at(at);
+        items.push(e);
+    }
+    let mut gone: Vec<Gone> = snap.items.iter().filter(|s| !seen.contains(s.id())).map(|s| Gone { id: s.id().to_owned(), at: after(now, eff(s)) }).collect();
+    let kept = |g: &&Gone| !seen.contains(g.id.as_str()) && !old.contains_key(g.id.as_str()) && g.at.saturating_add(KEEP_GONE) >= now;
+    gone.extend(snap.gone.iter().filter(kept).cloned());
+    sorted(Set { items, gone })
+}
+
+fn newest_add(l: &ListDoc) -> u64 {
+    l.set.items.iter().map(|e| e.at).max().unwrap_or(0)
+}
+
+/// When a playlist was last added to: songs added after it was deleted bring it back.
+fn effective(e: &ListEntry, lists: &BTreeMap<String, ListDoc>) -> u64 {
+    e.at.max(lists.get(&e.id).map_or(0, newest_add))
+}
+
+/// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
+pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
+    fn same<E>(_: &E, _: &E) -> bool {
+        false
+    }
+    let index =
+        diff_set(&view.index, &snapshot.index, now, |v, s| v.name != s.name || v.pinned != s.pinned || v.cover != s.cover, |e| effective(e, &snapshot.lists));
+    let empty = ListDoc::default();
+    let mut lists = BTreeMap::new();
+    for (pid, v) in &view.lists {
+        let old = snapshot.lists.get(pid).unwrap_or(&empty);
+        let order_at = if v.order == old.order { old.order_at } else { after(now, old.order_at) };
+        lists.insert(pid.clone(), ListDoc { order_at, order: v.order.clone(), set: diff_set(&v.set, &old.set, now, same, Entry::at) });
+    }
+    // a deleted or folded playlist keeps its songs as they were while the index remembers it
+    let known: HashSet<&str> = index.items.iter().map(|e| e.id.as_str()).chain(index.gone.iter().map(|g| g.id.as_str())).collect();
+    for (pid, old) in snapshot.lists.iter().filter(|(pid, _)| !view.lists.contains_key(*pid) && known.contains(pid.as_str())) {
+        lists.insert(pid.clone(), ListDoc { set: pruned(&old.set, now), ..old.clone() });
+    }
+    let (v, s) = (&view.feedback, &snapshot.feedback);
+    Docs {
+        favorites: diff_set(&view.favorites, &snapshot.favorites, now, same, Entry::at),
+        feedback: FeedbackDoc {
+            unliked: diff_set(&v.unliked, &s.unliked, now, same, Entry::at),
+            hidden: diff_set(&v.hidden, &s.hidden, now, same, Entry::at),
+            artists: diff_set(&v.artists, &s.artists, now, same, Entry::at),
+            genres: diff_set(&v.genres, &s.genres, now, same, Entry::at),
+        },
+        index,
+        lists,
+    }
+}
+
+fn newer<E: Entry>(e: &E, than: &E) -> bool {
+    e.at() > than.at() || e.at() == than.at() && e.wins_tie(than)
+}
+
+/// Per id the latest add and the latest removal; the id is present when its add (as `eff` counts it) is not older.
+fn merge_set<E: Entry>(a: &Set<E>, b: &Set<E>, eff: impl Fn(&E) -> u64) -> Set<E> {
+    let mut adds: BTreeMap<&str, &E> = BTreeMap::new();
+    for e in a.items.iter().chain(&b.items) {
+        let best = adds.entry(e.id()).or_insert(e);
+        if newer(e, *best) {
+            *best = e;
+        }
+    }
+    let mut gone: BTreeMap<&str, u64> = BTreeMap::new();
+    for g in a.gone.iter().chain(&b.gone) {
+        let at = gone.entry(&g.id).or_default();
+        *at = (*at).max(g.at);
+    }
+    let items = adds.values().filter(|e| gone.get(e.id()).is_none_or(|&at| eff(e) >= at)).map(|e| (*e).clone()).collect();
+    let gone = gone.iter().filter(|(id, at)| adds.get(*id).is_none_or(|e| eff(e) < **at)).map(|(id, at)| Gone { id: (*id).to_owned(), at: *at }).collect();
+    Set { items, gone }
+}
+
+/// The order of the side that changed it last, then what only the other side has, in its order.
+fn merge_list(a: &ListDoc, b: &ListDoc) -> ListDoc {
+    let set = merge_set(&a.set, &b.set, Entry::at);
+    let (first, second) = if (a.order_at, &a.order) >= (b.order_at, &b.order) { (a, b) } else { (b, a) };
+    let present: HashSet<&str> = set.items.iter().map(|e| e.id.as_str()).collect();
+    let mut placed = HashSet::new();
+    let mut order: Vec<String> =
+        first.order.iter().chain(&second.order).filter(|id| present.contains(id.as_str()) && placed.insert(id.as_str())).cloned().collect();
+    // entries no order mentions (a doc from a faulty writer) go last
+    order.extend(set.items.iter().filter(|e| !placed.contains(e.id.as_str())).map(|e| e.id.clone()));
+    ListDoc { order_at: a.order_at.max(b.order_at), order, set }
+}
+
+/// Live playlists with one name become the one with the smallest id: the others hand over their songs and end.
+fn fold(index: &mut Set<ListEntry>, lists: &mut BTreeMap<String, ListDoc>) {
+    let mut winners: HashMap<&str, &str> = HashMap::new();
+    let mut losers: Vec<(ListEntry, String)> = Vec::new();
+    for e in &index.items {
+        match winners.get(e.name.as_str()) {
+            Some(w) => losers.push((e.clone(), (*w).to_owned())),
+            None => {
+                winners.insert(&e.name, &e.id);
+            }
+        }
+    }
+    for (loser, winner) in &losers {
+        // past its newest song too, so those songs don't bring it back on the next merge
+        let at = effective(loser, lists) + 1;
+        if let Some(from) = lists.get(&loser.id).cloned() {
+            let into = lists.entry(winner.clone()).or_default();
+            *into = merge_list(into, &from);
+        }
+        index.gone.push(Gone { id: loser.id.clone(), at });
+    }
+    index.items.retain(|e| !losers.iter().any(|(l, _)| l.id == e.id));
+    index.gone.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// Both sides' changes together; the same result whichever side is `a`.
+pub fn merge(a: &Docs, b: &Docs) -> Docs {
+    let empty = ListDoc::default();
+    let pids: BTreeSet<&String> = a.lists.keys().chain(b.lists.keys()).collect();
+    let mut lists: BTreeMap<String, ListDoc> =
+        pids.into_iter().map(|pid| (pid.clone(), merge_list(a.lists.get(pid).unwrap_or(&empty), b.lists.get(pid).unwrap_or(&empty)))).collect();
+    let mut index = merge_set(&a.index, &b.index, |e| effective(e, &lists));
+    fold(&mut index, &mut lists);
+    let (fa, fb) = (&a.feedback, &b.feedback);
+    Docs {
+        favorites: merge_set(&a.favorites, &b.favorites, Entry::at),
+        feedback: FeedbackDoc {
+            unliked: merge_set(&fa.unliked, &fb.unliked, Entry::at),
+            hidden: merge_set(&fa.hidden, &fb.hidden, Entry::at),
+            artists: merge_set(&fa.artists, &fb.artists, Entry::at),
+            genres: merge_set(&fa.genres, &fb.genres, Entry::at),
+        },
+        index,
+        lists,
+    }
+}
+
+/// `old` rewritten to the merged entries: kept ones stay in place, new ones join (newest first at the front, or
+/// oldest first at the end), and local files go back to their index.
+fn rebuild<T: Clone, E: Entry>(old: &[T], key: impl Fn(&T) -> String, merged: &[E], make: impl Fn(&E) -> Option<T>, front: bool) -> Vec<T> {
+    let present: HashSet<&str> = merged.iter().map(|e| e.id()).collect();
+    let mut seen = HashSet::new();
+    let mut kept: Vec<T> = old
+        .iter()
+        .filter(|t| {
+            let k = key(t);
+            present.contains(k.as_str()) && seen.insert(k)
+        })
+        .cloned()
+        .collect();
+    let mut new: Vec<&E> = merged.iter().filter(|e| !seen.contains(e.id())).collect();
+    new.sort_by(|a, b| (a.at(), a.id()).cmp(&(b.at(), b.id())));
+    let mut out = if front {
+        new.into_iter().rev().filter_map(&make).chain(kept).collect()
+    } else {
+        kept.extend(new.into_iter().filter_map(&make));
+        kept
+    };
+    for (i, t) in old.iter().enumerate().filter(|(_, t)| is_local(&key(t))) {
+        out.insert(i.min(out.len()), t.clone());
+    }
+    out
+}
+
+/// Writes the merged documents into the library, keeping its local files where they were.
+pub fn apply(merged: &Docs, lib: &mut Library) {
+    let whole = |e: &TrackEntry| track(e, &e.id);
+    let plain = |e: &PlainEntry| Some(e.id.clone());
+    lib.favorites = rebuild(&lib.favorites, Track::key, &merged.favorites.items, whole, true);
+    let (fb, m) = (&mut lib.feedback, &merged.feedback);
+    fb.unliked = rebuild(&fb.unliked, Track::key, &m.unliked.items, whole, false);
+    fb.hidden = rebuild(&fb.hidden, String::clone, &m.hidden.items, plain, false);
+    fb.hidden_artists = rebuild(&fb.hidden_artists, String::clone, &m.artists.items, plain, false);
+    fb.hidden_genres = rebuild(&fb.hidden_genres, String::clone, &m.genres.items, plain, false);
+
+    let live: HashSet<&str> = merged.index.items.iter().map(|e| e.id.as_str()).collect();
+    let names: HashMap<&str, &str> = lib.playlist_ids.iter().map(|(name, id)| (id.as_str(), name.as_str())).collect();
+    let (mut playlists, mut pinned, mut covers, mut ids) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+    for e in &merged.index.items {
+        // a playlist from another device with the name of one of ours that ended (folded) takes its local files
+        let ended = || lib.playlist_ids.get(&e.name).is_none_or(|id| !live.contains(id.as_str())).then_some(e.name.as_str());
+        let old = names.get(e.id.as_str()).copied().or_else(ended).and_then(|n| lib.playlists.get(n)).map_or(&[][..], Vec::as_slice);
+        let mut tracks: Vec<Track> = merged.lists.get(&e.id).map_or_else(Vec::new, |l| {
+            let by_id: HashMap<&str, &TrackEntry> = l.set.items.iter().map(|t| (t.id.as_str(), t)).collect();
+            l.order.iter().filter_map(|id| track(by_id.get(id.as_str())?, base(id))).collect()
+        });
+        for (i, t) in old.iter().enumerate().filter(|(_, t)| matches!(t.source, Source::Local(_))) {
+            tracks.insert(i.min(tracks.len()), t.clone());
+        }
+        playlists.insert(e.name.clone(), tracks);
+        if e.pinned {
+            pinned.insert(e.name.clone());
+        }
+        if let Some(cover) = &e.cover {
+            covers.insert(e.name.clone(), cover.clone());
+        }
+        ids.insert(e.name.clone(), e.id.clone());
+    }
+    (lib.playlists, lib.pinned, lib.covers, lib.playlist_ids) = (playlists, pinned, covers, ids);
+}
+
+/// Per list (liked songs, then each playlist): how many songs `local` newly removes, and how many the snapshot had.
+fn losses(snapshot: &Docs, local: &Docs) -> Vec<(usize, usize)> {
+    let newly_gone = |had: &Set<TrackEntry>, now: &Set<TrackEntry>| {
+        let had: HashSet<&str> = had.items.iter().map(|e| e.id.as_str()).collect();
+        now.gone.iter().filter(|g| had.contains(g.id.as_str())).count()
+    };
+    let live: HashSet<&str> = snapshot.index.items.iter().map(|e| e.id.as_str()).collect();
+    let deleted: HashSet<&str> = local.index.gone.iter().map(|g| g.id.as_str()).filter(|id| live.contains(id)).collect();
+    let mut out = vec![(newly_gone(&snapshot.favorites, &local.favorites), snapshot.favorites.items.len())];
+    for (pid, had) in &snapshot.lists {
+        let lost = if deleted.contains(pid.as_str()) { had.set.items.len() } else { local.lists.get(pid).map_or(0, |l| newly_gone(&had.set, &l.set)) };
+        out.push((lost, had.set.items.len()));
+    }
+    out
+}
+
+/// Songs this sync would remove from every device: from liked songs and playlists, and all of a deleted playlist.
+pub fn removals(snapshot: &Docs, local: &Docs) -> usize {
+    losses(snapshot, local).iter().map(|l| l.0).sum()
+}
+
+/// Whether to ask before publishing: more than 20 removals, or more than half of a list of at least 10.
+pub fn needs_confirm(snapshot: &Docs, local: &Docs) -> bool {
+    let losses = losses(snapshot, local);
+    losses.iter().map(|l| l.0).sum::<usize>() > 20 || losses.iter().any(|&(lost, had)| had >= 10 && lost * 2 > had)
+}
+
+/// Changes when anything sync carries changes, so a sync can follow an edit.
+pub fn fingerprint(lib: &Library) -> u64 {
+    let mut h = DefaultHasher::new();
+    let tracks = |h: &mut DefaultHasher, list: &[Track]| {
+        list.len().hash(h);
+        for t in list {
+            (t.key(), &t.title, &t.artist, t.duration.map(f64::to_bits), &t.album, &t.art).hash(h);
+        }
+    };
+    tracks(&mut h, &lib.favorites);
+    lib.playlists.len().hash(&mut h);
+    for (name, list) in &lib.playlists {
+        name.hash(&mut h);
+        tracks(&mut h, list);
+    }
+    (&lib.pinned, &lib.covers).hash(&mut h);
+    let fb = &lib.feedback;
+    tracks(&mut h, &fb.unliked);
+    (&fb.hidden, &fb.hidden_artists, &fb.hidden_genres).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn t(id: &str, at: u64) -> TrackEntry {
+        TrackEntry { id: id.into(), at, title: format!("Song {}", id.trim_start_matches("y:")), artist: "Band".into(), ..Default::default() }
+    }
+    fn gone(id: &str, at: u64) -> Gone {
+        Gone { id: id.into(), at }
+    }
+    fn set<E>(items: Vec<E>, gone: Vec<Gone>) -> Set<E> {
+        Set { items, gone }
+    }
+    fn favs(s: Set<TrackEntry>) -> Docs {
+        Docs { favorites: s, ..Default::default() }
+    }
+    fn ids(s: &Set<TrackEntry>) -> Vec<&str> {
+        s.items.iter().map(|e| e.id.as_str()).collect()
+    }
+    fn entry(id: &str, at: u64, name: &str) -> ListEntry {
+        ListEntry { id: id.into(), at, name: name.into(), ..Default::default() }
+    }
+    fn lists(index: Set<ListEntry>, lists: Vec<(&str, ListDoc)>) -> Docs {
+        Docs { index, lists: lists.into_iter().map(|(pid, l)| (pid.to_owned(), l)).collect(), ..Default::default() }
+    }
+    fn list(order_at: u64, order: &[&str], items: Vec<TrackEntry>) -> ListDoc {
+        ListDoc { order_at, order: order.iter().map(|s| s.to_string()).collect(), set: set(items, vec![]) }
+    }
+    fn yt(id: &str) -> Track {
+        Track { title: format!("Song {id}"), artist: "Band".into(), source: Source::YouTube(id.into()), duration: None, art: None, album: None }
+    }
+    fn local(path: &str) -> Track {
+        Track { title: path.into(), artist: String::new(), source: Source::Local(PathBuf::from(path)), duration: None, art: None, album: None }
+    }
+
+    #[test]
+    fn set_merge_newer_wins() {
+        let removed = favs(set(vec![], vec![gone("y:a", 7)]));
+        let m = merge(&favs(set(vec![t("y:a", 5)], vec![])), &removed);
+        assert!(m.favorites.items.is_empty());
+        assert_eq!(m.favorites.gone, vec![gone("y:a", 7)]);
+        let m = merge(&favs(set(vec![t("y:a", 8)], vec![])), &removed);
+        assert_eq!(ids(&m.favorites), ["y:a"]);
+        assert!(m.favorites.gone.is_empty());
+    }
+
+    #[test]
+    fn set_merge_tie_keeps_item() {
+        let m = merge(&favs(set(vec![t("y:a", 7)], vec![])), &favs(set(vec![], vec![gone("y:a", 7)])));
+        assert_eq!(ids(&m.favorites), ["y:a"]);
+    }
+
+    #[test]
+    fn merge_is_commutative() {
+        let mut a = favs(set(vec![t("y:a", 5), t("y:b", 7), t("y:c", 3)], vec![gone("y:d", 4)]));
+        a.feedback.genres = set(vec![PlainEntry { id: "phonk".into(), at: 2 }], vec![]);
+        a.index = set(vec![entry("p1", 1, "Gym"), entry("p2", 4, "Run")], vec![]);
+        a.lists.insert("p1".into(), list(5, &["y:a", "y:b"], vec![t("y:a", 1), t("y:b", 2)]));
+        a.lists.insert("p2".into(), list(4, &["y:x"], vec![t("y:x", 4)]));
+        let mut b = favs(set(vec![t("y:d", 6), TrackEntry { title: "Other".into(), ..t("y:b", 7) }], vec![gone("y:a", 9), gone("y:c", 3)]));
+        b.feedback.genres = set(vec![], vec![gone("phonk", 2)]);
+        b.index = set(vec![ListEntry { pinned: true, ..entry("p1", 1, "Arm") }, entry("p0", 2, "Gym")], vec![]);
+        b.lists.insert("p1".into(), list(5, &["y:b", "y:c"], vec![t("y:b", 2), t("y:c", 3)]));
+        b.lists.insert("p0".into(), list(2, &["y:z"], vec![t("y:z", 2)]));
+        assert_eq!(merge(&a, &b), merge(&b, &a));
+    }
+
+    #[test]
+    fn diff_new_and_removed() {
+        let d = diff(&favs(set(vec![t("y:b", 0)], vec![])), &favs(set(vec![t("y:a", 1)], vec![])), 100);
+        assert_eq!(d.favorites.items, vec![t("y:b", 100)]);
+        assert_eq!(d.favorites.gone, vec![gone("y:a", 100)]);
+    }
+
+    #[test]
+    fn diff_keeps_old_timestamps() {
+        let d = diff(&favs(set(vec![t("y:a", 0)], vec![])), &favs(set(vec![t("y:a", 1)], vec![])), 100);
+        assert_eq!(d.favorites.items, vec![t("y:a", 1)]);
+        assert!(d.favorites.gone.is_empty());
+    }
+
+    #[test]
+    fn repeats_are_kept() {
+        let mut lib = Library::default();
+        lib.playlists.insert("Mix".into(), vec![yt("x"), yt("x")]);
+        let v = view(&mut lib, &Docs::default());
+        let pid = &lib.playlist_ids["Mix"];
+        assert_eq!(v.lists[pid].order, ["y:x", "y:x#2"]);
+        let d = diff(&v, &Docs::default(), 10);
+        let m = merge(&d, &d);
+        assert_eq!(m.lists[pid].set.items.len(), 2);
+        let mut other = Library::default();
+        apply(&m, &mut other);
+        assert_eq!(other.playlists["Mix"], vec![yt("x"), yt("x")]);
+    }
+
+    #[test]
+    fn order_follows_newer_side() {
+        let mut a = Docs::default();
+        a.lists.insert("p".into(), list(5, &["y:1", "y:2", "y:3"], vec![t("y:1", 1), t("y:2", 1), t("y:3", 1)]));
+        let mut b = Docs::default();
+        b.lists.insert("p".into(), list(9, &["y:3", "y:1"], vec![t("y:1", 1), t("y:3", 1)]));
+        assert_eq!(merge(&a, &b).lists["p"].order, ["y:3", "y:1", "y:2"]);
+    }
+
+    #[test]
+    fn same_name_lists_fold() {
+        let index = set(vec![entry("b1", 5, "Gym"), entry("a1", 3, "Gym")], vec![]);
+        let d = lists(index, vec![("a1", list(3, &["y:a"], vec![t("y:a", 3)])), ("b1", list(5, &["y:b"], vec![t("y:b", 4)]))]);
+        let m = merge(&d, &Docs::default());
+        assert_eq!(m.index.items, vec![entry("a1", 3, "Gym")]);
+        assert_eq!(m.index.gone, vec![gone("b1", 6)]);
+        assert_eq!(ids(&m.lists["a1"].set), ["y:a", "y:b"]);
+        assert_eq!(m.lists["a1"].order, ["y:b", "y:a"]);
+    }
+
+    #[test]
+    fn songs_after_delete_bring_list_back() {
+        let mut a = lists(set(vec![entry("p", 5, "Gym")], vec![]), vec![("p", list(12, &["y:a"], vec![t("y:a", 12)]))]);
+        let b = lists(set(vec![], vec![gone("p", 10)]), vec![]);
+        let m = merge(&a, &b);
+        assert_eq!(m.index.items, vec![entry("p", 5, "Gym")]);
+        assert!(m.index.gone.is_empty());
+        // without the newer song the delete wins
+        a.lists.insert("p".into(), list(5, &["y:a"], vec![t("y:a", 5)]));
+        assert!(merge(&a, &b).index.items.is_empty());
+    }
+
+    #[test]
+    fn local_files_never_sent_and_stay_put() {
+        let mut lib = Library::default();
+        lib.playlists.insert("P".into(), vec![local("/a"), yt("b")]);
+        lib.favorites = vec![local("/f"), yt("f")];
+        lib.feedback.hidden = vec!["l:/h".into(), "y:h".into()];
+        let v = view(&mut lib, &Docs::default());
+        let pid = lib.playlist_ids["P"].clone();
+        assert_eq!(v.lists[&pid].order, ["y:b"]);
+        assert_eq!(ids(&v.lists[&pid].set), ["y:b"]);
+        assert_eq!(ids(&v.favorites), ["y:f"]);
+        assert_eq!(v.feedback.hidden.items.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["y:h"]);
+        let mut merged = diff(&v, &Docs::default(), 5);
+        let l = merged.lists.get_mut(&pid).unwrap();
+        l.order.push("y:c".into());
+        l.set.items.push(t("y:c", 6));
+        apply(&merged, &mut lib);
+        assert_eq!(lib.playlists["P"], vec![local("/a"), yt("b"), yt("c")]);
+        assert_eq!(lib.favorites, vec![local("/f"), yt("f")]);
+        assert_eq!(lib.feedback.hidden, ["l:/h", "y:h"]);
+    }
+
+    #[test]
+    fn view_assigns_and_drops_playlist_ids() {
+        let mut lib = Library::default();
+        lib.playlists.insert("Kept".into(), vec![]);
+        lib.playlists.insert("New".into(), vec![]);
+        lib.playlist_ids.insert("Kept".into(), "00000000000000aa".into());
+        lib.playlist_ids.insert("Deleted".into(), "00000000000000bb".into());
+        lib.pinned.insert("Kept".into());
+        let v = view(&mut lib, &Docs::default());
+        assert_eq!(lib.playlist_ids.len(), 2);
+        assert_eq!(lib.playlist_ids["Kept"], "00000000000000aa");
+        assert_eq!(lib.playlist_ids["New"].len(), 16);
+        assert!(v.index.items.iter().any(|e| e.id == "00000000000000aa" && e.pinned && e.name == "Kept"));
+        // an id lost by an older version saving the library comes back from the snapshot
+        let snapshot = Docs { index: set(vec![entry("00000000000000cc", 1, "New")], vec![]), ..Default::default() };
+        lib.playlist_ids.remove("New");
+        view(&mut lib, &snapshot);
+        assert_eq!(lib.playlist_ids["New"], "00000000000000cc");
+    }
+
+    #[test]
+    fn diff_bumps_index_and_order_changes() {
+        let index = set(vec![entry("p", 1, "Gym"), entry("q", 1, "Run")], vec![]);
+        let snap = lists(index, vec![("p", list(1, &["y:a", "y:b"], vec![t("y:a", 1), t("y:b", 1)]))]);
+        let index = set(vec![ListEntry { pinned: true, ..entry("p", 0, "Gym") }, entry("q", 0, "Run")], vec![]);
+        let v = lists(index, vec![("p", list(0, &["y:b", "y:a"], vec![t("y:b", 0), t("y:a", 0)]))]);
+        let d = diff(&v, &snap, 100);
+        assert_eq!(d.index.items.iter().map(|e| (e.id.as_str(), e.at)).collect::<Vec<_>>(), [("p", 100), ("q", 1)]);
+        assert_eq!(d.lists["p"].order_at, 100);
+        assert_eq!(ids(&d.lists["p"].set), ["y:a", "y:b"]);
+        assert!(d.lists["p"].set.items.iter().all(|e| e.at == 1));
+    }
+
+    #[test]
+    fn mass_removal_needs_confirm() {
+        let snap = favs(set((0..21).map(|i| t(&format!("y:{i}"), 1)).collect(), vec![]));
+        let local = favs(set(vec![], (0..21).map(|i| gone(&format!("y:{i}"), 9)).collect()));
+        assert_eq!(removals(&snap, &local), 21);
+        assert!(needs_confirm(&snap, &local));
+        let snap = lists(set(vec![entry("p", 1, "Gym")], vec![]), vec![("p", list(1, &[], (0..12).map(|i| t(&format!("y:{i}"), 1)).collect()))]);
+        let losing = |n: usize| {
+            let mut local = snap.clone();
+            let l = local.lists.get_mut("p").unwrap();
+            l.set = set((n..12).map(|i| t(&format!("y:{i}"), 1)).collect(), (0..n).map(|i| gone(&format!("y:{i}"), 9)).collect());
+            local
+        };
+        assert_eq!(removals(&snap, &losing(5)), 5);
+        assert!(!needs_confirm(&snap, &losing(5)));
+        assert!(needs_confirm(&snap, &losing(7)));
+        // deleting the playlist removes all twelve
+        let mut deleted = snap.clone();
+        deleted.index = set(vec![], vec![gone("p", 9)]);
+        assert_eq!(removals(&snap, &deleted), 12);
+        assert!(needs_confirm(&snap, &deleted));
+    }
+
+    #[test]
+    fn higher_version_is_unsupported() {
+        let mut d = Docs::default();
+        assert_eq!(d.put_doc("favorites", r#"{"v":2,"set":{"items":[],"gone":[]},"more":1}"#), Err(DocError::Unsupported));
+        assert_eq!(d.put_doc("favorites", r#"{"v":1,"set":"#), Err(DocError::Malformed));
+        assert_eq!(d.put_doc("albums", r#"{"v":1,"set":{"items":[],"gone":[]}}"#), Err(DocError::Malformed));
+        assert_eq!(d.put_doc("favorites", r#"{"v":1,"set":{"items":[{"id":"y:a","at":3}],"gone":[]}}"#), Ok(()));
+        assert_eq!(ids(&d.favorites), ["y:a"]);
+    }
+
+    #[test]
+    fn doc_json_matches_contract() {
+        let fav = TrackEntry { id: "y:abc".into(), at: 1766300000, title: "Song".into(), artist: "Band".into(), duration: Some(201.5), album: None, art: None };
+        let d = favs(set(vec![fav], vec![gone("y:def", 1766300100)]));
+        assert_eq!(
+            d.doc_json("favorites", 1766300200).unwrap(),
+            r#"{"v":1,"set":{"items":[{"id":"y:abc","at":1766300000,"title":"Song","artist":"Band","duration":201.5,"album":null,"art":null}],"gone":[{"id":"y:def","at":1766300100}]}}"#
+        );
+        let mut d = Docs::default();
+        d.feedback.genres = set(vec![PlainEntry { id: "phonk".into(), at: 1 }], vec![]);
+        d.index = set(vec![entry("0123456789abcdef", 2, "Gym")], vec![]);
+        d.lists.insert("0123456789abcdef".into(), list(3, &["y:a"], vec![t("y:a", 3)]));
+        assert_eq!(
+            d.doc_json("feedback", 10).unwrap(),
+            r#"{"v":1,"unliked":{"items":[],"gone":[]},"hidden":{"items":[],"gone":[]},"artists":{"items":[],"gone":[]},"genres":{"items":[{"id":"phonk","at":1}],"gone":[]}}"#
+        );
+        assert_eq!(
+            d.doc_json("playlists", 10).unwrap(),
+            r#"{"v":1,"set":{"items":[{"id":"0123456789abcdef","at":2,"name":"Gym","pinned":false,"cover":null}],"gone":[]}}"#
+        );
+        assert!(d.doc_json("playlist:0123456789abcdef", 10).unwrap().starts_with(r#"{"v":1,"order_at":3,"order":["y:a"],"set":{"items":[{"id":"y:a""#));
+        assert_eq!(d.doc_json("playlist:ffffffffffffffff", 10), None);
+        let mut back = Docs::default();
+        for name in ["favorites", "feedback", "playlists", "playlist:0123456789abcdef"] {
+            back.put_doc(name, &d.doc_json(name, 10).unwrap()).unwrap();
+        }
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn old_tombstones_are_dropped() {
+        let d = favs(set(vec![], vec![gone("y:old", 1000), gone("y:new", 1000 + 89 * 86400)]));
+        let json = d.doc_json("favorites", 1000 + 91 * 86400).unwrap();
+        assert!(!json.contains("y:old") && json.contains("y:new"));
+    }
+
+    #[test]
+    fn fingerprint_sees_changes() {
+        let mut lib = Library::default();
+        let before = fingerprint(&lib);
+        lib.playlists.insert("Gym".into(), vec![yt("a")]);
+        let with_list = fingerprint(&lib);
+        assert_ne!(before, with_list);
+        lib.feedback.hidden_genres.push("phonk".into());
+        let with_genre = fingerprint(&lib);
+        assert_ne!(with_list, with_genre);
+        lib.plays.insert("y:a".into(), 3);
+        assert_eq!(fingerprint(&lib), with_genre);
+    }
+
+    #[test]
+    fn apply_follows_renames_and_deletes() {
+        let mut lib = Library::default();
+        lib.playlists.insert("Old".into(), vec![local("/a"), yt("b")]);
+        lib.playlists.insert("Gone".into(), vec![yt("c")]);
+        lib.playlist_ids.insert("Old".into(), "p".into());
+        lib.playlist_ids.insert("Gone".into(), "q".into());
+        let index = set(vec![ListEntry { pinned: true, cover: Some("http://c".into()), ..entry("p", 9, "New") }], vec![gone("q", 9)]);
+        let m = lists(index, vec![("p", list(1, &["y:b"], vec![t("y:b", 1)]))]);
+        apply(&m, &mut lib);
+        assert_eq!(lib.playlists.keys().collect::<Vec<_>>(), ["New"]);
+        assert_eq!(lib.playlists["New"], vec![local("/a"), yt("b")]);
+        assert!(lib.pinned.contains("New"));
+        assert_eq!(lib.covers["New"], "http://c");
+        assert_eq!(lib.playlist_ids, BTreeMap::from([("New".to_owned(), "p".to_owned())]));
+    }
+
+    /// One sync as `cycle` will run it: returns what goes back to the relays.
+    fn sync_once(lib: &mut Library, snapshot: &mut Docs, remote: &Docs, now: u64) -> Docs {
+        let local = diff(&view(lib, snapshot), snapshot, now);
+        let merged = merge(&local, remote);
+        apply(&merged, lib);
+        *snapshot = merged.clone();
+        merged
+    }
+
+    #[test]
+    fn two_devices_converge() {
+        let (mut a, mut b) = (Library::default(), Library::default());
+        a.favorites = vec![yt("a"), yt("b")];
+        a.playlists.insert("Gym".into(), vec![yt("x"), local("/p")]);
+        b.favorites = vec![yt("c")];
+        b.playlists.insert("Gym".into(), vec![yt("y")]);
+        b.playlists.insert("Run".into(), vec![yt("z")]);
+        // A's "Gym" folds into B's, so A's local file has to move with it
+        a.playlist_ids.insert("Gym".into(), "bbbbbbbbbbbbbbbb".into());
+        b.playlist_ids.insert("Gym".into(), "aaaaaaaaaaaaaaaa".into());
+        let (mut sa, mut sb) = (Docs::default(), Docs::default());
+        let relay = sync_once(&mut a, &mut sa, &Docs::default(), 10);
+        let relay = sync_once(&mut b, &mut sb, &relay, 20);
+        let relay = sync_once(&mut a, &mut sa, &relay, 30);
+        let keys = |l: &[Track]| l.iter().map(Track::key).collect::<Vec<_>>();
+        let liked = |l: &Library| keys(&l.favorites).into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(liked(&a), liked(&b));
+        assert_eq!(liked(&a).len(), 3);
+        assert_eq!(a.playlist_ids, b.playlist_ids);
+        assert_eq!(a.playlist_ids["Gym"], "aaaaaaaaaaaaaaaa");
+        assert_eq!(keys(&b.playlists["Gym"]), ["y:y", "y:x"]);
+        assert_eq!(keys(&a.playlists["Gym"]), ["y:y", "l:/p", "y:x"]);
+        assert_eq!(keys(&a.playlists["Run"]), ["y:z"]);
+        // a removal on one device reaches the other, and a quiet round changes nothing
+        a.favorites.retain(|t| t.key() != "y:a");
+        let relay = sync_once(&mut a, &mut sa, &relay, 40);
+        let relay = sync_once(&mut b, &mut sb, &relay, 50);
+        assert!(!b.favorites.iter().any(|t| t.key() == "y:a"));
+        assert_eq!(sync_once(&mut a, &mut sa, &relay, 60), relay);
+        assert_eq!(sync_once(&mut b, &mut sb, &relay, 70), relay);
+    }
+
+    #[test]
+    fn fixture_merge_cases() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("sync_fixture.json")).unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        let docs = |v: &serde_json::Value| {
+            let mut d = Docs::default();
+            for (name, doc) in v.as_object().unwrap() {
+                d.put_doc(name, &doc.to_string()).unwrap();
+            }
+            d
+        };
+        for case in fixture["merge"].as_array().unwrap() {
+            let (local, remote) = (docs(&case["local"]), docs(&case["remote"]));
+            let merged = merge(&local, &remote);
+            assert_eq!(merged, merge(&remote, &local), "{}", case["name"]);
+            for (name, want) in case["expected"].as_object().unwrap() {
+                let got: serde_json::Value = serde_json::from_str(&merged.doc_json(name, now).unwrap()).unwrap();
+                assert_eq!(&got, want, "{} {name}", case["name"]);
+            }
+        }
+    }
+}
