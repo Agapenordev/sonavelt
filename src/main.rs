@@ -26,7 +26,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, 
 use egui_phosphor::regular as icon;
 use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,10 @@ enum Msg {
     Home(recommend::Home),
     UpdateChecked(bool, Result<Option<updater::Release>, String>),
     UpdateInstalled(Result<String, String>),
+    /// The synced docs the relays hold (json by doc name), and how many relays answered.
+    SyncFetched(Result<(BTreeMap<String, String>, usize), String>),
+    /// How many relays took every doc sent.
+    SyncPublished(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -230,6 +234,18 @@ enum Update {
     Installing(String),
     Ready(String),
     Failed(String),
+}
+
+/// How sync is going, for Settings.
+#[derive(Default)]
+struct SyncStatus {
+    /// Unix seconds of the last sync that left the relays agreeing with this device
+    last_ok: u64,
+    /// Relays that answered the last fetch, of how many are set
+    answered: usize,
+    relays: usize,
+    running: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -411,6 +427,17 @@ struct App {
     /// Our own path, read at startup: after an update swaps the file, the running process's
     /// link to itself points at the deleted original.
     exe: std::path::PathBuf,
+    /// Sync's key, relays and last agreed state; None while sync is off.
+    sync: Option<sync::SyncState>,
+    sync_status: SyncStatus,
+    /// When the next sync starts.
+    sync_due: Instant,
+    /// The library's sync fingerprint, and when it was last checked.
+    sync_print: (u64, Instant),
+    /// The relays' docs, kept while asking whether to remove this many songs everywhere.
+    sync_confirm: Option<(BTreeMap<String, String>, usize)>,
+    /// The docs on their way to the relays are the weekly full set.
+    sync_full: bool,
 }
 
 impl App {
@@ -436,7 +463,23 @@ impl App {
         let (tray_tx, tray_rx) = channel();
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
         let tray = tray::spawn(tray_tx, ctx.clone());
+        let mut sync = sync::SyncState::load();
+        let mut sync_status = SyncStatus { relays: sync.as_ref().map_or(0, |st| st.relays.len()), ..Default::default() };
+        if let Some(st) = sync.as_mut().filter(|_| lib.load_failed) {
+            // the library on disk may be saved over this session: the next sync then adds to it instead of removing
+            st.snapshot = sync::Docs::default();
+            sync_status.error = Some(match st.save() {
+                Ok(()) => "Your library couldn't be read, so sync is paused".into(),
+                Err(e) => format!("Couldn't save sync state: {e}"),
+            });
+        }
         let mut app = Self {
+            sync_print: (sync::fingerprint(&lib), Instant::now()),
+            sync,
+            sync_status,
+            sync_due: Instant::now() + Duration::from_secs(3),
+            sync_confirm: None,
+            sync_full: false,
             bars: vec![],
             logo: logo_texture(&ctx),
             tray,
@@ -1214,6 +1257,111 @@ impl App {
         }
     }
 
+    // ---------- sync ----------
+
+    /// Starts a sync when one is due: soon after launch, 5 s after the library last changed, and every 5 min.
+    fn sync_tick(&mut self) {
+        if self.sync.is_none() || self.lib.load_failed {
+            return;
+        }
+        if self.sync_print.1.elapsed() >= Duration::from_secs(2) {
+            let print = sync::fingerprint(&self.lib);
+            if print != self.sync_print.0 {
+                self.sync_due = Instant::now() + Duration::from_secs(5);
+            }
+            self.sync_print = (print, Instant::now());
+        }
+        if Instant::now() >= self.sync_due && !self.busy.contains("sync") && self.sync_confirm.is_none() {
+            self.sync_start();
+        }
+    }
+
+    fn sync_start(&mut self) {
+        let Some(st) = &self.sync else { return };
+        let (nsec, relays) = (st.nsec.clone(), st.relays.clone());
+        self.sync_due = Instant::now() + Duration::from_secs(300);
+        self.sync_status.running = true;
+        self.sync_status.relays = relays.len();
+        self.spawn("sync", move || {
+            Msg::SyncFetched(relay::Identity::from_nsec(&nsec).map(|id| {
+                let (events, answered) = relay::fetch(&relays, &id);
+                (relay::open(&id, &events), answered)
+            }))
+        });
+    }
+
+    /// Merges what the relays hold into the library, saves both, and sends the docs the relays lack.
+    fn sync_run(&mut self, remote: BTreeMap<String, String>, confirmed: bool) {
+        let Some(st) = self.sync.as_mut().filter(|_| !self.lib.load_failed) else { return };
+        let now = unix_now();
+        let full = sync::full_due(st, now);
+        let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
+            sync::Cycle::Confirm(n) => {
+                self.sync_confirm = Some((remote, n));
+                self.ctx.request_repaint();
+                return;
+            }
+            sync::Cycle::Done { publish } => publish,
+        };
+        self.lib.save();
+        // the merge's own changes aren't edits to sync again
+        self.sync_print.0 = sync::fingerprint(&self.lib);
+        if let Err(e) = st.save() {
+            self.sync_status.error = Some(format!("Couldn't save sync state: {e}"));
+            return;
+        }
+        if publish.is_empty() {
+            st.last_sync = now;
+            self.sync_status.last_ok = now;
+            self.sync_status.error = None;
+            return;
+        }
+        let docs: Vec<(String, String)> = publish
+            .into_iter()
+            .filter_map(|name| {
+                let json = st.snapshot.doc_json(&name, now)?;
+                Some((name, json))
+            })
+            .collect();
+        let (nsec, relays) = (st.nsec.clone(), st.relays.clone());
+        self.sync_full = full;
+        self.sync_status.running = true;
+        self.spawn("sync", move || {
+            let Ok(id) = relay::Identity::from_nsec(&nsec) else { return Msg::SyncPublished(0) };
+            let events: Vec<_> = docs.iter().flat_map(|(name, json)| relay::seal(&id, name, json, now)).collect();
+            Msg::SyncPublished(relay::publish(&relays, &events))
+        });
+    }
+
+    /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
+    fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((remote, n)) = self.sync_confirm.take() else { return };
+        let mut remove = None;
+        egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(format!("Remove {n} songs from all your devices?")).font(FontId::new(20.0, semibold())).color(TEXT));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Remove").clicked() {
+                    remove = Some(true);
+                }
+                if ui.button("Keep them").clicked() {
+                    remove = Some(false);
+                }
+            });
+        });
+        match remove {
+            Some(true) => self.sync_run(remote, true),
+            Some(false) => {
+                if let Some(st) = &self.sync {
+                    sync::keep_removed(&mut self.lib, &st.snapshot, unix_now());
+                }
+                self.sync_run(remote, false);
+            }
+            None => self.sync_confirm = Some((remote, n)),
+        }
+    }
+
     // ---------- per-frame logic ----------
 
     fn tick(&mut self, ctx: &egui::Context) {
@@ -1224,6 +1372,7 @@ impl App {
             self.net_checked = Instant::now();
             self.spawn("net", || Msg::Online(sources::online()));
         }
+        self.sync_tick();
         let hover = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(WARM)));
         let hover = hover.filter(|id| !matches!(self.current.as_ref().map(|t| &t.source), Some(Source::YouTube(cur)) if cur == id && self.playing()));
         if hover != self.hovered_song {
@@ -1573,6 +1722,37 @@ impl App {
                         }
                         None if generation == self.play_gen => self.toast("This station is offline right now"),
                         None => {}
+                    }
+                }
+                Msg::SyncFetched(r) => {
+                    self.busy.remove("sync");
+                    self.sync_status.running = false;
+                    match r {
+                        Ok((_, 0)) => {
+                            self.sync_status.answered = 0;
+                            self.sync_status.error = Some("No relay answered".into());
+                        }
+                        Ok((remote, answered)) => {
+                            self.sync_status.answered = answered;
+                            self.sync_run(remote, false);
+                        }
+                        Err(e) => self.sync_status.error = Some(e),
+                    }
+                }
+                Msg::SyncPublished(accepted) => {
+                    self.busy.remove("sync");
+                    self.sync_status.running = false;
+                    if let Some(st) = self.sync.as_mut().filter(|_| accepted > 0) {
+                        let now = unix_now();
+                        st.last_sync = now;
+                        if self.sync_full {
+                            st.last_full = now;
+                        }
+                        self.sync_status.last_ok = now;
+                        self.sync_status.error = st.save().err().map(|e| format!("Couldn't save sync state: {e}"));
+                    } else {
+                        // the relays still differ, so the next sync sends the same docs again
+                        self.sync_status.error = Some("No relay took the changes".into());
                     }
                 }
                 Msg::RadioNow(generation, now) => {
@@ -2176,6 +2356,13 @@ impl App {
                     Ok(lib) => {
                         self.lib = lib;
                         self.lib.save();
+                        // the backup is older than what was synced: add to the relays' docs, remove nothing
+                        if let Some(st) = &mut self.sync {
+                            st.snapshot = sync::Docs::default();
+                            self.sync_status.error = st.save().err().map(|e| format!("Couldn't save sync state: {e}"));
+                            self.sync_confirm = None;
+                            self.sync_due = Instant::now();
+                        }
                         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
                         self.apply_sound();
                         self.toast("Library restored from backup");
@@ -3765,6 +3952,7 @@ impl eframe::App for App {
         self.picker_modal(&ctx);
         self.rename_modal(&ctx);
         self.path_modals(&ctx);
+        self.sync_confirm_modal(&ctx);
         self.tools_modal(&ctx);
         if self.keys_open {
             let mut open_settings = false;
@@ -4931,6 +5119,10 @@ fn sources_reel(ui: &mut Ui, width: f32) -> bool {
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::Text).clicked()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Shuffle in place from a seed (xorshift): the same seed gives the same order.

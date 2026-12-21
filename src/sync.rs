@@ -1,5 +1,4 @@
 //! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
-#![allow(dead_code)] // wired into the app by the sync tasks that follow
 
 use crate::library::{Library, Source, Track, new_playlist_id};
 use serde::{Deserialize, Serialize};
@@ -574,6 +573,81 @@ pub fn fingerprint(lib: &Library) -> u64 {
     h.finish()
 }
 
+/// What one sync decided.
+#[derive(Debug, PartialEq)]
+pub enum Cycle {
+    /// Merged into the library and the snapshot; these docs go to the relays.
+    Done { publish: Vec<String> },
+    /// This many songs would go from every device: ask first. Nothing has changed.
+    Confirm(usize),
+}
+
+/// Past this, every doc goes out again, to heal relays that dropped some.
+const FULL_EVERY: u64 = 7 * 86400;
+
+/// Whether a sync at `now` sends every doc, not only the ones the relays lack.
+pub fn full_due(st: &SyncState, now: u64) -> bool {
+    now.saturating_sub(st.last_full) > FULL_EVERY
+}
+
+/// The library's changes since the last sync, merged with `remote` (json by doc name, as `relay::open` gives it)
+/// against the current library, so an edit made during the fetch survives. On `Done` the library and snapshot hold the
+/// merge, and `publish` names the docs the relays don't have as merged. A remote doc this build can't read is left out
+/// of both, so a newer Sonavelt's doc is never written over.
+pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, String>, now: u64, confirmed: bool) -> Cycle {
+    if lib.load_failed {
+        return Cycle::Done { publish: Vec::new() };
+    }
+    let mut theirs = Docs::default();
+    let mut held = HashSet::new();
+    let mut unsupported = false;
+    for (name, json) in remote {
+        if let Err(e) = theirs.put_doc(name, json) {
+            unsupported |= e == DocError::Unsupported;
+            held.insert(name.as_str());
+        }
+    }
+    let ids = lib.playlist_ids.clone();
+    let local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
+    if !confirmed && needs_confirm(&st.snapshot, &local) {
+        lib.playlist_ids = ids;
+        return Cycle::Confirm(removals(&st.snapshot, &local));
+    }
+    let merged = merge(&local, &theirs);
+    apply(&merged, lib);
+    let full = full_due(st, now);
+    let names = ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
+    // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
+    let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
+    let publish = names.filter(|name| !held.contains(name.as_str()) && stale(name)).collect();
+    st.snapshot = merged;
+    st.unsupported = unsupported;
+    Cycle::Done { publish }
+}
+
+fn unremove<E: Entry>(local: &mut Set<E>, snap: &Set<E>) {
+    let had: HashSet<&str> = snap.items.iter().map(|e| e.id()).collect();
+    local.gone.retain(|g| !had.contains(g.id.as_str()));
+}
+
+/// Puts back everything the library lost since the snapshot, keeping what it gained: "Keep them" when asked about removals.
+pub fn keep_removed(lib: &mut Library, snapshot: &Docs, now: u64) {
+    let mut local = diff(&view(lib, snapshot), snapshot, now);
+    unremove(&mut local.favorites, &snapshot.favorites);
+    let (f, s) = (&mut local.feedback, &snapshot.feedback);
+    unremove(&mut f.unliked, &s.unliked);
+    unremove(&mut f.hidden, &s.hidden);
+    unremove(&mut f.artists, &s.artists);
+    unremove(&mut f.genres, &s.genres);
+    unremove(&mut local.index, &snapshot.index);
+    for (pid, l) in &mut local.lists {
+        if let Some(old) = snapshot.lists.get(pid) {
+            unremove(&mut l.set, &old.set);
+        }
+    }
+    apply(&merge(&local, snapshot), lib);
+}
+
 /// What this device keeps to sync: the key, the relays and the last agreed state. Never part of the library or its backups.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -614,6 +688,7 @@ impl SyncState {
         self.save_to(&state_path())
     }
 
+    #[allow(dead_code)] // Settings' "Turn off sync" (next task)
     pub fn forget() {
         Self::forget_at(&state_path());
     }
@@ -647,6 +722,7 @@ impl SyncState {
     }
 
     /// The link another device pastes to join: `sonavelt-sync:<nsec>?relay=<url>&relay=<url>`.
+    #[allow(dead_code)] // Settings shows the link to pair another device (next task)
     pub fn pair_uri(&self) -> String {
         let mut s = format!("sonavelt-sync:{}", self.nsec);
         for (i, r) in self.relays.iter().enumerate() {
@@ -695,6 +771,7 @@ fn pct_decode(s: &str) -> String {
 }
 
 /// A pairing link or a bare `nsec1...` into the key and the relays to use (the defaults when none are given).
+#[allow(dead_code)] // Settings reads a pasted link (next task)
 pub fn parse_pair(s: &str) -> Result<(String, Vec<String>), String> {
     let s = s.trim();
     let rest = s.strip_prefix("sonavelt-sync:").unwrap_or(s);
@@ -1216,5 +1293,122 @@ mod tests {
         for text in [serde_json::to_string(&lib).unwrap(), std::fs::read_to_string(&backup).unwrap()] {
             assert!(!text.contains("nsec") && !text.contains(&s.nsec) && !text.contains(&hex));
         }
+    }
+
+    const NOW: u64 = 1_766_300_000;
+
+    /// What the relays would hold after publishing every doc in `docs`.
+    fn relays(docs: &Docs) -> BTreeMap<String, String> {
+        let names = ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(docs.lists.keys().map(|p| format!("playlist:{p}")));
+        names.filter_map(|n| Some((n.clone(), docs.doc_json(&n, NOW)?))).collect()
+    }
+    /// A library synced once with nothing on the relays, and the relays as that sync left them.
+    fn synced(lib: &mut Library) -> (SyncState, BTreeMap<String, String>) {
+        let mut st = SyncState { last_full: NOW, ..Default::default() };
+        assert!(matches!(cycle(lib, &mut st, &BTreeMap::new(), NOW, false), Cycle::Done { .. }));
+        let remote = relays(&st.snapshot);
+        (st, remote)
+    }
+    fn keys(list: &[Track]) -> Vec<String> {
+        list.iter().map(Track::key).collect()
+    }
+
+    #[test]
+    fn cycle_keeps_change_made_during_fetch() {
+        let mut lib = Library { favorites: vec![yt("a")], ..Default::default() };
+        let (mut st, remote) = synced(&mut lib);
+        // the fetch was under way when this song was liked
+        lib.favorites.insert(0, yt("b"));
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked to confirm") };
+        assert_eq!(keys(&lib.favorites), ["y:b", "y:a"]);
+        assert_eq!(publish, ["favorites"]);
+    }
+
+    #[test]
+    fn cycle_asks_before_mass_removal() {
+        let mut lib = Library { favorites: (0..30).map(|i| yt(&format!("s{i}"))).collect(), ..Default::default() };
+        let (mut st, remote) = synced(&mut lib);
+        lib.favorites.clear();
+        let before = st.clone();
+        assert!(matches!(cycle(&mut lib, &mut st, &remote, NOW + 10, false), Cycle::Confirm(30)));
+        assert!(lib.favorites.is_empty());
+        assert_eq!(st, before);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, true) else { panic!("asked again") };
+        assert!(lib.favorites.is_empty());
+        assert_eq!(publish, ["favorites"]);
+    }
+
+    #[test]
+    fn keep_removed_brings_songs_back() {
+        let mut lib = Library { favorites: (0..30).map(|i| yt(&format!("s{i}"))).collect(), ..Default::default() };
+        lib.playlists.insert("Gym".into(), vec![yt("g")]);
+        let (mut st, remote) = synced(&mut lib);
+        lib.favorites.truncate(2);
+        lib.favorites.push(yt("new"));
+        lib.playlists.clear();
+        keep_removed(&mut lib, &st.snapshot, NOW + 10);
+        assert_eq!(lib.favorites.len(), 31);
+        assert_eq!(keys(&lib.playlists["Gym"]), ["y:g"]);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked to confirm") };
+        assert_eq!(publish, ["favorites"]);
+        assert!(st.snapshot.favorites.gone.is_empty() && st.snapshot.index.gone.is_empty());
+    }
+
+    #[test]
+    fn cycle_never_runs_on_failed_load() {
+        let mut lib = Library { favorites: vec![yt("a")], load_failed: true, ..Default::default() };
+        let mut st = SyncState { last_full: NOW, ..Default::default() };
+        let remote = relays(&favs(set(vec![t("y:b", NOW)], vec![])));
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW, false) else { panic!("asked to confirm") };
+        assert!(publish.is_empty());
+        assert_eq!(keys(&lib.favorites), ["y:a"]);
+        assert!(lib.playlist_ids.is_empty());
+        assert_eq!(st, SyncState { last_full: NOW, ..Default::default() });
+    }
+
+    #[test]
+    fn restore_resets_snapshot() {
+        let mut lib = Library { favorites: vec![yt("a"), yt("b"), yt("c")], ..Default::default() };
+        let (_, remote) = synced(&mut lib);
+        // a backup from before "b" and "c" were liked, with the snapshot reset as Restore backup does
+        let mut lib = Library { favorites: vec![yt("a")], ..Default::default() };
+        let mut st = SyncState { last_full: NOW, ..Default::default() };
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked to confirm") };
+        let mut got = keys(&lib.favorites);
+        got.sort();
+        assert_eq!(got, ["y:a", "y:b", "y:c"]);
+        assert!(st.snapshot.favorites.gone.is_empty());
+        assert!(!publish.contains(&"feedback".to_string()));
+    }
+
+    #[test]
+    fn cycle_publishes_when_remote_differs_even_if_snapshot_matches() {
+        let mut lib = Library { favorites: vec![yt("a")], ..Default::default() };
+        let (mut st, mut remote) = synced(&mut lib);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked to confirm") };
+        assert!(publish.is_empty(), "nothing changed, nothing goes out");
+        // a relay lost the doc, another holds an older one
+        remote.remove("favorites");
+        remote.insert("feedback".into(), Docs::default().doc_json("feedback", NOW).unwrap().replace("\"unliked\"", "\"x\""));
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 20, false) else { panic!("asked to confirm") };
+        assert_eq!(publish, ["favorites"]);
+        let same = relays(&st.snapshot);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &same, NOW + 8 * 86400, false) else { panic!("asked to confirm") };
+        assert_eq!(publish, ["favorites", "feedback", "playlists"], "every doc once a week");
+    }
+
+    #[test]
+    fn cycle_skips_unsupported_doc() {
+        let mut lib = Library { favorites: vec![yt("a")], ..Default::default() };
+        let (mut st, mut remote) = synced(&mut lib);
+        let newer = relays(&favs(set(vec![t("y:b", NOW)], vec![])))["favorites"].replace("\"v\":1", "\"v\":2");
+        remote.insert("favorites".into(), newer);
+        remote.insert("feedback".into(), "{not json".into());
+        lib.favorites.push(yt("c"));
+        lib.feedback.hidden_genres.push("phonk".into());
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked to confirm") };
+        assert!(st.unsupported);
+        assert!(publish.is_empty(), "never written over a newer or unreadable doc: {publish:?}");
+        assert_eq!(keys(&lib.favorites), ["y:a", "y:c"]);
     }
 }
