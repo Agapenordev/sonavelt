@@ -212,15 +212,17 @@ enum Category {
     Appearance,
     Playback,
     Library,
+    Sync,
     Recommendations,
     App,
     Shortcuts,
 }
 
-const CATEGORIES: [(Category, &str, &str); 6] = [
+const CATEGORIES: [(Category, &str, &str); 7] = [
     (Category::Appearance, icon::PALETTE, "Appearance"),
     (Category::Playback, icon::WAVEFORM, "Playback"),
     (Category::Library, icon::HARD_DRIVE, "Library"),
+    (Category::Sync, icon::ARROWS_CLOCKWISE, "Sync"),
     (Category::Recommendations, icon::SPARKLE, "Recommendations"),
     (Category::App, icon::MONITOR, "App"),
     (Category::Shortcuts, icon::KEYBOARD, "Shortcuts"),
@@ -438,6 +440,14 @@ struct App {
     sync_confirm: Option<(BTreeMap<String, String>, Vec<String>, usize)>,
     /// The docs on their way to the relays are the weekly full set.
     sync_full: bool,
+    /// The pairing code is showing in Settings > Sync.
+    sync_pair: bool,
+    /// The link or key pasted to join, and why it didn't work.
+    sync_join: String,
+    sync_join_note: Option<String>,
+    /// The relays being edited, one per line; None shows the saved ones.
+    sync_relays: Option<String>,
+    sync_relays_note: Option<String>,
 }
 
 impl App {
@@ -480,6 +490,11 @@ impl App {
             sync_due: Instant::now() + Duration::from_secs(3),
             sync_confirm: None,
             sync_full: false,
+            sync_pair: false,
+            sync_join: String::new(),
+            sync_join_note: None,
+            sync_relays: None,
+            sync_relays_note: None,
             bars: vec![],
             logo: logo_texture(&ctx),
             tray,
@@ -1338,6 +1353,32 @@ impl App {
         });
     }
 
+    /// Turns sync on with this key and these relays, from nothing on this device, and syncs right away.
+    fn sync_begin(&mut self, nsec: String, relays: Vec<String>) -> Result<(), String> {
+        let st = sync::SyncState { nsec, relays, ..Default::default() };
+        st.save().map_err(|e| format!("Couldn't save the sync key: {e}"))?;
+        self.sync_status = SyncStatus { relays: st.relays.len(), ..Default::default() };
+        if self.lib.load_failed {
+            self.sync_status.error = Some("Your library couldn't be read, so sync is paused".into());
+        }
+        self.sync = Some(st);
+        self.sync_confirm = None;
+        self.sync_relays = None;
+        self.sync_due = Instant::now();
+        Ok(())
+    }
+
+    /// Forgets the key and the relays; the library stays as it is.
+    fn sync_stop(&mut self) {
+        sync::SyncState::forget();
+        self.sync = None;
+        self.sync_confirm = None;
+        self.sync_status = SyncStatus::default();
+        self.sync_pair = false;
+        self.sync_relays = None;
+        self.sync_relays_note = None;
+    }
+
     /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
     fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some((remote, answered, n)) = self.sync_confirm.take() else { return };
@@ -1736,7 +1777,7 @@ impl App {
                         Ok((remote, answered)) => {
                             self.sync_status.answered = answered.len();
                             if answered.is_empty() {
-                                self.sync_status.error = Some("No relay answered".into());
+                                self.sync_status.error = Some("Waiting for a connection".into());
                             } else {
                                 self.sync_run(remote, answered, false);
                             }
@@ -1854,6 +1895,14 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         if self.recording_shortcut.is_some() && (self.view != View::Settings || self.category != Category::Shortcuts) {
             self.recording_shortcut = None;
+        }
+        if (self.view != View::Settings || self.category != Category::Sync) && (self.sync_pair || self.sync_relays.is_some() || !self.sync_join.is_empty()) {
+            // the pairing code and a pasted link are secrets: they go when the section closes
+            self.sync_pair = false;
+            self.sync_join.clear();
+            self.sync_join_note = None;
+            self.sync_relays = None;
+            self.sync_relays_note = None;
         }
         if let Some(action) = self.recording_shortcut {
             let captured = ctx.input_mut(|i| {
@@ -5579,6 +5628,7 @@ impl App {
         self.logo = logo_texture(&self.ctx);
         self.avatar = avatar_texture(&self.ctx);
         self.view_since = 0.0;
+        self.sync_pair = false;
         self.seen = HashSet::from([(std::mem::discriminant(&self.view), 0)]);
         self.page_since = 0.0;
         self.last_time = 0.0;
@@ -6157,6 +6207,7 @@ impl App {
                                     });
                                 });
                             }
+                            Category::Sync => self.sync_settings(ui, accent),
                             Category::Recommendations => {
                                 let s = &mut self.lib.settings;
                                 row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
@@ -6417,6 +6468,195 @@ impl App {
     }
 }
 
+impl App {
+    /// Settings > Sync: turn it on or join; once on, how it's going, pairing another device, the relays, turning it off.
+    fn sync_settings(&mut self, ui: &mut Ui, accent: Color32) {
+        const ABOUT: &str = "Keep your liked songs and playlists the same on all your devices. Encrypted, no account";
+        // a sync still on its way back belongs to the key before, so a new key waits for it
+        let settling = self.busy.contains("sync");
+        let Some(st) = &self.sync else {
+            let (mut on, mut join) = (false, false);
+            row(ui, "Sync", ABOUT, |ui| {
+                if settling {
+                    ui.spinner();
+                } else {
+                    on = pill(ui, "Turn on sync", accent, INK).clicked();
+                }
+            });
+            row(ui, "Join from another device", "Paste the link from Add a device on your other device", |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add(input(&mut self.sync_join, &format!("{}  Sync link or key", icon::LINK), ui.available_width().min(260.0), 14.0));
+                    let ready = !settling && !self.sync_join.trim().is_empty();
+                    join = ui.add_enabled(ready, egui::Button::new("Join")).clicked() || (ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                });
+                if let Some(note) = &self.sync_join_note {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(note).size(13.0).color(TEXT2));
+                }
+            });
+            if on {
+                let relays = relay::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
+                if let Err(e) = self.sync_begin(relay::Identity::generate().nsec(), relays) {
+                    self.toast(e);
+                }
+            }
+            if join {
+                match sync::parse_pair(&self.sync_join).and_then(|(nsec, relays)| self.sync_begin(nsec, relays)) {
+                    Ok(()) => {
+                        self.sync_join.clear();
+                        self.sync_join_note = None;
+                    }
+                    Err(e) => self.sync_join_note = Some(e),
+                }
+            }
+            return;
+        };
+        let line = sync_line(&self.sync_status, st, self.sync_confirm.is_some(), unix_now());
+        let uri = self.sync_pair.then(|| st.pair_uri());
+        let saved = st.relays.join("\n");
+        let running = self.sync_status.running;
+        let (mut off, mut pair, mut copied, mut save) = (false, None, false, false);
+        row(ui, "Sync", ABOUT, |ui| off = ui.button("Turn off sync").clicked());
+        row(ui, "Status", &line, |ui| {
+            if running {
+                ui.spinner();
+            }
+        });
+        let desc = match uri {
+            Some(_) => "Anyone with this code can read your library. Only scan it with your own devices",
+            None => "Show a code to scan on your phone, or a link to paste on another computer",
+        };
+        row(ui, "Your devices", desc, |ui| match &uri {
+            Some(uri) => {
+                qr(ui, uri, 200.0);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy key").clicked() {
+                        ui.ctx().copy_text(uri.clone());
+                        copied = true;
+                    }
+                    if ui.button("Hide").clicked() {
+                        pair = Some(false);
+                    }
+                });
+            }
+            None => {
+                if ui.button("Add a device").clicked() {
+                    pair = Some(true);
+                }
+            }
+        });
+        let text = self.sync_relays.get_or_insert(saved);
+        row(ui, "Relays", "Public Nostr relays that keep your encrypted library. One address per line", |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(FontId::monospace(12.0))
+                    .desired_rows(3)
+                    .desired_width(ui.available_width().min(320.0))
+                    .margin(Margin::symmetric(12, 8)),
+            );
+            ui.add_space(8.0);
+            save = ui.button("Save relays").clicked();
+            if let Some(note) = &self.sync_relays_note {
+                ui.add_space(4.0);
+                ui.label(RichText::new(note).size(13.0).color(TEXT2));
+            }
+        });
+        if let Some(show) = pair {
+            self.sync_pair = show;
+        }
+        if copied {
+            self.toast("Sync link copied");
+        }
+        if save {
+            self.sync_save_relays();
+        }
+        if off {
+            self.sync_stop();
+            self.toast("Sync is off");
+        }
+    }
+
+    fn sync_save_relays(&mut self) {
+        let relays = sync::relay_lines(self.sync_relays.as_deref().unwrap_or_default());
+        let Some(st) = self.sync.as_mut() else { return };
+        if relays.is_empty() {
+            self.sync_relays_note = Some("Add at least one address that starts with wss://".into());
+            return;
+        }
+        let old = std::mem::replace(&mut st.relays, relays);
+        if let Err(e) = st.save() {
+            st.relays = old;
+            self.sync_relays_note = Some(format!("Couldn't save the relays: {e}"));
+            return;
+        }
+        // show what was kept: lines that weren't wss:// addresses, and any past 8, are gone
+        self.sync_relays = Some(st.relays.join("\n"));
+        self.sync_relays_note = None;
+        self.sync_status.relays = st.relays.len();
+        self.sync_due = Instant::now();
+    }
+}
+
+/// The line under Status in Settings > Sync.
+fn sync_line(status: &SyncStatus, st: &sync::SyncState, asking: bool, now: u64) -> String {
+    if asking {
+        return "Waiting for your answer".into();
+    }
+    if status.running {
+        return "Syncing…".into();
+    }
+    if st.unsupported {
+        return "Update Sonavelt to keep syncing".into();
+    }
+    if let Some(e) = &status.error {
+        return e.clone();
+    }
+    let mut line = match now.saturating_sub(st.last_sync) {
+        _ if st.last_sync == 0 => "Not synced yet".to_string(),
+        0..60 => "Synced just now".to_string(),
+        s @ 60..3600 => format!("Synced {} min ago", s / 60),
+        s @ 3600..86400 => format!("Synced {} h ago", s / 3600),
+        s if s < 2 * 86400 => "Synced yesterday".to_string(),
+        s => format!("Synced {} days ago", s / 86400),
+    };
+    if status.answered > 0 && status.answered < status.relays {
+        line += &format!(" · {} of {} relays not answering", status.relays - status.answered, status.relays);
+    }
+    line
+}
+
+/// A QR code of `text` in light modules on the dark page, about `size` points square with a 4-module quiet zone.
+fn qr(ui: &mut Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text) else { return };
+    let n = code.width();
+    // whole pixels per module, so no module blurs into the next
+    let ppp = ui.ctx().pixels_per_point();
+    let m = ((size * ppp) / (n + 8) as f32).floor().max(2.0) / ppp;
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(m * (n + 8) as f32), Sense::hover());
+    let min = pos2((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
+    let p = ui.painter();
+    // the page's own ink under the code: the moving background behind it would confuse a camera
+    p.rect_filled(Rect::from_min_size(min, r.size()), 8, INK);
+    let colors = code.to_colors();
+    for (y, line) in colors.chunks(n).enumerate() {
+        // one rect per run of dark modules, so no seams show between them
+        let mut x = 0;
+        while x < n {
+            if line[x] != qrcode::Color::Dark {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && line[x] == qrcode::Color::Dark {
+                x += 1;
+            }
+            let at = min + vec2((start + 4) as f32 * m, (y + 4) as f32 * m);
+            p.rect_filled(Rect::from_min_size(at, vec2((x - start) as f32 * m, m)), 0, TEXT);
+        }
+    }
+}
+
 /// One settings line: title and description on the left, the control on the right.
 fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     if ui.available_width() < 568.0 {
@@ -6507,6 +6747,29 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_line_says_what_matters_most() {
+        let now = 1_000_000;
+        let mut st = sync::SyncState { last_sync: now - 130, ..Default::default() };
+        let mut status = SyncStatus { answered: 3, relays: 3, ..Default::default() };
+        assert_eq!(sync_line(&status, &st, false, now), "Synced 2 min ago");
+        status.answered = 2;
+        assert_eq!(sync_line(&status, &st, false, now), "Synced 2 min ago · 1 of 3 relays not answering");
+        status.error = Some("Waiting for a connection".into());
+        assert_eq!(sync_line(&status, &st, false, now), "Waiting for a connection");
+        st.unsupported = true;
+        assert_eq!(sync_line(&status, &st, false, now), "Update Sonavelt to keep syncing");
+        status.running = true;
+        assert_eq!(sync_line(&status, &st, false, now), "Syncing…");
+        assert_eq!(sync_line(&status, &st, true, now), "Waiting for your answer");
+        let fresh = SyncStatus::default();
+        assert_eq!(sync_line(&fresh, &sync::SyncState::default(), false, now), "Not synced yet");
+        for (ago, line) in [(5, "Synced just now"), (7_200, "Synced 2 h ago"), (90_000, "Synced yesterday"), (3 * 86_400, "Synced 3 days ago")] {
+            let st = sync::SyncState { last_sync: now - ago, ..Default::default() };
+            assert_eq!(sync_line(&fresh, &st, false, now), line);
+        }
+    }
 
     #[test]
     fn offline_keeps_what_plays_and_starts_at_the_next_one() {

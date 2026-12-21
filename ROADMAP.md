@@ -96,6 +96,8 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
 - **Albums and artists views** for local libraries, now that tags are read.
+- **Sync between your devices.** Liked songs, playlists and what you've hidden, the same on desktop and
+  phone. Encrypted, through public Nostr relays, with no account; pair a device by scanning a code.
 
 ## Later
 
@@ -111,5 +113,6 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Not planned
 
-- Accounts, cloud sync or anything that needs a Sonavelt server. Your library stays a local file.
+- Accounts, or anything that needs a Sonavelt server. Sync between your devices is optional, encrypted, and
+  goes through public Nostr relays.
 - Downloading for redistribution. Offline downloads are for personal playback.

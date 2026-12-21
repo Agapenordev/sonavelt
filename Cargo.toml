@@ -16,6 +16,8 @@ egui-phosphor = { version = "0.14", features = ["regular", "fill"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "ico"] }
 lofty = "0.24.0"
 nostr = { version = "0.45", default-features = false, features = ["std", "nip44", "os-rng"] }
+# draws the pairing code in Settings > Sync; nothing in the tree encodes QR
+qrcode = { version = "0.15", default-features = false }
 # both already in the tree through nostr and ureq/rustls: HMAC-SHA256 and SHA-256 for the d tag and gen, base64 for documents
 ring = "0.17"
 # blocking websockets for the relays, matching the blocking ureq; TLS on the same ring provider and roots as ureq

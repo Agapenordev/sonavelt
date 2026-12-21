@@ -22,7 +22,6 @@ pub struct Identity {
 }
 
 impl Identity {
-    #[allow(dead_code)] // Settings makes the key when sync is turned on (next task)
     pub fn generate() -> Self {
         Self { keys: Keys::generate() }
     }
@@ -32,7 +31,6 @@ impl Identity {
         Ok(Self { keys: Keys::new(key) })
     }
 
-    #[allow(dead_code)] // Settings stores the new key (next task)
     pub fn nsec(&self) -> String {
         self.keys.secret_key().to_bech32().unwrap_or_default()
     }
@@ -143,7 +141,6 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
     docs
 }
 
-#[allow(dead_code)] // the relays Settings starts with (next task)
 pub const DEFAULT_RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];
 
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);

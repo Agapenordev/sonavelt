@@ -688,7 +688,6 @@ impl SyncState {
         self.save_to(&state_path())
     }
 
-    #[allow(dead_code)] // Settings' "Turn off sync" (next task)
     pub fn forget() {
         Self::forget_at(&state_path());
     }
@@ -722,7 +721,6 @@ impl SyncState {
     }
 
     /// The link another device pastes to join: `sonavelt-sync:<nsec>?relay=<url>&relay=<url>`.
-    #[allow(dead_code)] // Settings shows the link to pair another device (next task)
     pub fn pair_uri(&self) -> String {
         let mut s = format!("sonavelt-sync:{}", self.nsec);
         for (i, r) in self.relays.iter().enumerate() {
@@ -771,7 +769,6 @@ fn pct_decode(s: &str) -> String {
 }
 
 /// A pairing link or a bare `nsec1...` into the key and the relays to use (the defaults when none are given).
-#[allow(dead_code)] // Settings reads a pasted link (next task)
 pub fn parse_pair(s: &str) -> Result<(String, Vec<String>), String> {
     let s = s.trim();
     let rest = s.strip_prefix("sonavelt-sync:").unwrap_or(s);
@@ -781,17 +778,29 @@ pub fn parse_pair(s: &str) -> Result<(String, Vec<String>), String> {
     let mut relays: Vec<String> = Vec::new();
     for part in query.split('&') {
         if let Some(v) = part.strip_prefix("relay=") {
-            let url = pct_decode(v).trim().to_string();
-            let clean = url.len() <= 256 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
-            if relays.len() < 8 && clean && url.starts_with("wss://") && url.len() > "wss://".len() && !relays.contains(&url) {
-                relays.push(url);
-            }
+            add_relay(&mut relays, pct_decode(v).trim());
         }
     }
     if relays.is_empty() {
         relays = crate::relay::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
     }
     Ok((nsec.to_string(), relays))
+}
+
+/// Relay addresses typed one per line: the `wss://` ones, each once, at most 8.
+pub fn relay_lines(text: &str) -> Vec<String> {
+    let mut relays = Vec::new();
+    for line in text.lines() {
+        add_relay(&mut relays, line.trim());
+    }
+    relays
+}
+
+fn add_relay(relays: &mut Vec<String>, url: &str) {
+    let clean = url.len() <= 256 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if relays.len() < 8 && clean && url.starts_with("wss://") && url.len() > "wss://".len() && !relays.iter().any(|r| r == url) {
+        relays.push(url.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -1233,6 +1242,15 @@ mod tests {
         let (_, r) = parse_pair(&format!("{n}?relay=wss%3A%2F%2Fa%20b&relay=wss%3A%2F%2Fa%0Ab&relay=wss%3A%2F%2F{}", "a".repeat(300))).unwrap();
         assert_eq!(r, crate::relay::DEFAULT_RELAYS.to_vec());
         assert_eq!(pct_decode("%+1%41"), "%+1A");
+    }
+
+    #[test]
+    fn typed_relays_keep_wss_lines_once() {
+        let text = "  wss://a.example \nhttps://b.example\n\nwss://a.example\nws://c.example\nwss://\nwss://d e\nwss://f.example";
+        assert_eq!(relay_lines(text), ["wss://a.example", "wss://f.example"]);
+        let many: String = (0..12).map(|i| format!("wss://r{i}.example\n")).collect();
+        assert_eq!(relay_lines(&many).len(), 8);
+        assert!(relay_lines("relay.damus.io\n").is_empty());
     }
 
     #[test]
