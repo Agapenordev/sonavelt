@@ -69,7 +69,16 @@ then append the other side's present ids that are missing, in that side's order.
 **Index rules applied after merging `playlists`:** (1) an id's effective add time is the higher of its
 entry's `at` and the newest `at` in its `playlist:<id>` set, so songs added after a delete bring the playlist
 back; (2) live entries with the same name fold into the one with the smallest id: the loser's set and order
-merge into the winner's, and the loser gets `gone.at = loser.at + 1`.
+merge into the winner's, and the loser gets `gone.at = loser's effective add time + 1` (rule 1's
+time, so the loser's later songs can't bring it back).
+
+**Tie-breaks (both platforms must match, or devices republish over each other):** two adds of one id
+with the same `at`: the entry whose fields compare greater wins (track: title, artist, album, art,
+duration in that order, null lowest; list entry: name, pinned, cover, false < true). Same `order_at`:
+the side whose `order` list is greater element by element goes first. `diff` stamps a change to
+something seen at `t` with `max(now, t + 1)`, and a re-add after a tombstone at `g` with `max(now, g)`,
+so a device with a slow clock still overrides its own earlier state. `doc_json` sorts `items` and `gone`
+by id. A playlist the index tombstones keeps its list doc unchanged; the index decides it is gone.
 
 ## Review Focus
 
