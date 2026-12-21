@@ -35,6 +35,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.exp
 import kotlin.math.log10
@@ -307,10 +308,7 @@ class AppState(val ctx: Context) {
         main.launch { avatar = io { BitmapFactory.decodeFile(avatarFile.path)?.asImageBitmap() }.getOrNull() }
         // a new library starts with the tour, once the first page is up
         if (raw.tourPending) main.launch { delay(900); tour = 0 }
-        if (raw.loadFailed) {
-            main.launch { delay(900); toast("Couldn't read your library. A copy was kept as ${Library.UNREADABLE}") }
-            forgetSnapshot()
-        }
+        if (raw.loadFailed) setAside()
         checkUpdate(quiet = true)
     }
 
@@ -320,7 +318,8 @@ class AppState(val ctx: Context) {
     fun changed() { rev++; dirty = true }
 
     fun saveNow() {
-        if (!dirty) return
+        // an unreadable library.json is replaced only once it is set aside
+        if (!dirty || raw.loadFailed) return
         dirty = false
         val text = Library.json.encodeToString(raw)
         main.launch(disk) { runCatching { writeAtomic(libFile, text) } }
@@ -328,6 +327,7 @@ class AppState(val ctx: Context) {
 
     /** `saveNow`, waiting for the disk and saying what went wrong: sync must not record a state the file doesn't hold. */
     private suspend fun saveLibrary(): Throwable? {
+        if (raw.loadFailed) return IOException("Your library couldn't be read")
         dirty = false
         val text = Library.json.encodeToString(raw)
         return withContext(disk) { runCatching { writeAtomic(libFile, text) }.exceptionOrNull() }?.also { dirty = true }
@@ -946,14 +946,20 @@ class AppState(val ctx: Context) {
         if (syncClock.ready(now) && "sync" !in busy && syncAsk == null) syncStart()
     }
 
-    /** After an unreadable library: sync starts over from an empty snapshot, so it only adds and removes nothing
-     *  from your other devices. Sync waits until that is saved. */
-    private fun forgetSnapshot() {
-        val st = sync ?: run { raw.loadFailed = false; return }
-        st.snapshot = Docs()
+    /** After an unreadable library: sync starts over from an empty snapshot, so it only adds and removes nothing from
+     *  your other devices, and then the file is kept aside. Until both are done nothing is saved and sync waits. */
+    private fun setAside() {
+        val st = sync
+        st?.snapshot = Docs()
+        val text = st?.encode()
         main.launch {
-            saveSync(st)?.let { syncStatus = syncStatus.copy(error = "Couldn't save sync state: ${why(it)}"); return@launch }
-            raw.loadFailed = false
+            val failed = withContext(disk) {
+                setAsideUnreadable(raw, libFile) { text?.let { SyncState.save(syncFile, it).exceptionOrNull() } }
+            }
+            failed?.let { syncStatus = syncStatus.copy(error = "Your library couldn't be read, so sync is paused: ${why(it)}") }
+            // once the first page is up
+            delay(900)
+            toast(if (failed == null) "Couldn't read your library. A copy was kept as ${Library.UNREADABLE}" else "Couldn't read your library. Changes won't be saved")
         }
     }
 
@@ -1045,9 +1051,7 @@ class AppState(val ctx: Context) {
         withContext(disk) { SyncState.save(syncFile, text) }.exceptionOrNull()?.let { return "Couldn't save the sync key: ${why(it)}" }
         sync = st
         syncAsk = null
-        syncStatus = SyncStatus(relays = relays.size)
-        // a new snapshot is empty, so sync only adds
-        raw.loadFailed = false
+        syncStatus = SyncStatus(relays = relays.size, error = if (raw.loadFailed) "Your library couldn't be read, so sync is paused" else null)
         syncPrint = fingerprint(raw)
         printRev = rev
         syncClock.at(SystemClock.elapsedRealtime())

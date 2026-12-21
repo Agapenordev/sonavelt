@@ -95,7 +95,7 @@ class Library(
     /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
     var pinned: MutableSet<String> = mutableSetOf(),
 ) {
-    /** The file was there but couldn't be read: sync must not take this empty library for yours until its snapshot is emptied. */
+    /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
     @Transient var loadFailed = false
 
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
@@ -173,11 +173,7 @@ class Library(
 
         fun load(file: File): Library {
             val lib = if (!file.exists()) Library()
-            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse {
-                // kept aside, so the library this session saves doesn't replace the only copy
-                file.renameTo(File(file.parentFile, UNREADABLE))
-                Library().apply { loadFailed = true }
-            }
+            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse { Library().apply { loadFailed = true } }
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib
         }
@@ -194,6 +190,16 @@ fun writeAtomic(file: File, text: String) {
         tmp.delete()
         throw e
     }
+}
+
+/** After `lib` failed to load from `file`: saves an empty sync snapshot with `resetSnapshot`, then moves the file to
+ *  `library.unreadable.json`, in that order, so no launch can find an empty library beside a full snapshot, which would
+ *  remove every song from your other devices. Clears `loadFailed` only when both worked; else the next launch tries again. */
+fun setAsideUnreadable(lib: Library, file: File, resetSnapshot: () -> Throwable?): Throwable? {
+    resetSnapshot()?.let { return it }
+    if (!file.renameTo(File(file.parentFile, Library.UNREADABLE))) return IOException("Couldn't move ${file.name} aside")
+    lib.loadFailed = false
+    return null
 }
 
 /** Small-capital look-alikes for A..Z (`x` has none, so a NUL placeholder keeps the order). */

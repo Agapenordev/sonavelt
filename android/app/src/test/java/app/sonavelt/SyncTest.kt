@@ -8,11 +8,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 
 class SyncTest {
@@ -391,12 +393,9 @@ class SyncTest {
     @Test fun libraryLoadFailedOnlyWhenUnreadable() {
         val file = File(Files.createTempDirectory("sonavelt-lib").toFile(), "library.json")
         assertFalse(Library.load(file).loadFailed)
-        val aside = File(file.parentFile, "library.unreadable.json")
-        aside.writeText("an older unreadable copy")
         file.writeText("not json {")
         assertTrue(Library.load(file).loadFailed)
-        assertFalse("moved aside, so saving can't replace it", file.exists())
-        assertEquals("not json {", aside.readText())
+        assertEquals("left where it is until the snapshot is reset", "not json {", file.readText())
         // an older library without the sync fields still loads
         file.writeText("{}")
         val lib = Library.load(file)
@@ -500,6 +499,35 @@ class SyncTest {
         assertEquals(listOf("y:a"), keys(lib.favorites))
         assertTrue(lib.playlistIds.isEmpty())
         assertEquals(SyncState(lastFull = now), st)
+    }
+
+    @Test fun unreadableLibraryIsSetAsideOnlyAfterTheSnapshotIsReset() {
+        val dir = Files.createTempDirectory("sonavelt-lib").toFile()
+        val file = File(dir, "library.json")
+        val aside = File(dir, "library.unreadable.json")
+        file.writeText("not json {")
+        aside.writeText("an older unreadable copy")
+        val lib = Library.load(file)
+        // the snapshot save fails: the file stays, and so does loadFailed, which stops saves and sync
+        assertNotNull(setAsideUnreadable(lib, file) { assertTrue(file.exists()); IOException("disk full") })
+        assertTrue(lib.loadFailed && file.exists())
+        assertNull(setAsideUnreadable(lib, file) { assertTrue("reset first", file.exists()); null })
+        assertFalse(lib.loadFailed || file.exists())
+        assertEquals("not json {", aside.readText())
+        dir.deleteRecursively()
+    }
+
+    @Test fun failedMoveKeepsTheLibraryUnsaved() {
+        val dir = Files.createTempDirectory("sonavelt-lib").toFile()
+        val file = File(dir, "library.json")
+        file.writeText("not json {")
+        // a folder in the way, so the rename fails
+        File(dir, "library.unreadable.json/x").apply { parentFile!!.mkdirs(); writeText("") }
+        val lib = Library.load(file)
+        assertNotNull(setAsideUnreadable(lib, file) { null })
+        assertTrue(lib.loadFailed)
+        assertEquals("not json {", file.readText())
+        dir.deleteRecursively()
     }
 
     @Test fun unreadableLibraryStartsOverAndOnlyAdds() {
