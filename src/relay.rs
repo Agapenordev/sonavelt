@@ -141,11 +141,11 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
     docs
 }
 
-pub const DEFAULT_RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];
+pub const DEFAULT_RELAYS: [&str; 3] = ["wss://nostr.mom", "wss://nos.lol", "wss://relay.primal.net"];
 
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EVENTS: usize = 5_000;
-const MAX_BYTES: usize = 64 << 20;
+const MAX_BYTES: usize = 16 << 20;
 
 pub enum RelayMsg {
     Event(Event),
@@ -295,7 +295,8 @@ fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) 
     while let Some(text) = next_text(&mut ws, deadline) {
         bytes += text.len();
         match parse_relay_msg(&text) {
-            RelayMsg::Event(e) => events.push(e),
+            // only ours are kept, so a relay that ignores the filter can't fill memory with others'
+            RelayMsg::Event(e) if e.kind == Kind::from(KIND) && e.pubkey == id.keys.public_key() => events.push(e),
             RelayMsg::Eose => {
                 eose = true;
                 break;
@@ -347,18 +348,18 @@ fn publish_one(url: &str, events: &[Event], timeout: Duration) -> bool {
     all
 }
 
-/// How many relays took every event.
-pub fn publish(relays: &[String], events: &[Event]) -> usize {
+/// The relays that took every event.
+pub fn publish(relays: &[String], events: &[Event]) -> Vec<String> {
     publish_within(relays, events, RELAY_TIMEOUT)
 }
 
-fn publish_within(relays: &[String], events: &[Event], timeout: Duration) -> usize {
+fn publish_within(relays: &[String], events: &[Event], timeout: Duration) -> Vec<String> {
     if events.is_empty() {
-        return 0;
+        return Vec::new();
     }
     std::thread::scope(|s| {
         let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || publish_one(url, events, timeout))).collect();
-        handles.into_iter().map(|h| h.join().unwrap_or(false)).filter(|ok| *ok).count()
+        relays.iter().zip(handles).filter_map(|(url, h)| h.join().unwrap_or(false).then(|| url.clone())).collect()
     })
 }
 
@@ -616,7 +617,7 @@ mod tests {
 
             let relays = vec![bad_relay(kind)];
             let t = Instant::now();
-            assert_eq!(publish_within(&relays, &events, Duration::from_secs(1)), 0, "{kind}");
+            assert!(publish_within(&relays, &events, Duration::from_secs(1)).is_empty(), "{kind}");
             assert!(t.elapsed() < Duration::from_millis(2000), "publish {kind}: {:?}", t.elapsed());
         }
     }
@@ -628,6 +629,49 @@ mod tests {
         let t = Instant::now();
         assert!(fetch_within(&relays, &id, Duration::from_secs(1)).1.is_empty());
         assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn fetch_keeps_only_our_events() {
+        let id = fixture_id();
+        let ours = seal(&id, "favorites", &favorites(3), 1766400000);
+        let foreign = seal(&Identity::generate(), "favorites", &favorites(1), 1766400000);
+        let other_kind = EventBuilder::new(Kind::from(1), "hi").finalize(&id.keys).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let sent: Vec<String> = [foreign, ours.clone(), vec![other_kind]].concat().iter().map(|e| serde_json::json!(["EVENT", "s", e]).to_string()).collect();
+        std::thread::spawn(move || {
+            let Ok(mut ws) = tungstenite::accept(listener.accept().unwrap().0) else { return };
+            let _ = ws.read();
+            for text in sent.into_iter().chain([r#"["EOSE","s"]"#.to_string()]) {
+                let _ = ws.send(Message::text(text));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let (got, answered) = fetch_within(std::slice::from_ref(&url), &id, Duration::from_secs(2));
+        assert_eq!(answered, [url]);
+        assert_eq!(got, ours);
+    }
+
+    #[test]
+    fn publish_names_the_relays_that_took_it() {
+        let id = fixture_id();
+        let events = seal(&id, "favorites", &favorites(3), 1766400000);
+        let relay = |accept: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(listener.accept().unwrap().0) else { return };
+                while let Ok(Message::Text(t)) = ws.read() {
+                    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                    let _ = ws.send(Message::text(serde_json::json!(["OK", v[1]["id"], accept, ""]).to_string()));
+                }
+            });
+            url
+        };
+        let good = relay(true);
+        let relays = vec![relay(false), good.clone(), bad_relay("mute")];
+        assert_eq!(publish_within(&relays, &events, Duration::from_secs(1)), [good]);
     }
 
     #[test]
@@ -666,14 +710,17 @@ mod tests {
         let doc = format!(r#"{{"v":1,"set":{{"items":[{}],"gone":[]}}}}"#, items.join(","));
         let events = seal(&id, "favorites", &doc, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
         assert!(events.len() >= 2, "{} parts", events.len());
+        // as a sync runs it: fetch, then publish right after, then the next device fetches
+        let t = Instant::now();
+        let (_, answered) = fetch(&relays, &id);
+        println!("first fetch: {answered:?} reached EOSE in {:?}", t.elapsed());
         let t = Instant::now();
         let accepted = publish(&relays, &events);
-        println!("published to {accepted}/{} relays in {:?}", relays.len(), t.elapsed());
-        assert_eq!(accepted, relays.len());
+        println!("published to {accepted:?} in {:?}", t.elapsed());
         let t = Instant::now();
-        let (got, answered) = fetch(&relays, &id);
-        println!("fetched {} events, {}/{} relays reached EOSE in {:?}", got.len(), answered.len(), relays.len(), t.elapsed());
-        assert_eq!(answered, relays);
+        let (got, again) = fetch(&relays, &id);
+        println!("fetched {} events, {again:?} reached EOSE in {:?}", got.len(), t.elapsed());
+        assert_eq!((answered, accepted, &again), (relays.clone(), relays.clone(), &relays));
         assert_eq!(open(&id, &got)["favorites"], doc);
     }
 }

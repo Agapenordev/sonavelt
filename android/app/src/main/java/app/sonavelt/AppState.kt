@@ -79,7 +79,7 @@ enum class Category { Appearance, Playback, Sync, Recommendations, App }
 data class SyncStatus(
     /** Unix seconds of the last sync that left the relays agreeing with this device */
     val lastOk: Long = 0,
-    /** Relays that answered the last fetch, of how many are set */
+    /** Relays that answered the fetch and accepted any updates */
     val answered: Int = 0,
     val relays: Int = 0,
     val running: Boolean = false,
@@ -308,7 +308,7 @@ class AppState(val ctx: Context) {
         main.launch { avatar = io { BitmapFactory.decodeFile(avatarFile.path)?.asImageBitmap() }.getOrNull() }
         // a new library starts with the tour, once the first page is up
         if (raw.tourPending) main.launch { delay(900); tour = 0 }
-        if (raw.loadFailed) setAside()
+        if (raw.loadFailed || (firstRun && sync != null)) setAside()
         checkUpdate(quiet = true)
     }
 
@@ -946,20 +946,21 @@ class AppState(val ctx: Context) {
         if (syncClock.ready(now) && "sync" !in busy && syncAsk == null) syncStart()
     }
 
-    /** After an unreadable library: sync starts over from an empty snapshot, so it only adds and removes nothing from
-     *  your other devices, and then the file is kept aside. Until both are done nothing is saved and sync waits. */
+    /** A missing or unreadable library must not be treated as deletions. Reset the sync snapshot before saving again. */
     private fun setAside() {
+        raw.loadFailed = true
         val st = sync
         st?.snapshot = Docs()
         val text = st?.encode()
-        main.launch {
+        task("sync-key") {
             val failed = withContext(disk) {
                 setAsideUnreadable(raw, libFile) { text?.let { SyncState.save(syncFile, it).exceptionOrNull() } }
             }
             failed?.let { syncStatus = syncStatus.copy(error = "Your library couldn't be read, so sync is paused: ${why(it)}") }
-            // once the first page is up
-            delay(900)
-            toast(if (failed == null) "Couldn't read your library. A copy was kept as ${Library.UNREADABLE}" else "Couldn't read your library. Changes won't be saved")
+            if (failed != null || !firstRun) main.launch {
+                delay(900)
+                toast(if (failed == null) "Couldn't read your library. A copy was kept as ${Library.UNREADABLE}" else "Couldn't read your library. Changes won't be saved")
+            }
         }
     }
 
@@ -990,7 +991,9 @@ class AppState(val ctx: Context) {
         if (raw.loadFailed) return
         val now = unixNow()
         val full = fullDue(st, now)
-        val publish = when (val c = cycle(raw, st, remote, now, confirmed)) {
+        // Relay edits can save st while the library write is pending. Keep its previous snapshot until success.
+        val next = st.copy()
+        val publish = when (val c = cycle(raw, next, remote, now, confirmed)) {
             is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, answered, c.n); return }
             is Cycle.Done -> c.publish
         }
@@ -998,8 +1001,13 @@ class AppState(val ctx: Context) {
         // the merge's own changes aren't edits to sync again
         syncPrint = fingerprint(raw)
         printRev = rev
-        saveInOrder({ saveLibrary() }, { saveSync(st) })?.let { syncStatus = syncStatus.copy(error = it); return }
+        val error = saveInOrder({ saveLibrary() }, {
+            st.snapshot = next.snapshot
+            st.unsupported = next.unsupported
+            saveSync(st)
+        })
         if (sync !== st) return
+        if (error != null) { syncStatus = syncStatus.copy(error = error); return }
         if (publish.isEmpty()) {
             st.lastSync = now
             syncStatus = syncStatus.copy(lastOk = now, error = null)
@@ -1010,10 +1018,11 @@ class AppState(val ctx: Context) {
         val accepted = io {
             val id = identity(st)
             Nostr.publish(answered, docs.flatMap { (name, json) -> Nostr.seal(id, name, json, now) })
-        }.getOrDefault(0)
+        }.getOrDefault(emptyList())
         syncStatus = syncStatus.copy(running = false)
         if (sync !== st) return
-        if (accepted == 0) {
+        syncStatus = syncStatus.copy(answered = accepted.size)
+        if (accepted.isEmpty()) {
             // the relays still differ, so the next sync sends the same docs again
             syncStatus = syncStatus.copy(error = "No relay took the changes")
             return
@@ -1076,14 +1085,15 @@ class AppState(val ctx: Context) {
     /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
      *  since it would come back at the next launch. */
     fun stopSync() {
+        if ("sync-key" in busy) return
         val st = sync ?: return
         // off at once, so a sync still running can't write the key back after it is removed
         sync = null
-        main.launch {
+        task("sync-key") {
             withContext(disk) { SyncState.forget(syncFile) }.exceptionOrNull()?.let {
                 if (sync == null) sync = st
                 syncStatus = syncStatus.copy(error = "Couldn't turn off sync: ${why(it)}")
-                return@launch
+                return@task
             }
             syncAsk = null
             syncStatus = SyncStatus()

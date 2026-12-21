@@ -96,7 +96,7 @@ class Library(
     var pinned: MutableSet<String> = mutableSetOf(),
 ) {
     /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
-    @Transient var loadFailed = false
+    @Volatile @Transient var loadFailed = false
 
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
     fun playlistCovers(name: String): List<Track> =
@@ -196,8 +196,9 @@ fun writeAtomic(file: File, text: String) {
  *  `library.unreadable.json`, in that order, so no launch can find an empty library beside a full snapshot, which would
  *  remove every song from your other devices. Clears `loadFailed` only when both worked; else the next launch tries again. */
 fun setAsideUnreadable(lib: Library, file: File, resetSnapshot: () -> Throwable?): Throwable? {
+    lib.loadFailed = true
     resetSnapshot()?.let { return it }
-    if (!file.renameTo(File(file.parentFile, Library.UNREADABLE))) return IOException("Couldn't move ${file.name} aside")
+    if (file.exists() && !file.renameTo(File(file.parentFile, Library.UNREADABLE))) return IOException("Couldn't move ${file.name} aside")
     lib.loadFailed = false
     return null
 }

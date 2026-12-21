@@ -70,6 +70,7 @@ Sonavelt adds itself to your app launcher on first run. Keep the binary where yo
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
 - **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
+- **Sync your library.** In **Settings → Sync**, turn on sync and choose **Add a device**. Scan the code on Android or paste the private link on your other device. Favorites, playlists and recommendation feedback sync through encrypted Nostr messages.
 - **Make it yours.** The player takes its colors from the cover. Adjust the background, choose an equalizer preset or turn on a private session to keep plays out of your history.
 
 On **Android**, control playback from your lock screen, notification or headphones.
@@ -113,7 +114,7 @@ Some matches may be different versions or missing.
 **Sonavelt is an independent project.** It is not affiliated with, endorsed by, sponsored by
 or officially connected to YouTube, Google, Spotify, Deezer or any other service it supports.
 
-Your library, playlists, settings and listening history stay on your device. Sonavelt has no
+Your library stays on your device unless you enable sync. Settings and listening history always stay local. Sonavelt has no
 server of its own. Online features contact third parties directly. For example, a lyrics lookup
 sends the song title and artist to LRCLIB. [Read the privacy notes](PRIVACY.md).
 

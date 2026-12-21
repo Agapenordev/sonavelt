@@ -24,7 +24,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -317,7 +317,7 @@ class NostrTest {
             assertTrue("fetch $kind: ${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
 
             t = System.nanoTime()
-            assertEquals(kind, 0, Nostr.publishWithin(listOf(make()), events, 1000, plain = true))
+            assertEquals(kind, emptyList<String>(), Nostr.publishWithin(listOf(make()), events, 1000, plain = true))
             assertTrue("publish $kind: ${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
         }
     }
@@ -327,7 +327,7 @@ class NostrTest {
         val t = System.nanoTime()
         assertTrue(Nostr.fetchWithin(listOf("wss://nonexistent.invalid", "ws://127.0.0.1:1", "wss://", "http://x.com"), id, 1000, plain = true).second.isEmpty())
         assertTrue("${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
-        assertEquals(0, Nostr.publishWithin(listOf("ws://127.0.0.1:1"), Nostr.seal(id, "favorites", favorites(1), 1), 1000, plain = true))
+        assertEquals(emptyList<String>(), Nostr.publishWithin(listOf("ws://127.0.0.1:1"), Nostr.seal(id, "favorites", favorites(1), 1), 1000, plain = true))
         // plain ws:// is for tests only
         assertTrue(Nostr.fetch(listOf(goodRelay(emptyList())), id).second.isEmpty())
     }
@@ -335,19 +335,23 @@ class NostrTest {
     @Test fun fetchReturnsEventsAndNamesTheRelaysThatAnswered() {
         val id = fixtureId()
         val events = Nostr.seal(id, "favorites", favorites(3), 1766400000)
-        val good = goodRelay(events)
+        // another author's event, and one of ours of another kind, are dropped as they arrive
+        val foreign = Nostr.seal(Identity.generate(), "favorites", favorites(1), 1766400000)
+        val otherKind = events[0].let { Nostr.sign(id, 1, it.tags, it.content, it.createdAt) }
+        val good = goodRelay(foreign + events + otherKind)
         val (got, answered) = Nostr.fetchWithin(listOf(muteRelay(), good, "ws://127.0.0.1:1"), id, 1000, plain = true)
         assertEquals(events, got)
         assertEquals(listOf(good), answered)
         assertEquals(favorites(3), Nostr.open(id, got)["favorites"])
     }
 
-    @Test fun publishCountsRelaysThatTookEveryEvent() {
+    @Test fun publishNamesRelaysThatTookEveryEvent() {
         val id = fixtureId()
         val events = Nostr.seal(id, "favorites", favorites(5000), 1766400000)
         assertTrue(events.size > 1)
-        assertEquals(1, Nostr.publishWithin(listOf(goodRelay(emptyList()), goodRelay(emptyList(), accept = false), muteRelay()), events, 1000, plain = true))
-        assertEquals(0, Nostr.publishWithin(listOf(goodRelay(emptyList())), emptyList(), 1000, plain = true))
+        val good = goodRelay(emptyList())
+        assertEquals(listOf(good), Nostr.publishWithin(listOf(goodRelay(emptyList(), accept = false), good, muteRelay()), events, 1000, plain = true))
+        assertEquals(emptyList<String>(), Nostr.publishWithin(listOf(goodRelay(emptyList())), emptyList(), 1000, plain = true))
     }
 
     private val rawServers = mutableListOf<ServerSocket>()
@@ -432,13 +436,14 @@ class NostrTest {
     @Test fun oversizedMessagesAreRefused() {
         val id = fixtureId()
         val claimsAGigabyte = scripted(frame(0x1, ByteArray(0), length = 1L shl 30))
+        val overflows = scripted(frame(0x1, byteArrayOf(1), fin = false), frame(0x0, ByteArray(0), length = Long.MAX_VALUE))
         val half = ByteArray(600_000) { 'x'.code.toByte() }
         val fragmented = scripted(frame(0x1, half, fin = false), frame(0x0, half))
         val notice = """["NOTICE","${"x".repeat((1 shl 20) - 13)}"]"""
         assertEquals(1 shl 20, notice.length)
         val atTheLimit = scripted(text(notice))
         val t = System.nanoTime()
-        val (_, answered) = Nostr.fetchWithin(listOf(claimsAGigabyte, fragmented, atTheLimit), id, 5000, plain = true)
+        val (_, answered) = Nostr.fetchWithin(listOf(claimsAGigabyte, overflows, fragmented, atTheLimit), id, 5000, plain = true)
         assertEquals(listOf(atTheLimit), answered)
         assertTrue("${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
     }
@@ -456,9 +461,9 @@ class NostrTest {
         assertEquals(listOf(relay), Nostr.fetchWithin(listOf(relay), id, 2000, plain = true).second)
     }
 
-    // Network: ./gradlew testDebugUnitTest --tests app.sonavelt.NostrTest.liveRelayRoundtrip, after removing @Ignore
-    @Ignore("talks to the default public relays")
+    // Network: SONAVELT_LIVE=1 ./gradlew testDebugUnitTest --tests app.sonavelt.NostrTest.liveRelayRoundtrip --rerun
     @Test fun liveRelayRoundtrip() {
+        assumeTrue("talks to the default public relays", System.getenv("SONAVELT_LIVE") == "1")
         val id = Identity.generate()
         val relays = Nostr.DEFAULT_RELAYS
         val rng = java.util.Random(12345)
@@ -470,7 +475,9 @@ class NostrTest {
         val doc = """{"v":1,"set":{"items":[$items],"gone":[]}}"""
         val events = Nostr.seal(id, "favorites", doc, System.currentTimeMillis() / 1000)
         assertTrue(events.size >= 2)
-        assertEquals(relays.size, Nostr.publish(relays, events))
+        // as a sync runs it: fetch, then publish right after, then the next device fetches
+        assertEquals(relays, Nostr.fetch(relays, id).second)
+        assertEquals(relays, Nostr.publish(relays, events))
         val (got, answered) = Nostr.fetch(relays, id)
         assertEquals(relays, answered)
         assertEquals(doc, Nostr.open(id, got)["favorites"])

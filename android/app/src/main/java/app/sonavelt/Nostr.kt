@@ -216,9 +216,9 @@ object Nostr {
     private const val DOC_LIMIT = 64L shl 20
     private const val RELAY_TIMEOUT_MS = 10_000L
     private const val MAX_EVENTS = 5_000
-    private const val MAX_BYTES = 64L shl 20
+    private const val MAX_BYTES = 16L shl 20
 
-    val DEFAULT_RELAYS = listOf("wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net")
+    val DEFAULT_RELAYS = listOf("wss://nostr.mom", "wss://nos.lol", "wss://relay.primal.net")
 
     class Identity private constructor(internal val secret: ByteArray) {
         /** The x-only public key, as Nostr uses it. */
@@ -468,7 +468,7 @@ object Nostr {
                     else -> l.toLong()
                 }
                 if (op >= 8) {
-                    if (b0 and 0x80 == 0 || len > 125) return null
+                    if (b0 and 0x80 == 0 || len !in 0L..125L) return null
                     val payload = source.readByteArray(len)
                     when (op) {
                         0x8 -> return null
@@ -478,7 +478,7 @@ object Nostr {
                     }
                     continue
                 }
-                if ((op == 0) != (opcode >= 0) || op !in 0..2 || len < 0 || message.size + len > MAX_MESSAGE) return null
+                if ((op == 0) != (opcode >= 0) || op !in 0..2 || len < 0 || len > MAX_MESSAGE - message.size) return null
                 if (opcode < 0) opcode = op
                 source.readFully(message, len)
                 if (b0 and 0x80 != 0) {
@@ -517,9 +517,10 @@ object Nostr {
         val socket = AtomicReference<okio.Socket?>()
         val stop = CountDownLatch(1)
         thread(isDaemon = true) {
+            // on a bare thread an exception would end the app
             if (!stop.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                call.cancel()
-                socket.get()?.cancel()
+                runCatching { call.cancel() }
+                runCatching { socket.get()?.cancel() }
             }
         }
         return try {
@@ -548,7 +549,8 @@ object Nostr {
                 val text = ws.next() ?: break
                 bytes += text.length
                 when (val m = parseRelayMsg(text)) {
-                    is RelayMsg.Ev -> events += m.event
+                    // only ours are kept, so a relay that ignores the filter can't fill memory with others'
+                    is RelayMsg.Ev -> if (m.event.kind == KIND && m.event.pubkey == id.pubkeyHex) events += m.event
                     RelayMsg.Eose -> eose = true
                     else -> {}
                 }
@@ -582,14 +584,15 @@ object Nostr {
             all
         }
 
-    /** How many relays took every event. */
-    fun publish(relays: List<String>, events: List<Event>): Int = publishWithin(relays, events, RELAY_TIMEOUT_MS)
+    /** The relays that took every event. */
+    fun publish(relays: List<String>, events: List<Event>): List<String> = publishWithin(relays, events, RELAY_TIMEOUT_MS)
 
-    internal fun publishWithin(relays: List<String>, events: List<Event>, timeoutMs: Long, plain: Boolean = false): Int = runCatching {
-        if (events.isEmpty()) return 0
+    internal fun publishWithin(relays: List<String>, events: List<Event>, timeoutMs: Long, plain: Boolean = false): List<String> = runCatching {
+        if (events.isEmpty()) return emptyList()
         val client = clientWithin(timeoutMs)
-        parallel(relays, false, timeoutMs) { publishOne(client, it, events, timeoutMs, plain) }.count { it }
-    }.getOrDefault(0)
+        val took = parallel(relays, false, timeoutMs) { publishOne(client, it, events, timeoutMs, plain) }
+        relays.filterIndexed { i, _ -> took[i] }
+    }.getOrDefault(emptyList())
 
     /** `work` for every item on its own thread; one still running shortly after the deadline (a hung DNS lookup) counts as `failed`. */
     private fun <T> parallel(items: List<String>, failed: T, timeoutMs: Long, work: (String) -> T): List<T> {

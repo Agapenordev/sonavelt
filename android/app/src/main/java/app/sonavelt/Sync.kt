@@ -394,7 +394,7 @@ fun apply(merged: Docs, lib: Library) {
     val whole = { e: TrackEntry -> track(e, e.id) }
     val plain = { e: PlainEntry -> e.id }
     val name = { s: String -> s }
-    // artist and genre names are never files; desktop asks is_local of them too, which only a name starting "l:" could trip
+    // Artist and genre names are synced even when they start with "l:".
     val never = { _: String -> false }
     lib.favorites.setAll(rebuild(lib.favorites, Track::key, merged.favorites.items, whole, true, ::isLocal))
     val fb = lib.feedback
@@ -606,6 +606,9 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
         unsupported = unsupported || err == DocError.Unsupported
         held += name
     }
+    // An unreadable index hides its list docs. Publishing ours could overwrite a newer version.
+    val listsHeld = "playlists" in held
+    if (listsHeld) theirs.lists = emptyMap()
     val ids = lib.playlistIds
     val local = diff(view(lib, st.snapshot), st.snapshot, now)
     if (!confirmed && needsConfirm(st.snapshot, local)) {
@@ -618,7 +621,7 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     val names = listOf("favorites", "feedback", "playlists") + merged.lists.keys.map { "playlist:$it" }
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     fun stale(name: String) = full || merged.docJson(name, now) != (if (name in remote) theirs.docJson(name, now) else null)
-    val publish = names.filter { it !in held && stale(it) }
+    val publish = names.filter { it !in held && !(listsHeld && it.startsWith("playlist:")) && stale(it) }
     st.snapshot = merged
     st.unsupported = unsupported
     return Cycle.Done(publish)

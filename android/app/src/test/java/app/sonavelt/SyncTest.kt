@@ -390,6 +390,23 @@ class SyncTest {
         }
     }
 
+    @Test fun fixtureCycleCases() {
+        val fixture = Json.parseToJsonElement(File("../../src/sync_fixture.json").readText()).jsonObject
+        val now = fixture.getValue("now").jsonPrimitive.long
+        for (case in fixture.getValue("cycle").jsonArray.map { it.jsonObject }) {
+            val snapshot = Docs()
+            for ((name, doc) in case.getValue("snapshot").jsonObject) assertNull(name, snapshot.putDoc(name, doc.toString()))
+            val lib = Library()
+            apply(snapshot, lib)
+            val st = SyncState(snapshot = snapshot, lastFull = now)
+            val remote = case.getValue("remote").jsonObject.mapValues { it.value.toString() }
+            val want = case.getValue("publish").jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(case.getValue("name").toString(), Cycle.Done(want), cycle(lib, st, remote, now, false))
+            assertTrue(st.unsupported)
+            assertEquals(snapshot.lists, st.snapshot.lists)
+        }
+    }
+
     @Test fun libraryLoadFailedOnlyWhenUnreadable() {
         val file = File(Files.createTempDirectory("sonavelt-lib").toFile(), "library.json")
         assertFalse(Library.load(file).loadFailed)
@@ -402,7 +419,7 @@ class SyncTest {
         assertFalse(lib.loadFailed)
         assertTrue(lib.playlistIds.isEmpty() && lib.pinned.isEmpty())
         assertFalse("loadFailed" in Library.json.encodeToString(Library.serializer(), Library().apply { loadFailed = true }))
-        file.parentFile.deleteRecursively()
+        file.parentFile!!.deleteRecursively()
     }
 
     @Test fun syncStateHidesKeyAndKeepsDesktopNames() {
@@ -514,6 +531,18 @@ class SyncTest {
         assertNull(setAsideUnreadable(lib, file) { assertTrue("reset first", file.exists()); null })
         assertFalse(lib.loadFailed || file.exists())
         assertEquals("not json {", aside.readText())
+        dir.deleteRecursively()
+    }
+
+    @Test fun missingLibraryWaitsForSnapshotReset() {
+        val dir = Files.createTempDirectory("sonavelt-lib").toFile()
+        val file = File(dir, "library.json")
+        val lib = Library.load(file)
+        assertNotNull(setAsideUnreadable(lib, file) { IOException("disk full") })
+        assertTrue(lib.loadFailed)
+        assertNull(setAsideUnreadable(lib, file) { null })
+        assertFalse(lib.loadFailed)
+        assertFalse(File(dir, Library.UNREADABLE).exists())
         dir.deleteRecursively()
     }
 

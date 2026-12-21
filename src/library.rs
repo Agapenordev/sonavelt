@@ -557,6 +557,9 @@ fn path() -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("sonavelt").join("library.json")
 }
 
+/// Where a library.json that couldn't be read is kept.
+pub const UNREADABLE: &str = "library.unreadable.json";
+
 /// The app used to be called rustwave: carry its library and downloads over on first launch.
 pub fn migrate_from_rustwave() {
     for base in [dirs::config_dir(), dirs::cache_dir()].into_iter().flatten() {
@@ -593,11 +596,35 @@ impl Library {
     }
 
     /// `save`, saying whether the library reached the disk: sync must not record a state the file doesn't hold.
+    /// Refused while `load_failed`: the file that couldn't be read is kept until it is set aside.
     pub fn try_save(&self) -> std::io::Result<()> {
         self.save_to(&path())
     }
 
+    /// For a library that is missing or couldn't be read while sync is on: `reset` saves sync state with an empty
+    /// snapshot, so the next sync only adds, then an unreadable file moves to `library.unreadable.json`. In that order,
+    /// so no launch finds an empty library beside a full snapshot, which would remove every song from your other
+    /// devices. Until both work `load_failed` stays set: nothing is saved and sync waits.
+    pub fn set_aside(&mut self, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        self.set_aside_at(&path(), reset)
+    }
+
+    fn set_aside_at(&mut self, file: &std::path::Path, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        // held from the start, so a failed reset of a missing library still stops saves and sync
+        self.load_failed = true;
+        reset()?;
+        // a missing library needs only the reset
+        if !self.setup_pending {
+            std::fs::rename(file, file.with_file_name(UNREADABLE))?;
+        }
+        self.load_failed = false;
+        Ok(())
+    }
+
     fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
+        if self.load_failed {
+            return Err(std::io::Error::other("your library couldn't be read"));
+        }
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -642,6 +669,14 @@ impl Library {
             t.artist = plain_text(t.artist.trim_start_matches("· "));
         }
         Ok(lib)
+    }
+
+    /// Gone with everything kept by its name, so a new playlist with that name starts afresh.
+    pub fn delete_playlist(&mut self, name: &str) {
+        self.playlists.remove(name);
+        self.pinned.remove(name);
+        self.covers.remove(name);
+        self.playlist_ids.remove(name);
     }
 
     pub fn rename_playlist(&mut self, from: &str, to: &str) -> Option<String> {
@@ -912,12 +947,18 @@ pub fn from_spotify_csv(text: &str) -> Vec<(String, String, Option<f64>)> {
         .collect()
 }
 
-/// A fresh playlist id: 16 hex chars from a randomly keyed hasher and the clock.
+/// A fresh playlist id: 16 hex chars from the OS's random source.
 pub fn new_playlist_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    format!("{:016x}", h.finish())
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 8];
+    if ring::rand::SystemRandom::new().fill(&mut b).is_err() {
+        // never seen in practice; a randomly keyed hash of the clock still gives distinct ids
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        b = h.finish().to_be_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -931,6 +972,17 @@ mod tests {
         lib.playlist_ids.insert("A".into(), "x".into());
         lib.rename_playlist("A", "B");
         assert_eq!(lib.playlist_ids, BTreeMap::from([("B".to_owned(), "x".to_owned())]));
+    }
+
+    #[test]
+    fn delete_playlist_forgets_its_id() {
+        let mut lib = Library::default();
+        lib.playlists.insert("A".into(), vec![]);
+        lib.pinned.insert("A".into());
+        lib.covers.insert("A".into(), "http://c".into());
+        lib.playlist_ids.insert("A".into(), "x".into());
+        lib.delete_playlist("A");
+        assert!(lib.playlists.is_empty() && lib.pinned.is_empty() && lib.covers.is_empty() && lib.playlist_ids.is_empty());
     }
 
     #[test]
@@ -955,6 +1007,61 @@ mod tests {
         assert!(Library::load_from(&file).load_failed);
         std::fs::write(&file, "{}").unwrap();
         assert!(!Library::load_from(&file).load_failed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn lib_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sonavelt-lib-{}", new_playlist_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unreadable_library_is_set_aside_only_after_the_reset() {
+        let dir = lib_dir();
+        let (file, aside) = (dir.join("library.json"), dir.join(UNREADABLE));
+        std::fs::write(&file, "not json {").unwrap();
+        std::fs::write(&aside, "an older unreadable copy").unwrap();
+        let mut lib = Library::load_from(&file);
+        // the snapshot reset fails: the file stays, and so does load_failed, which stops saves and sync
+        assert!(lib.set_aside_at(&file, || Err(std::io::Error::other("disk full"))).is_err());
+        assert!(lib.load_failed && lib.save_to(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json {");
+        lib.set_aside_at(&file, || {
+            assert!(file.exists(), "reset first");
+            Ok(())
+        })
+        .unwrap();
+        assert!(!lib.load_failed && !file.exists());
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not json {");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_move_keeps_the_library_unsaved() {
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        std::fs::write(&file, "not json {").unwrap();
+        // a folder in the way, so the rename fails
+        std::fs::create_dir_all(dir.join(UNREADABLE).join("x")).unwrap();
+        let mut lib = Library::load_from(&file);
+        assert!(lib.set_aside_at(&file, || Ok(())).is_err());
+        assert!(lib.load_failed && lib.save_to(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json {");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_library_holds_saves_until_the_reset() {
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        let mut lib = Library::load_from(&file);
+        assert!(lib.setup_pending && !lib.load_failed);
+        assert!(lib.set_aside_at(&file, || Err(std::io::Error::other("disk full"))).is_err());
+        assert!(lib.load_failed && lib.save_to(&file).is_err() && !file.exists());
+        lib.set_aside_at(&file, || Ok(())).unwrap();
+        assert!(!lib.load_failed && !dir.join(UNREADABLE).exists());
+        lib.save_to(&file).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

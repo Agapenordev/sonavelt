@@ -461,8 +461,15 @@ pub fn merge(a: &Docs, b: &Docs) -> Docs {
 }
 
 /// `old` rewritten to the merged entries: kept ones stay in place, new ones join (newest first at the front, or
-/// oldest first at the end), and local files go back to their index.
-fn rebuild<T: Clone, E: Entry>(old: &[T], key: impl Fn(&T) -> String, merged: &[E], make: impl Fn(&E) -> Option<T>, front: bool) -> Vec<T> {
+/// oldest first at the end), and what isn't synced (`local`) goes back to its index.
+fn rebuild<T: Clone, E: Entry>(
+    old: &[T],
+    key: impl Fn(&T) -> String,
+    merged: &[E],
+    make: impl Fn(&E) -> Option<T>,
+    front: bool,
+    local: impl Fn(&str) -> bool,
+) -> Vec<T> {
     let present: HashSet<&str> = merged.iter().map(|e| e.id()).collect();
     let mut seen = HashSet::new();
     let mut kept: Vec<T> = old
@@ -481,7 +488,7 @@ fn rebuild<T: Clone, E: Entry>(old: &[T], key: impl Fn(&T) -> String, merged: &[
         kept.extend(new.into_iter().filter_map(&make));
         kept
     };
-    for (i, t) in old.iter().enumerate().filter(|(_, t)| is_local(&key(t))) {
+    for (i, t) in old.iter().enumerate().filter(|(_, t)| local(&key(t))) {
         out.insert(i.min(out.len()), t.clone());
     }
     out
@@ -491,12 +498,14 @@ fn rebuild<T: Clone, E: Entry>(old: &[T], key: impl Fn(&T) -> String, merged: &[
 pub fn apply(merged: &Docs, lib: &mut Library) {
     let whole = |e: &TrackEntry| track(e, &e.id);
     let plain = |e: &PlainEntry| Some(e.id.clone());
-    lib.favorites = rebuild(&lib.favorites, Track::key, &merged.favorites.items, whole, true);
+    // artist and genre names are all synced, even one that starts with "l:"
+    let never = |_: &str| false;
+    lib.favorites = rebuild(&lib.favorites, Track::key, &merged.favorites.items, whole, true, is_local);
     let (fb, m) = (&mut lib.feedback, &merged.feedback);
-    fb.unliked = rebuild(&fb.unliked, Track::key, &m.unliked.items, whole, false);
-    fb.hidden = rebuild(&fb.hidden, String::clone, &m.hidden.items, plain, false);
-    fb.hidden_artists = rebuild(&fb.hidden_artists, String::clone, &m.artists.items, plain, false);
-    fb.hidden_genres = rebuild(&fb.hidden_genres, String::clone, &m.genres.items, plain, false);
+    fb.unliked = rebuild(&fb.unliked, Track::key, &m.unliked.items, whole, false, is_local);
+    fb.hidden = rebuild(&fb.hidden, String::clone, &m.hidden.items, plain, false, is_local);
+    fb.hidden_artists = rebuild(&fb.hidden_artists, String::clone, &m.artists.items, plain, false, never);
+    fb.hidden_genres = rebuild(&fb.hidden_genres, String::clone, &m.genres.items, plain, false, never);
 
     let live: HashSet<&str> = merged.index.items.iter().map(|e| e.id.as_str()).collect();
     let names: HashMap<&str, &str> = lib.playlist_ids.iter().map(|(name, id)| (id.as_str(), name.as_str())).collect();
@@ -607,6 +616,11 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
             held.insert(name.as_str());
         }
     }
+    // An unreadable index hides its list docs. Publishing ours could overwrite a newer version.
+    let lists_held = held.contains("playlists");
+    if lists_held {
+        theirs.lists.clear();
+    }
     let ids = lib.playlist_ids.clone();
     let local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
     if !confirmed && needs_confirm(&st.snapshot, &local) {
@@ -619,7 +633,7 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     let names = ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
-    let publish = names.filter(|name| !held.contains(name.as_str()) && stale(name)).collect();
+    let publish = names.filter(|name| !held.contains(name.as_str()) && !(lists_held && name.starts_with("playlist:")) && stale(name)).collect();
     st.snapshot = merged;
     st.unsupported = unsupported;
     Cycle::Done { publish }
@@ -980,6 +994,8 @@ mod tests {
         lib.playlists.insert("P".into(), vec![local("/a"), yt("b")]);
         lib.favorites = vec![local("/f"), yt("f")];
         lib.feedback.hidden = vec!["l:/h".into(), "y:h".into()];
+        lib.feedback.hidden_artists.push("l:artist".into());
+        lib.feedback.hidden_genres.push("l:genre".into());
         let v = view(&mut lib, &Docs::default());
         let pid = lib.playlist_ids["P"].clone();
         assert_eq!(v.lists[&pid].order, ["y:b"]);
@@ -994,6 +1010,8 @@ mod tests {
         assert_eq!(lib.playlists["P"], vec![local("/a"), yt("b"), yt("c")]);
         assert_eq!(lib.favorites, vec![local("/f"), yt("f")]);
         assert_eq!(lib.feedback.hidden, ["l:/h", "y:h"]);
+        assert_eq!(lib.feedback.hidden_artists, ["l:artist"]);
+        assert_eq!(lib.feedback.hidden_genres, ["l:genre"]);
     }
 
     #[test]
@@ -1193,11 +1211,42 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    #[test]
+    fn fixture_cycle_cases() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("sync_fixture.json")).unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        for case in fixture["cycle"].as_array().unwrap() {
+            let mut snapshot = Docs::default();
+            for (name, doc) in case["snapshot"].as_object().unwrap() {
+                snapshot.put_doc(name, &doc.to_string()).unwrap();
+            }
+            let remote = case["remote"].as_object().unwrap().iter().map(|(name, doc)| (name.clone(), doc.to_string())).collect();
+            // the library as the snapshot left it
+            let mut lib = Library::default();
+            apply(&snapshot, &mut lib);
+            let mut st = SyncState { snapshot: snapshot.clone(), last_full: now, ..Default::default() };
+            let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, now, false) else { panic!("asked to confirm") };
+            let want: Vec<&str> = case["publish"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+            assert_eq!(publish, want, "{}", case["name"]);
+            assert!(st.unsupported);
+            assert_eq!(st.snapshot.lists, snapshot.lists);
+        }
+    }
+
+    /// A folder for one test, removed when it ends.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("sonavelt-sync-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
     fn state() -> SyncState {
         SyncState {
@@ -1266,7 +1315,8 @@ mod tests {
 
     #[test]
     fn state_saves_loads_and_forgets() {
-        let p = temp_dir("state").join("sync.json");
+        let dir = temp_dir("state");
+        let p = dir.0.join("sync.json");
         assert_eq!(SyncState::load_from(&p), None);
         let mut s = state();
         s.last_sync = 7;
@@ -1279,7 +1329,8 @@ mod tests {
         // already gone is not an error
         SyncState::forget_at(&p).unwrap();
         // a path that is a folder can't be removed as a file
-        let dir = temp_dir("state-dir").join("sync.json");
+        let folder = temp_dir("state-dir");
+        let dir = folder.0.join("sync.json");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(SyncState::forget_at(&dir).is_err());
     }
@@ -1294,15 +1345,16 @@ mod tests {
     #[test]
     fn save_reports_errors() {
         let d = temp_dir("err");
-        std::fs::write(d.join("file"), "x").unwrap();
-        assert!(state().save_to(&d.join("file").join("sync.json")).is_err());
+        std::fs::write(d.0.join("file"), "x").unwrap();
+        assert!(state().save_to(&d.0.join("file").join("sync.json")).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn state_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
-        let p = temp_dir("mode").join("sync.json");
+        let dir = temp_dir("mode");
+        let p = dir.0.join("sync.json");
         state().save_to(&p).unwrap();
         state().save_to(&p).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1312,11 +1364,11 @@ mod tests {
     fn library_json_has_no_key() {
         let dir = temp_dir("lib");
         let s = state();
-        s.save_to(&dir.join("sync.json")).unwrap();
+        s.save_to(&dir.0.join("sync.json")).unwrap();
         use nostr::nips::nip19::FromBech32;
         let hex = nostr::key::SecretKey::from_bech32(&s.nsec).unwrap().to_secret_hex();
         let lib = Library::default();
-        let backup = dir.join("backup.json");
+        let backup = dir.0.join("backup.json");
         lib.backup_to(&backup).unwrap();
         for text in [serde_json::to_string(&lib).unwrap(), std::fs::read_to_string(&backup).unwrap()] {
             assert!(!text.contains("nsec") && !text.contains(&s.nsec) && !text.contains(&hex));

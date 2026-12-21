@@ -46,6 +46,9 @@ event with the newest `created_at`; on a tie, the lowest event id (as NIP-01 rel
 
 Doc names: `favorites`, `feedback`, `playlists`, `playlist:<id>`.
 
+Adding a track source prefix requires a higher `v` so older clients cannot drop unfamiliar tracks.
+When the playlist index cannot be read, hold all `playlist:<id>` documents too.
+
 ```
 Track entry : {"id":"y:abc","at":1766300000,"title":"..","artist":"..","duration":201.5,"album":null,"art":null}
 Plain entry : {"id":"phonk","at":1766300000}
@@ -175,7 +178,7 @@ by id. A playlist the index tombstones keeps its list doc unchanged; the index d
 
 **Interfaces:**
 - Produces:
-  - `pub const DEFAULT_RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];` (swap any relay the live test shows rejecting kind 30078 or 40 KB events)
+  - `pub const DEFAULT_RELAYS: [&str; 3] = ["wss://nostr.mom", "wss://nos.lol", "wss://relay.primal.net"];` (swap any relay the live test shows rejecting kind 30078 or 40 KB events; relay.damus.io was swapped out for refusing a publish right after a fetch)
   - `pub fn fetch(relays: &[String], id: &Identity) -> (Vec<nostr::Event>, usize /*relays answered*/)`: per relay, in parallel (`std::thread::scope`), send `REQ` with `{"kinds":[30078],"authors":[pk]}` and read until `EOSE`, 10 s timeout, then `CLOSE`.
   - `pub fn publish(relays: &[String], events: &[nostr::Event]) -> usize /*relays that accepted all*/`: send `EVENT`s and wait for `OK true` per event, 10 s timeout.
 

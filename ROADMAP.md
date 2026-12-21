@@ -92,12 +92,15 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - Our picks on Radio differ for each person and day, with stations like yours first. Station logos
   fill their cards.
 
+## In the development build
+
+- **Sync between your devices.** Pair desktop and Android by QR code or private link to sync favorites,
+  playlists and recommendation feedback through encrypted Nostr messages. Sync is off by default.
+
 ## Next
 
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
 - **Albums and artists views** for local libraries, now that tags are read.
-- **Sync between your devices.** Liked songs, playlists and what you've hidden, the same on desktop and
-  phone. Encrypted, through public Nostr relays, with no account; pair a device by scanning a code.
 
 ## Later
 

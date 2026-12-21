@@ -5,6 +5,8 @@ package app.sonavelt
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +41,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -804,11 +807,21 @@ private fun SyncSettings(app: AppState) {
         return
     }
     var pair by remember { mutableStateOf(false) }
+    if (pair) {
+        val window = LocalActivity.current?.window
+        DisposableEffect(window) {
+            val protect = window != null && window.attributes.flags and FLAG_SECURE == 0
+            if (protect) window.addFlags(FLAG_SECURE)
+            onDispose { if (protect) window.clearFlags(FLAG_SECURE) }
+        }
+    }
     var relays by remember(st) { mutableStateOf(st.relays.joinToString("\n")) }
     var relaysNote by remember(st) { mutableStateOf<String?>(null) }
     // "Synced 2 min ago" moves on while the page is open
     val now by produceState(unixNow()) { while (true) { delay(15_000); value = unixNow() } }
-    SettingRow("Sync", SYNC_ABOUT, below = true) { Pill("Turn off sync", white(26), TEXT) { app.stopSync() } }
+    SettingRow("Sync", SYNC_ABOUT, below = true) {
+        if ("sync-key" in app.busy) Spinner() else Pill("Turn off sync", white(26), TEXT) { app.stopSync() }
+    }
     SettingRow("Status", syncLine(app.syncStatus, st, app.syncAsk != null, now)) { if (app.syncStatus.running) Spinner() }
     val uri = st.pairUri()
     SettingRow(

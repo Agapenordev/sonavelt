@@ -1,13 +1,12 @@
 # Sync between devices over encrypted Nostr
 
-Status: design, awaiting approval. Date: 2026-12-21.
+Status: implemented on desktop and Android. Date: 2026-12-21.
 
 ## Intent
 
 Sonavelt should keep the same library on your PC and your phone, including when they are on different
 networks and when one of them is off, without an account, without Google and without a Sonavelt server.
-No other player offers that combination (Koda, Grayjay and the rest need an account or don't sync), and
-this is the first step of a larger plan: sync, then deeper YouTube Music, then a YouTube video mode.
+The longer-term plan includes deeper YouTube Music support and a YouTube video mode.
 
 The maintainer mostly listens to music, on desktop and Android. Success: like a song on the phone on mobile
 data, open Sonavelt on the PC later, and the song is in Liked songs, with no setup beyond pairing once.
@@ -114,8 +113,9 @@ only, content encrypted, the key is the single secret) is part of what was agree
     name; delete removes it.
   - A document over ~48 KB after compression is split into numbered parts (`favorites#1`, ...). Most
     libraries never hit this.
-- Every document carries a format `version` field. A device that sees a higher version than it knows
-  leaves that document alone and shows "Update Sonavelt to keep syncing".
+- Every document carries a format `v` field. New track source prefixes require a higher version.
+  A device that sees a newer version leaves that document alone and shows "Update Sonavelt to
+  keep syncing". An unreadable playlist index also protects every playlist it references.
 
 ### Merging
 

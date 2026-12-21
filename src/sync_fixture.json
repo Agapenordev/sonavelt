@@ -73,5 +73,20 @@
         "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:2","y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
       }
     }
+  ],
+  "cycle": [
+    {
+      "name": "newer_index_holds_every_list_doc",
+      "snapshot": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null},{"id":"fedcba9876543210","at":1766300001,"name":"Gym","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:1","y:2"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300005,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}},
+        "playlist:fedcba9876543210": {"v":1,"order_at":1766300001,"order":["y:3"],"set":{"items":[{"id":"y:3","at":1766300001,"title":"Three","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "remote": {
+        "playlists": {"v":2,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]},"folders":[]},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300001,"order":["y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "publish": ["favorites", "feedback"]
+    }
   ]
 }

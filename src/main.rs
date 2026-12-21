@@ -171,8 +171,8 @@ enum Msg {
     UpdateInstalled(Result<String, String>),
     /// The synced docs the relays hold (json by doc name), and the relays that answered.
     SyncFetched(Result<(BTreeMap<String, String>, Vec<String>), String>),
-    /// How many relays took every doc sent.
-    SyncPublished(usize),
+    /// The relays that took every doc sent.
+    SyncPublished(Vec<String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -243,7 +243,7 @@ enum Update {
 struct SyncStatus {
     /// Unix seconds of the last sync that left the relays agreeing with this device
     last_ok: u64,
-    /// Relays that answered the last fetch, of how many are set
+    /// Relays that answered the last fetch, and took the docs when it sent any, of how many are set
     answered: usize,
     relays: usize,
     running: bool,
@@ -475,13 +475,28 @@ impl App {
         let tray = tray::spawn(tray_tx, ctx.clone());
         let mut sync = sync::SyncState::load();
         let mut sync_status = SyncStatus { relays: sync.as_ref().map_or(0, |st| st.relays.len()), ..Default::default() };
-        if let Some(st) = sync.as_mut().filter(|_| lib.load_failed) {
-            // the library on disk may be saved over this session: the next sync then adds to it instead of removing
-            st.snapshot = sync::Docs::default();
-            sync_status.error = Some(match st.save() {
-                Ok(()) => "Your library couldn't be read, so sync is paused".into(),
-                Err(e) => format!("Couldn't save sync state: {e}"),
-            });
+        let mut aside_note = None;
+        // an empty library beside the last synced snapshot would read as every song removed
+        if lib.load_failed || lib.setup_pending && sync.is_some() {
+            let unreadable = lib.load_failed;
+            let reset = || {
+                sync.as_mut().map_or(Ok(()), |st| {
+                    st.snapshot = sync::Docs::default();
+                    st.save()
+                })
+            };
+            match lib.set_aside(reset) {
+                Ok(()) if unreadable => aside_note = Some(format!("Couldn't read your library. A copy was kept as {}", library::UNREADABLE)),
+                Ok(()) => {}
+                Err(e) if unreadable => {
+                    sync_status.error = Some(format!("Your library couldn't be read, so sync is paused: {e}"));
+                    aside_note = Some("Couldn't read your library. Changes won't be saved".into());
+                }
+                Err(e) => {
+                    sync_status.error = Some(format!("Couldn't save sync state, so sync is paused: {e}"));
+                    aside_note = Some(format!("Couldn't save sync state: {e}"));
+                }
+            }
         }
         let mut app = Self {
             sync_print: (sync::fingerprint(&lib), Instant::now()),
@@ -604,6 +619,9 @@ impl App {
             session_heard: (0.0, false),
             lib,
         };
+        if let Some(note) = aside_note {
+            app.toast(note);
+        }
         app.scan();
         if !app.lib.downloads.is_empty() {
             let saved = app.lib.downloads.clone();
@@ -1311,6 +1329,7 @@ impl App {
         let Some(st) = self.sync.as_mut().filter(|_| !self.lib.load_failed) else { return };
         let now = unix_now();
         let full = sync::full_due(st, now);
+        let saved = st.snapshot.clone();
         let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
             sync::Cycle::Confirm(n) => {
                 self.sync_confirm = Some((remote, answered, n));
@@ -1321,6 +1340,8 @@ impl App {
         };
         // the library first: a snapshot ahead of the file would turn the songs the file lacks into removals
         if let Err(e) = self.lib.try_save() {
+            // back to what sync.json holds, so saving the relays later can't put this snapshot beside the old file
+            st.snapshot = saved;
             self.sync_status.error = Some(format!("Couldn't save your library: {e}"));
             return;
         }
@@ -1347,7 +1368,7 @@ impl App {
         self.sync_full = full;
         self.sync_status.running = true;
         self.spawn("sync", move || {
-            let Ok(id) = relay::Identity::from_nsec(&nsec) else { return Msg::SyncPublished(0) };
+            let Ok(id) = relay::Identity::from_nsec(&nsec) else { return Msg::SyncPublished(Vec::new()) };
             let events: Vec<_> = docs.iter().flat_map(|(name, json)| relay::seal(&id, name, json, now)).collect();
             Msg::SyncPublished(relay::publish(&relays, &events))
         });
@@ -1793,7 +1814,9 @@ impl App {
                 Msg::SyncPublished(accepted) => {
                     self.busy.remove("sync");
                     self.sync_status.running = false;
-                    if let Some(st) = self.sync.as_mut().filter(|_| accepted > 0) {
+                    // a relay that answered the fetch but refused the docs isn't keeping this device's changes
+                    self.sync_status.answered = accepted.len();
+                    if let Some(st) = self.sync.as_mut().filter(|_| !accepted.is_empty()) {
                         let now = unix_now();
                         st.last_sync = now;
                         if self.sync_full {
@@ -2222,9 +2245,7 @@ impl App {
             Some(Act::Rename) => self.renaming = Some((name.to_owned(), name.to_owned(), true)),
             Some(Act::Export) => self.export_playlist(name),
             Some(Act::Delete) => {
-                self.lib.pinned.remove(name);
-                self.lib.playlists.remove(name);
-                self.lib.covers.remove(name);
+                self.lib.delete_playlist(name);
                 self.lib.save();
                 if self.view == View::Playlist(name.to_owned()) {
                     self.set_view(View::Favorites);
@@ -6490,7 +6511,8 @@ impl App {
             });
             row(ui, "Join from another device", "Paste the link from Add a device on your other device", |ui| {
                 ui.horizontal(|ui| {
-                    let r = ui.add(input(&mut self.sync_join, &format!("{}  Sync link or key", icon::LINK), ui.available_width().min(260.0), 14.0));
+                    let r =
+                        ui.add(input(&mut self.sync_join, &format!("{}  Sync link or key", icon::LINK), ui.available_width().min(260.0), 14.0).password(true));
                     let ready = !settling && !self.sync_join.trim().is_empty();
                     join = ui.add_enabled(ready, egui::Button::new("Join")).clicked() || (ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                 });
