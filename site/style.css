@@ -82,9 +82,8 @@ em,.brand svg,.btn {transition:color .6s,background-color .6s,transform .2s}
 .volume input::-moz-range-thumb {width:12px;height:12px;background:var(--text);border-radius:50%;border:0}
 
 /* Feature previews */
-#desktop {position:relative;isolation:isolate;padding:clamp(44px,7vw,130px) 0 clamp(46px,6vw,110px)}
-#desktop:before {content:"";position:absolute;inset:0;z-index:-1;background:url(img/breakers.webp) center/100% 100% no-repeat;mask-image:linear-gradient(transparent,#000 19% 72%,transparent)}
-#desktop img {display:block;width:min(70%,1140px);height:auto;margin:auto;border-radius:clamp(8px,1.3vw,22px);box-shadow:0 0 0 1px #ffe0bd66,0 0 0 6px #ffdfbe13,0 30px 60px #000a}
+#desktop {padding-block:clamp(16px,3vw,44px)}
+#desktop img {display:block;height:auto;border-radius:clamp(8px,1.3vw,22px);box-shadow:0 0 0 1px var(--line),0 16px 40px #0006}
 .tour {padding-bottom:52px}
 .feature,.mobile,.faq {display:grid;grid-template-columns:38% 57%;justify-content:space-between;align-items:center}
 .feature {padding-block:clamp(56px,6vw,94px)}
@@ -93,6 +92,7 @@ em,.brand svg,.btn {transition:color .6s,background-color .6s,transform .2s}
 .feature .label svg,#android .label svg {color:var(--accent)}
 .feature p {margin-top:24px;max-width:22em}
 @media (min-width:851px) {
+  #desktop img {width:min(80%,1152px)}
   .feature:nth-child(even) {grid-template-columns:57% 38%}
   .feature:nth-child(even) .scene {grid-area:1/1}
 }
@@ -184,7 +184,6 @@ footer .brand {margin-right:auto}
 }
 @media (max-width:850px) {
   .wrap {width:89%}
-  #desktop img {width:80%}
   header {height:78px;margin-bottom:-78px}
   .brand {font-size:24px;gap:7px}
   .brand svg {width:32px;height:32px}
@@ -221,8 +220,6 @@ footer .brand {margin-right:auto}
   footer .brand {width:100%}
 }
 @media (max-width:650px) {
-  #desktop {padding-block:16vw 12vw}
-  #desktop img {width:89%}
   .hero {padding:clamp(250px,62vw,330px) 0 22px}
   .scenes img {height:clamp(405px,95vw,536px);object-position:84% 50%}
   .scenes:after {background:linear-gradient(#09090bef,transparent 27% 42%,#09090b99 66%,var(--bg) 98%) top/100% clamp(405px,95vw,536px) no-repeat}
