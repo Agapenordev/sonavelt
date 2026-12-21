@@ -139,6 +139,21 @@ class SyncDeviceTest {
         assertFalse(c.ready(900_000))
     }
 
+    @Test fun leavingAndComingBackWithinAMinuteKeepsPolling() {
+        val c = SyncClock()
+        c.started(1_000, open = true)
+        c.closed()
+        c.opened(30_000)
+        assertFalse(c.ready(300_999))
+        assertTrue(c.ready(301_000))
+        // a change's sync isn't pushed back by coming back
+        c.started(400_000, open = true)
+        c.edited(410_000)
+        c.closed()
+        c.opened(420_000)
+        assertTrue(c.ready(415_000))
+    }
+
     @Test fun libraryIsSavedBeforeTheStateAndAFailureStopsIt() = runBlocking {
         val saved = mutableListOf<String>()
         assertNull(saveInOrder({ saved += "library"; null }, { saved += "state"; null }))

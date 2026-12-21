@@ -35,14 +35,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
 
 val VERSION: String = BuildConfig.VERSION_NAME
-private const val PAUSED = "Your library couldn't be read, so sync is paused"
 
 fun unixNow() = System.currentTimeMillis() / 1000
 val GENRES = listOf("lofi", "jazz", "house", "techno", "synthwave", "chillout", "hiphop", "rock", "classical", "ambient", "reggae", "kpop", "metal", "afrobeat")
@@ -115,7 +113,12 @@ class SyncClock {
     /** The due time is the 5-minute poll, which only runs while the app is open. */
     private var poll = false
 
-    fun opened(now: Long) { if (last.let { it == null || now - it >= 60_000 }) at(now) }
+    fun opened(now: Long) {
+        val last = last
+        if (last == null || now - last >= 60_000) at(now)
+        // back within the minute: the poll that closing stopped picks up again
+        else if (due == null) { due = last + 300_000; poll = true }
+    }
     fun closed() { if (poll) due = null }
     fun edited(now: Long) = at(now + 5_000)
     fun at(t: Long) { due = t; poll = false }
@@ -251,7 +254,7 @@ class AppState(val ctx: Context) {
     /** Sync's key, relays and last agreed state; null while sync is off. */
     var sync by mutableStateOf(SyncState.load(syncFile))
         private set
-    var syncStatus by mutableStateOf(SyncStatus(relays = sync?.relays?.size ?: 0, error = if (sync != null && raw.loadFailed) PAUSED else null))
+    var syncStatus by mutableStateOf(SyncStatus(relays = sync?.relays?.size ?: 0))
         private set
     /** Many songs would go from every device: syncs wait until you answer. */
     var syncAsk by mutableStateOf<SyncAsk?>(null)
@@ -304,6 +307,10 @@ class AppState(val ctx: Context) {
         main.launch { avatar = io { BitmapFactory.decodeFile(avatarFile.path)?.asImageBitmap() }.getOrNull() }
         // a new library starts with the tour, once the first page is up
         if (raw.tourPending) main.launch { delay(900); tour = 0 }
+        if (raw.loadFailed) {
+            main.launch { delay(900); toast("Couldn't read your library. A copy was kept as ${Library.UNREADABLE}") }
+            forgetSnapshot()
+        }
         checkUpdate(quiet = true)
     }
 
@@ -313,8 +320,7 @@ class AppState(val ctx: Context) {
     fun changed() { rev++; dirty = true }
 
     fun saveNow() {
-        // an unreadable library.json stays as it is: the empty library this session started with must not replace it
-        if (!dirty || raw.loadFailed) return
+        if (!dirty) return
         dirty = false
         val text = Library.json.encodeToString(raw)
         main.launch(disk) { runCatching { writeAtomic(libFile, text) } }
@@ -322,7 +328,6 @@ class AppState(val ctx: Context) {
 
     /** `saveNow`, waiting for the disk and saying what went wrong: sync must not record a state the file doesn't hold. */
     private suspend fun saveLibrary(): Throwable? {
-        if (raw.loadFailed) return IOException("Your library couldn't be read")
         dirty = false
         val text = Library.json.encodeToString(raw)
         return withContext(disk) { runCatching { writeAtomic(libFile, text) }.exceptionOrNull() }?.also { dirty = true }
@@ -941,6 +946,17 @@ class AppState(val ctx: Context) {
         if (syncClock.ready(now) && "sync" !in busy && syncAsk == null) syncStart()
     }
 
+    /** After an unreadable library: sync starts over from an empty snapshot, so it only adds and removes nothing
+     *  from your other devices. Sync waits until that is saved. */
+    private fun forgetSnapshot() {
+        val st = sync ?: run { raw.loadFailed = false; return }
+        st.snapshot = Docs()
+        main.launch {
+            saveSync(st)?.let { syncStatus = syncStatus.copy(error = "Couldn't save sync state: ${why(it)}"); return@launch }
+            raw.loadFailed = false
+        }
+    }
+
     private fun identity(st: SyncState) = Nostr.Identity.fromNsec(st.nsec) ?: throw IllegalArgumentException(NOT_A_SYNC_LINK)
 
     private fun syncStart() {
@@ -954,8 +970,8 @@ class AppState(val ctx: Context) {
                 val (events, answered) = Nostr.fetch(relays, id)
                 Nostr.open(id, events) to answered
             }
-            if (sync !== st) return@task
             syncStatus = syncStatus.copy(running = false)
+            if (sync !== st) return@task
             val (remote, answered) = fetched.getOrElse { syncStatus = syncStatus.copy(error = why(it)); return@task }
             syncStatus = syncStatus.copy(answered = answered.size)
             if (answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, answered, false)
@@ -989,8 +1005,8 @@ class AppState(val ctx: Context) {
             val id = identity(st)
             Nostr.publish(answered, docs.flatMap { (name, json) -> Nostr.seal(id, name, json, now) })
         }.getOrDefault(0)
-        if (sync !== st) return
         syncStatus = syncStatus.copy(running = false)
+        if (sync !== st) return
         if (accepted == 0) {
             // the relays still differ, so the next sync sends the same docs again
             syncStatus = syncStatus.copy(error = "No relay took the changes")
@@ -1029,7 +1045,9 @@ class AppState(val ctx: Context) {
         withContext(disk) { SyncState.save(syncFile, text) }.exceptionOrNull()?.let { return "Couldn't save the sync key: ${why(it)}" }
         sync = st
         syncAsk = null
-        syncStatus = SyncStatus(relays = relays.size, error = if (raw.loadFailed) PAUSED else null)
+        syncStatus = SyncStatus(relays = relays.size)
+        // a new snapshot is empty, so sync only adds
+        raw.loadFailed = false
         syncPrint = fingerprint(raw)
         printRev = rev
         syncClock.at(SystemClock.elapsedRealtime())
@@ -1038,14 +1056,17 @@ class AppState(val ctx: Context) {
 
     fun turnOnSync() {
         if ("sync-key" in busy) return
-        task("sync-key") { syncBegin(Nostr.Identity.generate().nsec(), Nostr.DEFAULT_RELAYS)?.let(::toast) }
+        task("sync-key") { syncBegin(withContext(Dispatchers.IO) { Nostr.Identity.generate().nsec() }, Nostr.DEFAULT_RELAYS)?.let(::toast) }
     }
 
     /** Joins with a pasted or scanned link; what went wrong goes to `note`, null when it worked. */
     fun joinSync(text: String, note: (String?) -> Unit) {
-        val (nsec, relays) = parsePair(text) ?: return note(NOT_A_SYNC_LINK)
         if ("sync-key" in busy) return
-        task("sync-key") { note(syncBegin(nsec, relays)) }
+        task("sync-key") {
+            // checking the key is elliptic-curve math
+            val (nsec, relays) = withContext(Dispatchers.IO) { parsePair(text) } ?: return@task note(NOT_A_SYNC_LINK)
+            note(syncBegin(nsec, relays))
+        }
     }
 
     /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,

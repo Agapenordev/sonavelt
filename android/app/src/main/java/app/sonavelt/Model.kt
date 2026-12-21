@@ -95,7 +95,7 @@ class Library(
     /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
     var pinned: MutableSet<String> = mutableSetOf(),
 ) {
-    /** The file was there but couldn't be read: sync must not take this empty library for yours. */
+    /** The file was there but couldn't be read: sync must not take this empty library for yours until its snapshot is emptied. */
     @Transient var loadFailed = false
 
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
@@ -168,11 +168,16 @@ class Library(
     fun allSaved(): Sequence<MutableList<Track>> = sequenceOf(favorites, recent) + playlists.values.asSequence()
 
     companion object {
+        const val UNREADABLE = "library.unreadable.json"
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
 
         fun load(file: File): Library {
             val lib = if (!file.exists()) Library()
-            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse { Library().apply { loadFailed = true } }
+            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse {
+                // kept aside, so the library this session saves doesn't replace the only copy
+                file.renameTo(File(file.parentFile, UNREADABLE))
+                Library().apply { loadFailed = true }
+            }
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib
         }

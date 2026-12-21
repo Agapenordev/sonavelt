@@ -391,8 +391,12 @@ class SyncTest {
     @Test fun libraryLoadFailedOnlyWhenUnreadable() {
         val file = File(Files.createTempDirectory("sonavelt-lib").toFile(), "library.json")
         assertFalse(Library.load(file).loadFailed)
+        val aside = File(file.parentFile, "library.unreadable.json")
+        aside.writeText("an older unreadable copy")
         file.writeText("not json {")
         assertTrue(Library.load(file).loadFailed)
+        assertFalse("moved aside, so saving can't replace it", file.exists())
+        assertEquals("not json {", aside.readText())
         // an older library without the sync fields still loads
         file.writeText("{}")
         val lib = Library.load(file)
@@ -496,6 +500,20 @@ class SyncTest {
         assertEquals(listOf("y:a"), keys(lib.favorites))
         assertTrue(lib.playlistIds.isEmpty())
         assertEquals(SyncState(lastFull = now), st)
+    }
+
+    @Test fun unreadableLibraryStartsOverAndOnlyAdds() {
+        val first = Library()
+        first.favorites += listOf(yt("a"), yt("b"))
+        first.playlists["Gym"] = mutableListOf(yt("g"))
+        val (st, remote) = synced(first)
+        // the next launch couldn't read library.json: an empty library, and the snapshot reset as AppState does
+        val lib = Library()
+        st.snapshot = Docs()
+        done(cycle(lib, st, remote, now + 10, false))
+        assertEquals(listOf("y:a", "y:b"), keys(lib.favorites).sorted())
+        assertEquals(listOf("y:g"), keys(lib.playlists.getValue("Gym")))
+        assertTrue(st.snapshot.favorites.gone.isEmpty() && st.snapshot.index.gone.isEmpty())
     }
 
     @Test fun restoreResetsSnapshot() {
