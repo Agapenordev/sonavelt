@@ -7,7 +7,12 @@ use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::nips::nip44;
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
 const KIND: u16 = 30078;
 const PART: usize = 30_000;
@@ -135,6 +140,189 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
         }
     }
     docs
+}
+
+pub const DEFAULT_RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];
+
+const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_EVENTS: usize = 5_000;
+const MAX_BYTES: usize = 64 << 20;
+
+pub enum RelayMsg {
+    Event(Event),
+    Eose,
+    Ok { id: String, accepted: bool, message: String },
+    Notice,
+    Other,
+}
+
+fn req_msg(sub: &str, id: &Identity) -> String {
+    serde_json::json!(["REQ", sub, { "kinds": [KIND], "authors": [id.keys.public_key().to_hex()] }]).to_string()
+}
+
+fn event_msg(e: &Event) -> String {
+    serde_json::json!(["EVENT", e]).to_string()
+}
+
+fn close_msg(sub: &str) -> String {
+    serde_json::json!(["CLOSE", sub]).to_string()
+}
+
+fn parse_relay_msg(text: &str) -> RelayMsg {
+    let Ok(serde_json::Value::Array(v)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return RelayMsg::Other;
+    };
+    match v.first().and_then(|k| k.as_str()) {
+        Some("EVENT") => v.get(2).and_then(|e| serde_json::from_value(e.clone()).ok()).map_or(RelayMsg::Other, RelayMsg::Event),
+        Some("EOSE") => RelayMsg::Eose,
+        Some("OK") => match (v.get(1).and_then(|i| i.as_str()), v.get(2).and_then(|a| a.as_bool())) {
+            (Some(id), Some(accepted)) => {
+                RelayMsg::Ok { id: id.to_string(), accepted, message: v.get(3).and_then(|m| m.as_str()).unwrap_or_default().to_string() }
+            }
+            _ => RelayMsg::Other,
+        },
+        Some("NOTICE") => RelayMsg::Notice,
+        _ => RelayMsg::Other,
+    }
+}
+
+/// Relay URLs come from settings: only `wss://host[:port][/path]` is dialled (plain `ws://` only in tests).
+fn parse_url(url: &str) -> Option<(String, u16)> {
+    let (rest, port) = match url.strip_prefix("wss://") {
+        Some(r) => (r, 443),
+        #[cfg(test)]
+        None if url.starts_with("ws://") => (&url[5..], 80),
+        None => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (authority, port),
+    };
+    if host.is_empty() || host.contains(['@', '[', ']', ' ']) {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map(|b| b.with_root_certificates(roots).with_no_client_auth());
+            Arc::new(config.expect("ring supports the default protocol versions"))
+        })
+        .clone()
+}
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+fn dial(url: &str, deadline: Instant) -> Option<(Socket, TcpStream)> {
+    let (host, port) = parse_url(url)?;
+    let addr = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
+    let left = |d: Instant| d.checked_duration_since(Instant::now()).filter(|l| !l.is_zero());
+    let tcp = TcpStream::connect_timeout(&addr, left(deadline)?).ok()?;
+    tcp.set_read_timeout(left(deadline)).ok()?;
+    tcp.set_write_timeout(left(deadline)).ok()?;
+    let handle = tcp.try_clone().ok()?;
+    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
+    let connector = url.starts_with("wss://").then(|| tungstenite::Connector::Rustls(tls_config()));
+    let (ws, _) = tungstenite::client_tls_with_config(url, tcp, Some(config), connector).ok()?;
+    // short reads from here on, so the loops below notice the deadline
+    handle.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    Some((ws, handle))
+}
+
+/// The next text frame, or None at the deadline or when the relay hangs up.
+fn next_text(ws: &mut Socket, deadline: Instant) -> Option<String> {
+    while Instant::now() < deadline {
+        match ws.read() {
+            Ok(Message::Text(t)) => return Some(t.as_str().to_string()),
+            Ok(Message::Close(_)) => return None,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn send(ws: &mut Socket, text: String) -> Option<()> {
+    ws.send(Message::text(text)).ok()
+}
+
+fn fetch_one(url: &str, id: &Identity) -> (Vec<Event>, bool) {
+    let deadline = Instant::now() + RELAY_TIMEOUT;
+    let mut events = Vec::new();
+    let Some((mut ws, _tcp)) = dial(url, deadline) else { return (events, false) };
+    let sub = "sonavelt";
+    if send(&mut ws, req_msg(sub, id)).is_none() {
+        return (events, false);
+    }
+    let (mut bytes, mut eose) = (0, false);
+    while let Some(text) = next_text(&mut ws, deadline) {
+        bytes += text.len();
+        match parse_relay_msg(&text) {
+            RelayMsg::Event(e) => events.push(e),
+            RelayMsg::Eose => {
+                eose = true;
+                break;
+            }
+            _ => {}
+        }
+        if events.len() >= MAX_EVENTS || bytes >= MAX_BYTES {
+            break;
+        }
+    }
+    let _ = send(&mut ws, close_msg(sub));
+    let _ = ws.close(None);
+    (events, eose)
+}
+
+/// Every relay in parallel; the events of all of them, and how many reached the end of their list.
+pub fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, usize) {
+    let results: Vec<(Vec<Event>, bool)> = std::thread::scope(|s| {
+        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let answered = results.iter().filter(|r| r.1).count();
+    (results.into_iter().flat_map(|r| r.0).collect(), answered)
+}
+
+fn publish_one(url: &str, events: &[Event]) -> bool {
+    let deadline = Instant::now() + RELAY_TIMEOUT;
+    let Some((mut ws, _tcp)) = dial(url, deadline) else { return false };
+    let mut pending: HashSet<String> = events.iter().map(|e| e.id.to_hex()).collect();
+    for e in events {
+        if send(&mut ws, event_msg(e)).is_none() {
+            return false;
+        }
+    }
+    let mut all = true;
+    while !pending.is_empty() {
+        let Some(text) = next_text(&mut ws, deadline) else { return false };
+        if let RelayMsg::Ok { id, accepted, .. } = parse_relay_msg(&text)
+            && pending.remove(&id)
+        {
+            all &= accepted;
+        }
+    }
+    let _ = ws.close(None);
+    all
+}
+
+/// How many relays took every event.
+pub fn publish(relays: &[String], events: &[Event]) -> usize {
+    if events.is_empty() {
+        return 0;
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || publish_one(url, events))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(false)).filter(|ok| *ok).count()
+    })
 }
 
 #[cfg(test)]
@@ -309,5 +497,79 @@ mod tests {
         assert!(event.verify().is_ok());
         let docs = open(&id, &[event]);
         assert_eq!(docs[sealed["name"].as_str().unwrap()], sealed["doc"].as_str().unwrap());
+    }
+
+    #[test]
+    fn relay_messages() {
+        let id = fixture_id();
+        let req = req_msg("s1", &id);
+        let v: serde_json::Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v[0], "REQ");
+        assert_eq!(v[1], "s1");
+        assert_eq!(v[2]["kinds"][0], 30078);
+        assert_eq!(v[2]["authors"][0], id.keys.public_key().to_hex());
+
+        let sealed = &fixture()["relay"]["sealed"]["event"];
+        let line = serde_json::json!(["EVENT", "s1", sealed]).to_string();
+        assert!(matches!(parse_relay_msg(&line), RelayMsg::Event(_)));
+        assert!(matches!(parse_relay_msg(r#"["EOSE","s1"]"#), RelayMsg::Eose));
+        let ok = parse_relay_msg(r#"["OK","ab",false,"blocked: no"]"#);
+        assert!(matches!(ok, RelayMsg::Ok { ref id, accepted: false, ref message } if id == "ab" && message == "blocked: no"));
+        assert!(matches!(parse_relay_msg(r#"["OK","ab",true,""]"#), RelayMsg::Ok { accepted: true, .. }));
+        assert!(matches!(parse_relay_msg(r#"["NOTICE","slow down"]"#), RelayMsg::Notice));
+        for junk in ["", "nope", "[]", "{}", r#"["EVENT"]"#, r#"["EVENT","s",{"id":1}]"#, r#"["OK",1,2]"#, r#"[1,2,3]"#] {
+            assert!(matches!(parse_relay_msg(junk), RelayMsg::Other), "{junk}");
+        }
+        let ev: Event = serde_json::from_value(sealed.clone()).unwrap();
+        let m: serde_json::Value = serde_json::from_str(&event_msg(&ev)).unwrap();
+        assert_eq!(m[0], "EVENT");
+        assert_eq!(m[1]["id"], ev.id.to_hex());
+        assert_eq!(close_msg("s1"), r#"["CLOSE","s1"]"#);
+    }
+
+    #[test]
+    fn relay_urls() {
+        assert_eq!(parse_url("wss://relay.example.com"), Some(("relay.example.com".to_string(), 443)));
+        assert_eq!(parse_url("wss://relay.example.com:7777/path"), Some(("relay.example.com".to_string(), 7777)));
+        for bad in ["", "https://x.com", "wss://", "wss://:1", "wss://x.com:notaport", "wss://u@x.com", "relay.damus.io"] {
+            assert_eq!(parse_url(bad), None, "{bad}");
+        }
+    }
+
+    // Network: cargo test -- --ignored live_relay
+    #[test]
+    #[ignore]
+    fn live_relay_roundtrip() {
+        let id = Identity::generate();
+        let relays: Vec<String> = DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
+        // random titles don't compress, so the sealed doc is over one 30 000 character part
+        let mut rng = 12345u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            format!("{:016x}", rng)
+        };
+        let items: Vec<String> = (0..900)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"y:{i:06}","at":1766300000,"title":"{}{}{}","artist":"{}","duration":201.5,"album":null,"art":null}}"#,
+                    next(),
+                    next(),
+                    next(),
+                    next()
+                )
+            })
+            .collect();
+        let doc = format!(r#"{{"v":1,"set":{{"items":[{}],"gone":[]}}}}"#, items.join(","));
+        let events = seal(&id, "favorites", &doc, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        assert!(events.len() >= 2, "{} parts", events.len());
+        let t = Instant::now();
+        let accepted = publish(&relays, &events);
+        println!("published to {accepted}/{} relays in {:?}", relays.len(), t.elapsed());
+        assert_eq!(accepted, relays.len());
+        let t = Instant::now();
+        let (got, answered) = fetch(&relays, &id);
+        println!("fetched {} events, {answered}/{} relays reached EOSE in {:?}", got.len(), relays.len(), t.elapsed());
+        assert_eq!(answered, relays.len());
+        assert_eq!(open(&id, &got)["favorites"], doc);
     }
 }
