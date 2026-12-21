@@ -589,13 +589,22 @@ impl Library {
     }
 
     pub fn save(&self) {
-        let p = path();
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = self.try_save();
+    }
+
+    /// `save`, saying whether the library reached the disk: sync must not record a state the file doesn't hold.
+    pub fn try_save(&self) -> std::io::Result<()> {
+        self.save_to(&path())
+    }
+
+    fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         // write-then-rename so a crash mid-write never corrupts the library
         let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap()).is_ok() {
-            let _ = std::fs::rename(tmp, p);
-        }
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(tmp, p)
     }
 
     /// What a playlist's tile shows: its own picture, else its first four songs' covers.
@@ -922,6 +931,18 @@ mod tests {
         lib.playlist_ids.insert("A".into(), "x".into());
         lib.rename_playlist("A", "B");
         assert_eq!(lib.playlist_ids, BTreeMap::from([("B".to_owned(), "x".to_owned())]));
+    }
+
+    #[test]
+    fn save_reports_failure() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-lib-{}", new_playlist_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = Library::default();
+        lib.save_to(&dir.join("library.json")).unwrap();
+        assert!(!Library::load_from(&dir.join("library.json")).load_failed);
+        std::fs::write(dir.join("file"), "x").unwrap();
+        assert!(lib.save_to(&dir.join("file").join("library.json")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

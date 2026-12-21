@@ -1339,6 +1339,28 @@ mod tests {
     }
 
     #[test]
+    fn confirm_counts_only_songs() {
+        let mut lib = Library { favorites: (0..3).map(|i| yt(&format!("s{i}"))).collect(), ..Default::default() };
+        lib.playlists.insert("Gym".into(), (0..4).map(|i| yt(&format!("g{i}"))).collect());
+        lib.playlists.insert("Run".into(), (0..12).map(|i| yt(&format!("r{i}"))).collect());
+        let fb = &mut lib.feedback;
+        fb.hidden_artists = (0..40).map(|i| format!("artist {i}")).collect();
+        fb.hidden_genres = (0..40).map(|i| format!("genre {i}")).collect();
+        fb.hidden = (0..40).map(|i| format!("y:h{i}")).collect();
+        fb.unliked = (0..40).map(|i| yt(&format!("u{i}"))).collect();
+        let (mut st, remote) = synced(&mut lib);
+        // 160 feedback removals: no songs leave a list, so no question
+        lib.feedback = Default::default();
+        let Cycle::Done { .. } = cycle(&mut lib, &mut st, &remote, NOW + 10, false) else { panic!("asked about feedback") };
+        // 1 liked song, 1 song of Gym, all 12 of the deleted Run: 14 songs, and Run lost more than half
+        lib.favorites.pop();
+        lib.playlists.get_mut("Gym").unwrap().pop();
+        lib.playlists.remove("Run");
+        lib.feedback.hidden_genres.push("phonk".into());
+        assert!(matches!(cycle(&mut lib, &mut st, &remote, NOW + 20, false), Cycle::Confirm(14)));
+    }
+
+    #[test]
     fn keep_removed_brings_songs_back() {
         let mut lib = Library { favorites: (0..30).map(|i| yt(&format!("s{i}"))).collect(), ..Default::default() };
         lib.playlists.insert("Gym".into(), vec![yt("g")]);

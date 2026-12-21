@@ -169,8 +169,8 @@ enum Msg {
     Home(recommend::Home),
     UpdateChecked(bool, Result<Option<updater::Release>, String>),
     UpdateInstalled(Result<String, String>),
-    /// The synced docs the relays hold (json by doc name), and how many relays answered.
-    SyncFetched(Result<(BTreeMap<String, String>, usize), String>),
+    /// The synced docs the relays hold (json by doc name), and the relays that answered.
+    SyncFetched(Result<(BTreeMap<String, String>, Vec<String>), String>),
     /// How many relays took every doc sent.
     SyncPublished(usize),
 }
@@ -434,8 +434,8 @@ struct App {
     sync_due: Instant,
     /// The library's sync fingerprint, and when it was last checked.
     sync_print: (u64, Instant),
-    /// The relays' docs, kept while asking whether to remove this many songs everywhere.
-    sync_confirm: Option<(BTreeMap<String, String>, usize)>,
+    /// The relays' docs and the relays that answered, kept while asking whether to remove this many songs everywhere.
+    sync_confirm: Option<(BTreeMap<String, String>, Vec<String>, usize)>,
     /// The docs on their way to the relays are the weekly full set.
     sync_full: bool,
 }
@@ -1290,20 +1290,25 @@ impl App {
         });
     }
 
-    /// Merges what the relays hold into the library, saves both, and sends the docs the relays lack.
-    fn sync_run(&mut self, remote: BTreeMap<String, String>, confirmed: bool) {
+    /// Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
+    /// answered: one that didn't may hold a doc from a newer Sonavelt.
+    fn sync_run(&mut self, remote: BTreeMap<String, String>, answered: Vec<String>, confirmed: bool) {
         let Some(st) = self.sync.as_mut().filter(|_| !self.lib.load_failed) else { return };
         let now = unix_now();
         let full = sync::full_due(st, now);
         let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
             sync::Cycle::Confirm(n) => {
-                self.sync_confirm = Some((remote, n));
+                self.sync_confirm = Some((remote, answered, n));
                 self.ctx.request_repaint();
                 return;
             }
             sync::Cycle::Done { publish } => publish,
         };
-        self.lib.save();
+        // the library first: a snapshot ahead of the file would turn the songs the file lacks into removals
+        if let Err(e) = self.lib.try_save() {
+            self.sync_status.error = Some(format!("Couldn't save your library: {e}"));
+            return;
+        }
         // the merge's own changes aren't edits to sync again
         self.sync_print.0 = sync::fingerprint(&self.lib);
         if let Err(e) = st.save() {
@@ -1323,7 +1328,7 @@ impl App {
                 Some((name, json))
             })
             .collect();
-        let (nsec, relays) = (st.nsec.clone(), st.relays.clone());
+        let (nsec, relays) = (st.nsec.clone(), answered);
         self.sync_full = full;
         self.sync_status.running = true;
         self.spawn("sync", move || {
@@ -1335,7 +1340,7 @@ impl App {
 
     /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
     fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
-        let Some((remote, n)) = self.sync_confirm.take() else { return };
+        let Some((remote, answered, n)) = self.sync_confirm.take() else { return };
         let mut remove = None;
         egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
             ui.set_width(400.0);
@@ -1351,14 +1356,14 @@ impl App {
             });
         });
         match remove {
-            Some(true) => self.sync_run(remote, true),
+            Some(true) => self.sync_run(remote, answered, true),
             Some(false) => {
                 if let Some(st) = &self.sync {
                     sync::keep_removed(&mut self.lib, &st.snapshot, unix_now());
                 }
-                self.sync_run(remote, false);
+                self.sync_run(remote, answered, false);
             }
-            None => self.sync_confirm = Some((remote, n)),
+            None => self.sync_confirm = Some((remote, answered, n)),
         }
     }
 
@@ -1728,13 +1733,13 @@ impl App {
                     self.busy.remove("sync");
                     self.sync_status.running = false;
                     match r {
-                        Ok((_, 0)) => {
-                            self.sync_status.answered = 0;
-                            self.sync_status.error = Some("No relay answered".into());
-                        }
                         Ok((remote, answered)) => {
-                            self.sync_status.answered = answered;
-                            self.sync_run(remote, false);
+                            self.sync_status.answered = answered.len();
+                            if answered.is_empty() {
+                                self.sync_status.error = Some("No relay answered".into());
+                            } else {
+                                self.sync_run(remote, answered, false);
+                            }
                         }
                         Err(e) => self.sync_status.error = Some(e),
                     }
@@ -2353,16 +2358,21 @@ impl App {
             if go {
                 let p = std::path::PathBuf::from(path.trim().trim_matches('"'));
                 match Library::restore_from(&p) {
-                    Ok(lib) => {
-                        self.lib = lib;
-                        self.lib.save();
-                        // the backup is older than what was synced: add to the relays' docs, remove nothing
+                    Ok(lib) => 'restore: {
+                        // the backup is older than what was synced: add to the relays' docs, remove nothing. The
+                        // empty snapshot is saved first, so a smaller library is never on disk beside the old one
                         if let Some(st) = &mut self.sync {
-                            st.snapshot = sync::Docs::default();
-                            self.sync_status.error = st.save().err().map(|e| format!("Couldn't save sync state: {e}"));
+                            let old = std::mem::take(&mut st.snapshot);
+                            if let Err(e) = st.save() {
+                                st.snapshot = old;
+                                self.toast(format!("Couldn't save sync state: {e}"));
+                                break 'restore;
+                            }
                             self.sync_confirm = None;
                             self.sync_due = Instant::now();
                         }
+                        self.lib = lib;
+                        self.lib.save();
                         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
                         self.apply_sound();
                         self.toast("Library restored from backup");

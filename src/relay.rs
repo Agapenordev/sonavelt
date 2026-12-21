@@ -314,17 +314,17 @@ fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) 
     (events, eose)
 }
 
-/// Every relay in parallel; the events of all of them, and how many reached the end of their list.
-pub fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, usize) {
+/// Every relay in parallel; the events of all of them, and the relays that reached the end of their list.
+pub fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, Vec<String>) {
     fetch_within(relays, id, RELAY_TIMEOUT)
 }
 
-fn fetch_within(relays: &[String], id: &Identity, timeout: Duration) -> (Vec<Event>, usize) {
+fn fetch_within(relays: &[String], id: &Identity, timeout: Duration) -> (Vec<Event>, Vec<String>) {
     let results: Vec<(Vec<Event>, bool)> = std::thread::scope(|s| {
         let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id, timeout))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
-    let answered = results.iter().filter(|r| r.1).count();
+    let answered = relays.iter().zip(&results).filter(|(_, r)| r.1).map(|(url, _)| url.clone()).collect();
     (results.into_iter().flat_map(|r| r.0).collect(), answered)
 }
 
@@ -577,7 +577,7 @@ mod tests {
     }
 
     /// A relay that misbehaves for `secs`: "silent" takes the connection and says nothing, "trickle" sends a byte every 300 ms,
-    /// "mute" finishes the websocket handshake and then says nothing.
+    /// "mute" finishes the websocket handshake and then says nothing. "empty" is a working relay with nothing stored.
     fn bad_relay(kind: &'static str) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -590,6 +590,12 @@ mod tests {
                     while Instant::now() < end && stream.write_all(b"x").is_ok() {
                         std::thread::sleep(Duration::from_millis(300));
                     }
+                }
+                "empty" => {
+                    let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                    let _ = ws.read();
+                    let _ = ws.send(Message::text(r#"["EOSE","s"]"#));
+                    std::thread::sleep(Duration::from_secs(1));
                 }
                 _ => {
                     let _ws = tungstenite::accept(stream);
@@ -608,7 +614,7 @@ mod tests {
             let relays = vec![bad_relay(kind)];
             let t = Instant::now();
             let (got, answered) = fetch_within(&relays, &id, Duration::from_secs(1));
-            assert_eq!((got.len(), answered), (0, 0), "{kind}");
+            assert_eq!((got.len(), answered.len()), (0, 0), "{kind}");
             assert!(t.elapsed() < Duration::from_millis(2000), "fetch {kind}: {:?}", t.elapsed());
 
             let relays = vec![bad_relay(kind)];
@@ -623,8 +629,18 @@ mod tests {
         let id = fixture_id();
         let relays = vec!["wss://nonexistent.invalid".to_string(), "ws://127.0.0.1:1".to_string(), "wss://".to_string()];
         let t = Instant::now();
-        assert_eq!(fetch_within(&relays, &id, Duration::from_secs(1)).1, 0);
+        assert!(fetch_within(&relays, &id, Duration::from_secs(1)).1.is_empty());
         assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn fetch_names_the_relays_that_answered() {
+        let id = fixture_id();
+        let good = bad_relay("empty");
+        let relays = vec![bad_relay("mute"), good.clone(), "ws://127.0.0.1:1".to_string()];
+        let (got, answered) = fetch_within(&relays, &id, Duration::from_secs(1));
+        assert!(got.is_empty());
+        assert_eq!(answered, [good]);
     }
 
     // Network: cargo test -- --ignored live_relay
@@ -659,8 +675,8 @@ mod tests {
         assert_eq!(accepted, relays.len());
         let t = Instant::now();
         let (got, answered) = fetch(&relays, &id);
-        println!("fetched {} events, {answered}/{} relays reached EOSE in {:?}", got.len(), relays.len(), t.elapsed());
-        assert_eq!(answered, relays.len());
+        println!("fetched {} events, {}/{} relays reached EOSE in {:?}", got.len(), answered.len(), relays.len(), t.elapsed());
+        assert_eq!(answered, relays);
         assert_eq!(open(&id, &got)["favorites"], doc);
     }
 }
