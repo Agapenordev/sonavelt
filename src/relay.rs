@@ -58,7 +58,7 @@ pub fn seal(id: &Identity, name: &str, json: &str, now: u64) -> Vec<Event> {
     slices
         .iter()
         .enumerate()
-        .filter_map(|(i, slice)| {
+        .map(|(i, slice)| {
             let content = nip44::encrypt(id.keys.secret_key(), &pk, format!("S1|{stamp}|{i}|{n}|{slice}"), nip44::Version::V2).ok()?;
             EventBuilder::new(Kind::from(KIND), content)
                 .tag(Tag::identifier(d_tag(id, &part_name(name, i))))
@@ -66,7 +66,8 @@ pub fn seal(id: &Identity, name: &str, json: &str, now: u64) -> Vec<Event> {
                 .finalize(&id.keys)
                 .ok()
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// `(stamp, i, n, slice)` of one decrypted part.
@@ -95,9 +96,14 @@ fn open_doc(id: &Identity, newest: &BTreeMap<String, &Event>, name: &str) -> Opt
     }
     (sha256_hex(b64.as_bytes())[..16] == *stamp).then_some(())?;
     let gz = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    gunzip(&gz, DOC_LIMIT)
+}
+
+/// None when the output is over `limit`, never a truncated document.
+fn gunzip(gz: &[u8], limit: u64) -> Option<String> {
     let mut json = String::new();
-    flate2::read::GzDecoder::new(&gz[..]).take(DOC_LIMIT).read_to_string(&mut json).ok()?;
-    Some(json)
+    flate2::read::GzDecoder::new(gz).take(limit + 1).read_to_string(&mut json).ok()?;
+    (json.len() as u64 <= limit).then_some(json)
 }
 
 pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
@@ -108,7 +114,7 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
         }
         let Some(d) = e.tags.identifier() else { continue };
         let slot = newest.entry(d.to_string()).or_insert(e);
-        if (e.created_at, e.id) > (slot.created_at, slot.id) {
+        if (e.created_at, std::cmp::Reverse(e.id)) > (slot.created_at, std::cmp::Reverse(slot.id)) {
             *slot = e;
         }
     }
@@ -231,12 +237,54 @@ mod tests {
             .finalize(&other.keys)
             .unwrap();
         let mut forged = good[0].clone();
-        forged.created_at = Timestamp::from_secs(400);
-        let note = EventBuilder::new(Kind::TextNote, good[0].content.clone()).custom_created_at(Timestamp::from_secs(500)).finalize(&id.keys).unwrap();
-        let events = [foreign, vec![forged, note]].concat();
+        forged.content.insert(0, 'A');
+        let mut bad_sig = good[0].clone();
+        bad_sig.sig = foreign[0].sig;
+        // right author and d tag, wrong kind: only the kind check can drop it
+        let note = EventBuilder::new(Kind::from(30079), good[0].content.clone())
+            .tag(Tag::identifier(d_tag(&id, "favorites")))
+            .custom_created_at(Timestamp::from_secs(500))
+            .finalize(&id.keys)
+            .unwrap();
+        let events = [foreign, vec![forged, bad_sig, note]].concat();
         assert!(open(&id, &events).is_empty());
         let events = [events, good].concat();
         assert_eq!(open(&id, &events)["favorites"], json);
+    }
+
+    #[test]
+    fn lowest_id_wins_a_tie() {
+        let id = Identity::generate();
+        let (a, b) = (seal(&id, "favorites", &favorites(2), 100), seal(&id, "favorites", &favorites(3), 100));
+        let want = if a[0].id < b[0].id { favorites(2) } else { favorites(3) };
+        assert_eq!(open(&id, &[a[0].clone(), b[0].clone()])["favorites"], want);
+        assert_eq!(open(&id, &[b[0].clone(), a[0].clone()])["favorites"], want);
+    }
+
+    #[test]
+    fn unreadable_plaintext_means_absent() {
+        let id = Identity::generate();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let signed = |plain: &str| {
+            let content = nip44::encrypt(id.keys.secret_key(), &id.keys.public_key(), plain, nip44::Version::V2).unwrap();
+            EventBuilder::new(Kind::from(KIND), content).tag(Tag::identifier(d_tag(&id, "favorites"))).finalize(&id.keys).unwrap()
+        };
+        let not_gzip = b64(b"plain text");
+        let stamp = &sha256_hex(not_gzip.as_bytes())[..16];
+        for plain in
+            ["nonsense".to_string(), format!("S1|{stamp}|0|1|!!!not base64"), format!("S1|{stamp}|0|1|{not_gzip}"), "S1|0000000000000000|0|1|AAAA".to_string()]
+        {
+            assert!(open(&id, &[signed(&plain)]).is_empty(), "{plain}");
+        }
+    }
+
+    #[test]
+    fn oversized_docs_are_absent_not_cut() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"0123456789").unwrap();
+        let gz = gz.finish().unwrap();
+        assert_eq!(gunzip(&gz, 10).as_deref(), Some("0123456789"));
+        assert_eq!(gunzip(&gz, 9), None);
     }
 
     #[test]
