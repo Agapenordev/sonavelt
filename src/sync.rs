@@ -575,7 +575,7 @@ pub fn fingerprint(lib: &Library) -> u64 {
 }
 
 /// What this device keeps to sync: the key, the relays and the last agreed state. Never part of the library or its backups.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncState {
     pub nsec: String,
@@ -584,6 +584,20 @@ pub struct SyncState {
     pub last_sync: u64,
     pub last_full: u64,
     pub unsupported: bool,
+}
+
+// the key must never reach a log through `{:?}`
+impl std::fmt::Debug for SyncState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncState")
+            .field("nsec", &"<redacted>")
+            .field("relays", &self.relays)
+            .field("snapshot", &self.snapshot)
+            .field("last_sync", &self.last_sync)
+            .field("last_full", &self.last_full)
+            .field("unsupported", &self.unsupported)
+            .finish()
+    }
 }
 
 fn state_path() -> std::path::PathBuf {
@@ -596,8 +610,8 @@ impl SyncState {
         Self::load_from(&state_path())
     }
 
-    pub fn save(&self) {
-        self.save_to(&state_path());
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&state_path())
     }
 
     pub fn forget() {
@@ -608,12 +622,12 @@ impl SyncState {
         serde_json::from_slice(&std::fs::read(p).ok()?).ok()
     }
 
-    fn save_to(&self, p: &std::path::Path) {
+    fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        let Ok(data) = serde_json::to_vec_pretty(self) else { return };
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         // write-then-rename, and the key is never readable by others, not even briefly
         let tmp = p.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
@@ -621,11 +635,11 @@ impl SyncState {
         opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        if opts.open(&tmp).and_then(|mut f| f.write_all(&data)).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
-        } else {
+        let done = opts.open(&tmp).and_then(|mut f| f.write_all(&data)).and_then(|_| std::fs::rename(&tmp, p));
+        if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        done
     }
 
     fn forget_at(p: &std::path::Path) {
@@ -661,7 +675,11 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
         match hex {
             Some(v) => {
                 out.push(v);
@@ -687,7 +705,8 @@ pub fn parse_pair(s: &str) -> Result<(String, Vec<String>), String> {
     for part in query.split('&') {
         if let Some(v) = part.strip_prefix("relay=") {
             let url = pct_decode(v).trim().to_string();
-            if url.starts_with("wss://") && url.len() > "wss://".len() && !relays.contains(&url) {
+            let clean = url.len() <= 256 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+            if relays.len() < 8 && clean && url.starts_with("wss://") && url.len() > "wss://".len() && !relays.contains(&url) {
                 relays.push(url);
             }
         }
@@ -1125,6 +1144,21 @@ mod tests {
     }
 
     #[test]
+    fn pasted_relays_are_capped_and_cleaned() {
+        let n = crate::relay::Identity::generate().nsec();
+        let mut q = String::new();
+        for i in 0..12 {
+            q.push_str(&format!("&relay=wss%3A%2F%2Fr{i}.example"));
+        }
+        q.push_str(&format!("&relay=wss%3A%2F%2F{}", "a".repeat(300)));
+        let (_, r) = parse_pair(&format!("{n}?{q}")).unwrap();
+        assert_eq!(r.len(), 8);
+        let (_, r) = parse_pair(&format!("{n}?relay=wss%3A%2F%2Fa%20b&relay=wss%3A%2F%2Fa%0Ab&relay=wss%3A%2F%2F{}", "a".repeat(300))).unwrap();
+        assert_eq!(r, crate::relay::DEFAULT_RELAYS.to_vec());
+        assert_eq!(pct_decode("%+1%41"), "%+1A");
+    }
+
+    #[test]
     fn bad_pair_text_errors() {
         for bad in ["hello", "", "sonavelt-sync:", "sonavelt-sync:nsec1abc?relay=wss%3A%2F%2Fa", "%", "é?relay=%zz"] {
             assert!(parse_pair(bad).is_err(), "{bad}");
@@ -1137,7 +1171,7 @@ mod tests {
         assert_eq!(SyncState::load_from(&p), None);
         let mut s = state();
         s.last_sync = 7;
-        s.save_to(&p);
+        s.save_to(&p).unwrap();
         assert_eq!(SyncState::load_from(&p), Some(s));
         std::fs::write(&p, "not json").unwrap();
         assert_eq!(SyncState::load_from(&p), None);
@@ -1145,13 +1179,27 @@ mod tests {
         assert!(!p.exists());
     }
 
+    #[test]
+    fn debug_hides_the_key() {
+        let s = state();
+        assert!(!format!("{s:?}").contains(&s.nsec));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_errors() {
+        let d = temp_dir("err");
+        std::fs::write(d.join("file"), "x").unwrap();
+        assert!(state().save_to(&d.join("file").join("sync.json")).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn state_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let p = temp_dir("mode").join("sync.json");
-        state().save_to(&p);
-        state().save_to(&p);
+        state().save_to(&p).unwrap();
+        state().save_to(&p).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
@@ -1159,7 +1207,7 @@ mod tests {
     fn library_json_has_no_key() {
         let dir = temp_dir("lib");
         let s = state();
-        s.save_to(&dir.join("sync.json"));
+        s.save_to(&dir.join("sync.json")).unwrap();
         use nostr::nips::nip19::FromBech32;
         let hex = nostr::key::SecretKey::from_bech32(&s.nsec).unwrap().to_secret_hex();
         let lib = Library::default();
