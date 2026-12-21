@@ -574,6 +574,130 @@ pub fn fingerprint(lib: &Library) -> u64 {
     h.finish()
 }
 
+/// What this device keeps to sync: the key, the relays and the last agreed state. Never part of the library or its backups.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncState {
+    pub nsec: String,
+    pub relays: Vec<String>,
+    pub snapshot: Docs,
+    pub last_sync: u64,
+    pub last_full: u64,
+    pub unsupported: bool,
+}
+
+fn state_path() -> std::path::PathBuf {
+    dirs::config_dir().unwrap_or_default().join("sonavelt").join("sync.json")
+}
+
+impl SyncState {
+    /// `None` when there is no state file (sync is off) or it can't be read.
+    pub fn load() -> Option<Self> {
+        Self::load_from(&state_path())
+    }
+
+    pub fn save(&self) {
+        self.save_to(&state_path());
+    }
+
+    pub fn forget() {
+        Self::forget_at(&state_path());
+    }
+
+    fn load_from(p: &std::path::Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+    }
+
+    fn save_to(&self, p: &std::path::Path) {
+        use std::io::Write;
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(data) = serde_json::to_vec_pretty(self) else { return };
+        // write-then-rename, and the key is never readable by others, not even briefly
+        let tmp = p.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        if opts.open(&tmp).and_then(|mut f| f.write_all(&data)).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn forget_at(p: &std::path::Path) {
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// The link another device pastes to join: `sonavelt-sync:<nsec>?relay=<url>&relay=<url>`.
+    pub fn pair_uri(&self) -> String {
+        let mut s = format!("sonavelt-sync:{}", self.nsec);
+        for (i, r) in self.relays.iter().enumerate() {
+            s.push(if i == 0 { '?' } else { '&' });
+            s.push_str("relay=");
+            s.push_str(&pct_encode(r));
+        }
+        s
+    }
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, ':' | '/' | '?' | '&' | '=' | '#' | '%' | ' ') {
+            out.push_str(&format!("%{:02X}", c as u8));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A pairing link or a bare `nsec1...` into the key and the relays to use (the defaults when none are given).
+pub fn parse_pair(s: &str) -> Result<(String, Vec<String>), String> {
+    let s = s.trim();
+    let rest = s.strip_prefix("sonavelt-sync:").unwrap_or(s);
+    let (key, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let nsec = key.trim();
+    crate::relay::Identity::from_nsec(nsec).map_err(|_| "That isn't a Sonavelt sync link".to_string())?;
+    let mut relays: Vec<String> = Vec::new();
+    for part in query.split('&') {
+        if let Some(v) = part.strip_prefix("relay=") {
+            let url = pct_decode(v).trim().to_string();
+            if url.starts_with("wss://") && url.len() > "wss://".len() && !relays.contains(&url) {
+                relays.push(url);
+            }
+        }
+    }
+    if relays.is_empty() {
+        relays = crate::relay::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
+    }
+    Ok((nsec.to_string(), relays))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,6 +1081,92 @@ mod tests {
                 let got: serde_json::Value = serde_json::from_str(&merged.doc_json(name, now).unwrap()).unwrap();
                 assert_eq!(&got, want, "{} {name}", case["name"]);
             }
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sonavelt-sync-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn state() -> SyncState {
+        SyncState {
+            nsec: crate::relay::Identity::generate().nsec(),
+            relays: vec!["wss://a.example/x?y=1".into(), "wss://b.example".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pair_uri_roundtrip() {
+        let s = state();
+        let uri = s.pair_uri();
+        assert!(uri.starts_with("sonavelt-sync:nsec1"));
+        assert!(!uri[14..].contains("wss://"));
+        assert_eq!(parse_pair(&format!("  {uri}\n")), Ok((s.nsec, s.relays)));
+    }
+
+    #[test]
+    fn bare_nsec_gets_default_relays() {
+        let n = crate::relay::Identity::generate().nsec();
+        let (k, r) = parse_pair(&format!(" {n} ")).unwrap();
+        assert_eq!(k, n);
+        assert_eq!(r, crate::relay::DEFAULT_RELAYS.to_vec());
+    }
+
+    #[test]
+    fn pair_keeps_only_wss_relays() {
+        let n = crate::relay::Identity::generate().nsec();
+        let (_, r) = parse_pair(&format!("sonavelt-sync:{n}?relay=ws%3A%2F%2Fa&relay=https%3A%2F%2Fb&relay=wss%3A%2F%2Fok.example")).unwrap();
+        assert_eq!(r, vec!["wss://ok.example".to_string()]);
+        let (_, r) = parse_pair(&format!("sonavelt-sync:{n}?relay=ws%3A%2F%2Fa")).unwrap();
+        assert_eq!(r, crate::relay::DEFAULT_RELAYS.to_vec());
+    }
+
+    #[test]
+    fn bad_pair_text_errors() {
+        for bad in ["hello", "", "sonavelt-sync:", "sonavelt-sync:nsec1abc?relay=wss%3A%2F%2Fa", "%", "é?relay=%zz"] {
+            assert!(parse_pair(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn state_saves_loads_and_forgets() {
+        let p = temp_dir("state").join("sync.json");
+        assert_eq!(SyncState::load_from(&p), None);
+        let mut s = state();
+        s.last_sync = 7;
+        s.save_to(&p);
+        assert_eq!(SyncState::load_from(&p), Some(s));
+        std::fs::write(&p, "not json").unwrap();
+        assert_eq!(SyncState::load_from(&p), None);
+        SyncState::forget_at(&p);
+        assert!(!p.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp_dir("mode").join("sync.json");
+        state().save_to(&p);
+        state().save_to(&p);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn library_json_has_no_key() {
+        let dir = temp_dir("lib");
+        let s = state();
+        s.save_to(&dir.join("sync.json"));
+        use nostr::nips::nip19::FromBech32;
+        let hex = nostr::key::SecretKey::from_bech32(&s.nsec).unwrap().to_secret_hex();
+        let lib = Library::default();
+        let backup = dir.join("backup.json");
+        lib.backup_to(&backup).unwrap();
+        for text in [serde_json::to_string(&lib).unwrap(), std::fs::read_to_string(&backup).unwrap()] {
+            assert!(!text.contains("nsec") && !text.contains(&s.nsec) && !text.contains(&hex));
         }
     }
 }
