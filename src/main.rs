@@ -1368,15 +1368,20 @@ impl App {
         Ok(())
     }
 
-    /// Forgets the key and the relays; the library stays as it is.
-    fn sync_stop(&mut self) {
-        sync::SyncState::forget();
+    /// Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
+    /// since it would come back at the next launch.
+    fn sync_stop(&mut self) -> bool {
+        if let Err(e) = sync::SyncState::forget() {
+            self.sync_status.error = Some(format!("Couldn't turn off sync: {e}"));
+            return false;
+        }
         self.sync = None;
         self.sync_confirm = None;
         self.sync_status = SyncStatus::default();
         self.sync_pair = false;
         self.sync_relays = None;
         self.sync_relays_note = None;
+        true
     }
 
     /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
@@ -6531,7 +6536,7 @@ impl App {
                 qr(ui, uri, 200.0);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Copy key").clicked() {
+                    if ui.button("Copy link").clicked() {
                         ui.ctx().copy_text(uri.clone());
                         copied = true;
                     }
@@ -6571,8 +6576,7 @@ impl App {
         if save {
             self.sync_save_relays();
         }
-        if off {
-            self.sync_stop();
+        if off && self.sync_stop() {
             self.toast("Sync is off");
         }
     }
@@ -6626,7 +6630,7 @@ fn sync_line(status: &SyncStatus, st: &sync::SyncState, asking: bool, now: u64) 
     line
 }
 
-/// A QR code of `text` in light modules on the dark page, about `size` points square with a 4-module quiet zone.
+/// A QR code of `text`, dark modules on a light tile, about `size` points square with a 4-module quiet zone.
 fn qr(ui: &mut Ui, text: &str, size: f32) {
     let Ok(code) = qrcode::QrCode::new(text) else { return };
     let n = code.width();
@@ -6636,8 +6640,8 @@ fn qr(ui: &mut Ui, text: &str, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(m * (n + 8) as f32), Sense::hover());
     let min = pos2((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
     let p = ui.painter();
-    // the page's own ink under the code: the moving background behind it would confuse a camera
-    p.rect_filled(Rect::from_min_size(min, r.size()), 8, INK);
+    // standard polarity: many phone scanners can't read a light-on-dark code
+    p.rect_filled(Rect::from_min_size(min, r.size()), 8, TEXT);
     let colors = code.to_colors();
     for (y, line) in colors.chunks(n).enumerate() {
         // one rect per run of dark modules, so no seams show between them
@@ -6652,7 +6656,7 @@ fn qr(ui: &mut Ui, text: &str, size: f32) {
                 x += 1;
             }
             let at = min + vec2((start + 4) as f32 * m, (y + 4) as f32 * m);
-            p.rect_filled(Rect::from_min_size(at, vec2((x - start) as f32 * m, m)), 0, TEXT);
+            p.rect_filled(Rect::from_min_size(at, vec2((x - start) as f32 * m, m)), 0, INK);
         }
     }
 }

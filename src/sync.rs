@@ -688,8 +688,8 @@ impl SyncState {
         self.save_to(&state_path())
     }
 
-    pub fn forget() {
-        Self::forget_at(&state_path());
+    pub fn forget() -> std::io::Result<()> {
+        Self::forget_at(&state_path())
     }
 
     fn load_from(p: &std::path::Path) -> Option<Self> {
@@ -716,8 +716,12 @@ impl SyncState {
         done
     }
 
-    fn forget_at(p: &std::path::Path) {
-        let _ = std::fs::remove_file(p);
+    /// A missing file is fine: sync is off either way.
+    fn forget_at(p: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// The link another device pastes to join: `sonavelt-sync:<nsec>?relay=<url>&relay=<url>`.
@@ -1270,8 +1274,14 @@ mod tests {
         assert_eq!(SyncState::load_from(&p), Some(s));
         std::fs::write(&p, "not json").unwrap();
         assert_eq!(SyncState::load_from(&p), None);
-        SyncState::forget_at(&p);
+        SyncState::forget_at(&p).unwrap();
         assert!(!p.exists());
+        // already gone is not an error
+        SyncState::forget_at(&p).unwrap();
+        // a path that is a folder can't be removed as a file
+        let dir = temp_dir("state-dir").join("sync.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(SyncState::forget_at(&dir).is_err());
     }
 
     #[test]
