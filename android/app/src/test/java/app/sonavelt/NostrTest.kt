@@ -27,9 +27,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Ignore
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.Base64
+import java.util.zip.Deflater
 import java.util.zip.GZIPOutputStream
+import kotlin.concurrent.thread
 
 class NostrTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -342,6 +348,112 @@ class NostrTest {
         assertTrue(events.size > 1)
         assertEquals(1, Nostr.publishWithin(listOf(goodRelay(emptyList()), goodRelay(emptyList(), accept = false), muteRelay()), events, 1000, plain = true))
         assertEquals(0, Nostr.publishWithin(listOf(goodRelay(emptyList())), emptyList(), 1000, plain = true))
+    }
+
+    private val rawServers = mutableListOf<ServerSocket>()
+    private val offered = mutableListOf<String>()
+
+    @After fun stopRawServers() = rawServers.forEach { runCatching { it.close() } }
+
+    /** A relay on a raw socket: answers the upgrade (plus `extra` header lines), notes any extension offered, then runs `script`. */
+    private fun rawRelay(extra: String = "", script: (DataInputStream, OutputStream) -> Unit): String {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).also { rawServers += it }
+        thread(isDaemon = true) {
+            runCatching {
+                server.accept().use { socket ->
+                    val input = DataInputStream(socket.getInputStream())
+                    val out = socket.getOutputStream()
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                    val lines = head.lines()
+                    synchronized(offered) { offered += lines.filter { it.startsWith("Sec-WebSocket-Extensions", ignoreCase = true) } }
+                    val key = lines.first { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }.substringAfter(':').trim()
+                    out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${Nostr.acceptFor(key)}\r\n$extra\r\n".toByteArray())
+                    out.flush()
+                    script(input, out)
+                    Thread.sleep(3000)
+                }
+            }
+        }
+        return "ws://127.0.0.1:${server.localPort}"
+    }
+
+    /** An unmasked server frame; `length` can claim more than is sent. */
+    private fun frame(opcode: Int, payload: ByteArray, fin: Boolean = true, rsv1: Boolean = false, length: Long = payload.size.toLong()): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write((if (fin) 0x80 else 0) or (if (rsv1) 0x40 else 0) or opcode)
+        when {
+            length < 126 -> out.write(length.toInt())
+            length <= 0xffff -> { out.write(126); out.write((length shr 8).toInt()); out.write(length.toInt()) }
+            else -> { out.write(127); for (i in 7 downTo 0) out.write((length shr (8 * i)).toInt()) }
+        }
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    private fun text(s: String) = frame(0x1, s.toByteArray())
+
+    /** One masked client frame: opcode and unmasked payload. */
+    private fun clientFrame(input: DataInputStream): Pair<Int, ByteArray> {
+        val b0 = input.read()
+        val b1 = input.read()
+        assertTrue("client frames are masked", b1 and 0x80 != 0)
+        val len = when (val l = b1 and 0x7f) { 126 -> input.readUnsignedShort().toLong(); 127 -> input.readLong(); else -> l.toLong() }
+        val mask = ByteArray(4).also(input::readFully)
+        val payload = ByteArray(len.toInt()).also(input::readFully)
+        return (b0 and 0x0f) to ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+    }
+
+    private val eose = """["EOSE","sonavelt"]"""
+
+    /** Reads the REQ, then sends `frames`, then EOSE. */
+    private fun scripted(vararg frames: ByteArray, extra: String = "") = rawRelay(extra) { input, out ->
+        assertEquals(0x1, clientFrame(input).first)
+        frames.forEach(out::write)
+        out.write(text(eose))
+        out.flush()
+    }
+
+    @Test fun compressedMessagesAreRefused() {
+        val id = fixtureId()
+        // 64 MiB of zeros deflate to about 64 KB: inflating them is what a hostile relay would want
+        val deflater = Deflater(Deflater.BEST_COMPRESSION, true)
+        deflater.setInput(ByteArray(64 shl 20))
+        deflater.finish()
+        val bomb = ByteArrayOutputStream().also { out -> val buf = ByteArray(65_536); while (!deflater.finished()) out.write(buf, 0, deflater.deflate(buf)) }.toByteArray()
+        val negotiated = scripted(frame(0x1, bomb, rsv1 = true), extra = "Sec-WebSocket-Extensions: permessage-deflate\r\n")
+        val unasked = scripted(frame(0x1, bomb, rsv1 = true))
+        val t = System.nanoTime()
+        assertEquals(0 to 0, Nostr.fetchWithin(listOf(negotiated, unasked), id, 5000, plain = true).let { it.first.size to it.second.size })
+        assertTrue("${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
+        assertEquals(emptyList<String>(), synchronized(offered) { offered.toList() })
+    }
+
+    @Test fun oversizedMessagesAreRefused() {
+        val id = fixtureId()
+        val claimsAGigabyte = scripted(frame(0x1, ByteArray(0), length = 1L shl 30))
+        val half = ByteArray(600_000) { 'x'.code.toByte() }
+        val fragmented = scripted(frame(0x1, half, fin = false), frame(0x0, half))
+        val notice = """["NOTICE","${"x".repeat((1 shl 20) - 13)}"]"""
+        assertEquals(1 shl 20, notice.length)
+        val atTheLimit = scripted(text(notice))
+        val t = System.nanoTime()
+        val (_, answered) = Nostr.fetchWithin(listOf(claimsAGigabyte, fragmented, atTheLimit), id, 5000, plain = true)
+        assertEquals(listOf(atTheLimit), answered)
+        assertTrue("${(System.nanoTime() - t) / 1_000_000} ms", System.nanoTime() - t < 2_000_000_000)
+    }
+
+    @Test fun pingsAreAnswered() {
+        val id = fixtureId()
+        val relay = rawRelay { input, out ->
+            assertEquals(0x1, clientFrame(input).first)
+            out.write(frame(0x9, "hi".toByteArray()))
+            out.flush()
+            val (op, payload) = clientFrame(input)
+            if (op == 0xA && String(payload) == "hi") out.write(text(eose))
+            out.flush()
+        }
+        assertEquals(listOf(relay), Nostr.fetchWithin(listOf(relay), id, 2000, plain = true).second)
     }
 
     // Network: ./gradlew testDebugUnitTest --tests app.sonavelt.NostrTest.liveRelayRoundtrip, after removing @Ignore

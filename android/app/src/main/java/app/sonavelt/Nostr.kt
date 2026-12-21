@@ -12,12 +12,11 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
-import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
+import okio.Buffer
+import okio.buffer
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -26,6 +25,8 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicReferenceArray
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import javax.crypto.Mac
@@ -416,74 +417,147 @@ object Nostr {
         return url
     }
 
-    private val http by lazy {
-        // the default allows 5 open sockets per host; relays sharing one shouldn't queue behind each other's deadline
-        OkHttpClient.Builder().dispatcher(Dispatcher().apply { maxRequestsPerHost = 16 }).build()
+    private const val MAX_MESSAGE = 1L shl 20
+
+    /** The websocket handshake's accept value for `key` (RFC 6455). */
+    internal fun acceptFor(key: String): String =
+        Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".toByteArray()))
+
+    /**
+     * A websocket on OkHttp's upgraded socket. OkHttp's own client offers permessage-deflate and inflates without a size limit,
+     * so we frame ourselves: no extension, and like the desktop no message over 1 MiB is read.
+     */
+    private class Ws(private val socket: okio.Socket) {
+        private val source = socket.source.buffer()
+        private val sink = socket.sink.buffer()
+
+        private fun frame(opcode: Int, payload: ByteArray) {
+            sink.writeByte(0x80 or opcode)
+            val n = payload.size
+            when {
+                n < 126 -> sink.writeByte(0x80 or n)
+                n <= 0xffff -> sink.writeByte(0x80 or 126).writeShort(n)
+                else -> sink.writeByte(0x80 or 127).writeLong(n.toLong())
+            }
+            // clients must mask every frame
+            val mask = ByteArray(4).also(random::nextBytes)
+            sink.write(mask).write(ByteArray(n) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }).flush()
+        }
+
+        fun send(text: String) = runCatching { frame(0x1, text.toByteArray()) }.isSuccess
+
+        /** The next text message; null when the relay closes, breaks the protocol, or sends a message over MAX_MESSAGE. */
+        fun next(): String? = try {
+            read()
+        } catch (e: Exception) {
+            null
+        }
+
+        private fun read(): String? {
+            val message = Buffer()
+            var opcode = -1
+            while (true) {
+                val b0 = source.readByte().toInt()
+                val b1 = source.readByte().toInt()
+                // RSV bits mean an extension we never offered; a masked frame isn't from a server
+                if (b0 and 0x70 != 0 || b1 and 0x80 != 0) return null
+                val op = b0 and 0x0f
+                val len = when (val l = b1 and 0x7f) {
+                    126 -> source.readShort().toLong() and 0xffff
+                    127 -> source.readLong()
+                    else -> l.toLong()
+                }
+                if (op >= 8) {
+                    if (b0 and 0x80 == 0 || len > 125) return null
+                    val payload = source.readByteArray(len)
+                    when (op) {
+                        0x8 -> return null
+                        0x9 -> frame(0xA, payload)
+                        0xA -> {}
+                        else -> return null
+                    }
+                    continue
+                }
+                if ((op == 0) != (opcode >= 0) || op !in 0..2 || len < 0 || message.size + len > MAX_MESSAGE) return null
+                if (opcode < 0) opcode = op
+                source.readFully(message, len)
+                if (b0 and 0x80 != 0) {
+                    if (opcode == 0x1) return utf8(message.readByteArray())
+                    message.clear()
+                    opcode = -1
+                }
+            }
+        }
+
+        fun close() {
+            runCatching { frame(0x8, byteArrayOf(0x03, 0xe8.toByte())) }
+            socket.cancel()
+        }
     }
+
+    private val http by lazy { OkHttpClient.Builder().protocols(listOf(Protocol.HTTP_1_1)).build() }
 
     private fun clientWithin(timeoutMs: Long) = http.newBuilder()
         .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS).readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS).callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
 
     /**
-     * One websocket to `url`, closed by `timeoutMs` at the latest. `onText` runs under a lock and returns true when the
-     * exchange is over; `finish` reads the result under the same lock, so a late frame can't change it, and says whether
-     * the relay answered, in which case `bye` is sent before a clean close.
+     * Opens a websocket to `url` and runs `talk` on it. A watchdog cancels the call and the socket at `timeoutMs`, so no
+     * read or write, however slowly the relay trickles bytes, outlives it.
      */
-    private fun <T> exchange(
-        client: OkHttpClient, url: String, plain: Boolean, timeoutMs: Long, first: () -> List<String>,
-        onText: (String) -> Boolean, finish: () -> Pair<T, Boolean>, failed: T, bye: List<String> = emptyList(),
-    ): T {
-        val request = relayUrl(url, plain)?.let { runCatching { Request.Builder().url(it).build() }.getOrNull() } ?: return failed
-        val lock = Any()
-        var over = false
-        val done = CountDownLatch(1)
-        val ws = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (!first().all(webSocket::send)) done.countDown()
+    private fun <T> withRelay(client: OkHttpClient, url: String, plain: Boolean, timeoutMs: Long, failed: T, talk: (Ws) -> T): T {
+        val target = relayUrl(url, plain) ?: return failed
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val key = Base64.getEncoder().encodeToString(ByteArray(16).also(random::nextBytes))
+        val request = runCatching {
+            Request.Builder().url(target).header("Connection", "Upgrade").header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Key", key).header("Sec-WebSocket-Version", "13").build()
+        }.getOrNull() ?: return failed
+        val call = client.newCall(request)
+        val socket = AtomicReference<okio.Socket?>()
+        val stop = CountDownLatch(1)
+        thread(isDaemon = true) {
+            if (!stop.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                call.cancel()
+                socket.get()?.cancel()
             }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                synchronized(lock) {
-                    if (!over && onText(text)) {
-                        over = true
-                        done.countDown()
-                    }
-                }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = done.countDown()
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = done.countDown()
-        })
-        done.await(timeoutMs, TimeUnit.MILLISECONDS)
-        val (result, clean) = synchronized(lock) {
-            over = true
-            finish()
         }
-        if (clean) {
-            bye.forEach(ws::send)
-            ws.close(1000, null)
-        } else {
-            ws.cancel()
+        return try {
+            val response = call.execute()
+            val s = response.socket ?: return failed.also { response.close() }
+            socket.set(s)
+            val upgraded = response.code == 101 && response.header("Upgrade").equals("websocket", ignoreCase = true) &&
+                response.header("Sec-WebSocket-Accept") == acceptFor(key) && response.header("Sec-WebSocket-Extensions") == null
+            if (!upgraded || System.nanoTime() >= deadline) failed else talk(Ws(s))
+        } catch (e: Exception) {
+            failed
+        } finally {
+            stop.countDown()
+            socket.get()?.cancel()
         }
-        return result
     }
 
     private fun fetchOne(client: OkHttpClient, url: String, id: Identity, timeoutMs: Long, plain: Boolean): Pair<List<Event>, Boolean> {
         val sub = "sonavelt"
         val events = mutableListOf<Event>()
-        var (bytes, eose) = 0L to false
-        val got = exchange(client, url, plain, timeoutMs, { listOf(reqMsg(sub, id)) }, { text ->
-            bytes += text.length
-            when (val m = parseRelayMsg(text)) {
-                is RelayMsg.Ev -> events += m.event
-                RelayMsg.Eose -> eose = true
-                else -> {}
+        var eose = false
+        withRelay(client, url, plain, timeoutMs, Unit) { ws ->
+            if (!ws.send(reqMsg(sub, id))) return@withRelay
+            var bytes = 0L
+            while (true) {
+                val text = ws.next() ?: break
+                bytes += text.length
+                when (val m = parseRelayMsg(text)) {
+                    is RelayMsg.Ev -> events += m.event
+                    RelayMsg.Eose -> eose = true
+                    else -> {}
+                }
+                if (eose || events.size >= MAX_EVENTS || bytes >= MAX_BYTES) break
             }
-            eose || events.size >= MAX_EVENTS || bytes >= MAX_BYTES
-        }, { (events.toList() to eose) to eose }, emptyList<Event>() to false, listOf(closeMsg(sub)))
-        return got
+            ws.send(closeMsg(sub))
+            ws.close()
+        }
+        return events to eose
     }
 
     /** Every relay in parallel; the events of all of them, and the relays that reached the end of their list. */
@@ -491,19 +565,22 @@ object Nostr {
 
     internal fun fetchWithin(relays: List<String>, id: Identity, timeoutMs: Long, plain: Boolean = false): Pair<List<Event>, List<String>> = runCatching {
         val client = clientWithin(timeoutMs)
-        val results = parallel(relays, emptyList<Event>() to false) { fetchOne(client, it, id, timeoutMs, plain) }
+        val results = parallel(relays, emptyList<Event>() to false, timeoutMs) { fetchOne(client, it, id, timeoutMs, plain) }
         results.flatMap { it.first } to relays.filterIndexed { i, _ -> results[i].second }
     }.getOrDefault(emptyList<Event>() to emptyList())
 
-    private fun publishOne(client: OkHttpClient, url: String, events: List<Event>, timeoutMs: Long, plain: Boolean): Boolean {
-        val pending = events.map { it.id }.toMutableSet()
-        var all = true
-        return exchange(client, url, plain, timeoutMs, { events.map(::eventMsg) }, { text ->
-            val m = parseRelayMsg(text)
-            if (m is RelayMsg.Ok && pending.remove(m.id)) all = all && m.accepted
-            pending.isEmpty()
-        }, { (pending.isEmpty() && all).let { it to it } }, false)
-    }
+    private fun publishOne(client: OkHttpClient, url: String, events: List<Event>, timeoutMs: Long, plain: Boolean): Boolean =
+        withRelay(client, url, plain, timeoutMs, false) { ws ->
+            val pending = events.map { it.id }.toMutableSet()
+            if (!events.all { ws.send(eventMsg(it)) }) return@withRelay false
+            var all = true
+            while (pending.isNotEmpty()) {
+                val m = parseRelayMsg(ws.next() ?: return@withRelay false)
+                if (m is RelayMsg.Ok && pending.remove(m.id)) all = all && m.accepted
+            }
+            ws.close()
+            all
+        }
 
     /** How many relays took every event. */
     fun publish(relays: List<String>, events: List<Event>): Int = publishWithin(relays, events, RELAY_TIMEOUT_MS)
@@ -511,12 +588,16 @@ object Nostr {
     internal fun publishWithin(relays: List<String>, events: List<Event>, timeoutMs: Long, plain: Boolean = false): Int = runCatching {
         if (events.isEmpty()) return 0
         val client = clientWithin(timeoutMs)
-        parallel(relays, false) { publishOne(client, it, events, timeoutMs, plain) }.count { it }
+        parallel(relays, false, timeoutMs) { publishOne(client, it, events, timeoutMs, plain) }.count { it }
     }.getOrDefault(0)
 
-    private fun <T> parallel(items: List<String>, failed: T, work: (String) -> T): List<T> {
-        val out = MutableList(items.size) { failed }
-        items.mapIndexed { i, item -> thread(isDaemon = true) { out[i] = runCatching { work(item) }.getOrDefault(failed) } }.forEach { it.join() }
-        return out
+    /** `work` for every item on its own thread; one still running shortly after the deadline (a hung DNS lookup) counts as `failed`. */
+    private fun <T> parallel(items: List<String>, failed: T, timeoutMs: Long, work: (String) -> T): List<T> {
+        val out = AtomicReferenceArray<Any?>(items.size)
+        val threads = items.mapIndexed { i, item -> thread(isDaemon = true) { out.set(i, runCatching { work(item) }.getOrDefault(failed)) } }
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs + 250)
+        threads.forEach { it.join(maxOf(1, TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime()))) }
+        @Suppress("UNCHECKED_CAST")
+        return List(items.size) { (out.get(it) ?: failed) as T }
     }
 }
