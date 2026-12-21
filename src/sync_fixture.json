@@ -1,6 +1,7 @@
 {
   "secret_key": "5c0f1e4a9b3d7f2e8c6a1b0d4e9f3a7c2b8d6e1f0a5c9b3e7d2f4a8c1e6b0d9f",
   "now": 1766400000,
+  "relay": {"d": {"favorites": "aaa4479e8de682c29ffa71f6f36dedf9", "playlists": "83a1b94995cdcfbb1311475e10841b83", "playlist:0123456789abcdef": "b3711dc81fd6debfa3fd60f9dd156f22"}, "sealed": {"name": "favorites", "doc": "{\"v\":1,\"set\":{\"items\":[{\"id\":\"y:000000\",\"at\":1766300000,\"title\":\"Song number 0\",\"artist\":\"Band 0\",\"duration\":201.5,\"album\":null,\"art\":null},{\"id\":\"y:000001\",\"at\":1766300000,\"title\":\"Song number 1\",\"artist\":\"Band 1\",\"duration\":201.5,\"album\":null,\"art\":null}],\"gone\":[]}}", "event": {"id":"4e3eb3a744df3e1b5dfc5ec7148f449bae32bf75dbbe3b5014bdd406ce6448e4","pubkey":"e19cfc5dfd1d44dbffc72b4f4be9f204c5a1af2fbd9b5831f660c06244d5d4d0","created_at":1766400000,"kind":30078,"tags":[["d","aaa4479e8de682c29ffa71f6f36dedf9"]],"content":"AkvJwaha5BoonyK0l5lkhdbAX18znk+TDZKaJV1CCZvLsJ78cZvbSAZB0/H1ub3oxkiqpcYgNhe9faCcepoQSyktJ4xum3J6TlCaHdyCyT8PBeQnJuQmiHE8lMBdAJWDJop4KTmgz0ZiZi5IKwGmL43wXlBVa6p/0fP2F63zpBvjffHnNmBe/tK8tbtGZO1KXv+G49xbjMsuOCdeTBzKRzzHa/W5fk80ZsPs128GmzdcicYHe9WLBb+zO7R8lfY0TcMzt4Yi+8JCq6bjJqz2VbhGG+Q6WEABevpfMkmU8g0rm/v7uIyAVbMPzIbg8Sp1sf7B9GiVB3onRbTLhIYTaSRnKLwK902LM7nOugYaxnk3kl3vVFOaDJOYpuP0lNFz45Q5s7z/oQZ7OWV7rfL040zwHZkrvGsyL1NqrUUfQZPj2Gc=","sig":"d7627315145fe45f0385eed7e905c0c50c93c8e561be1ce13c51631a57196fbf2d04a093f0e1e71c51084245460daa2e275d0dd46f96663592ac060fa49399d2"}}},
   "merge": [
     {
       "name": "same_name_lists_fold",
@@ -43,6 +44,33 @@
       },
       "expected": {
         "favorites": {"v":1,"set":{"items":[{"id":"y:a","at":1766300007,"title":"Ay","artist":"Band","duration":201.5,"album":null,"art":null},{"id":"y:b","at":1766300002,"title":"Song (Official video)","artist":"Band","duration":180.0,"album":null,"art":null}],"gone":[]}}
+      }
+    },
+    {
+      "name": "list_entry_tie_larger_name_wins",
+      "local": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300004,"name":"Gym","pinned":false,"cover":null}],"gone":[]}}
+      },
+      "remote": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300004,"name":"Run","pinned":false,"cover":null}],"gone":[]}}
+      },
+      "expected": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300004,"name":"Run","pinned":false,"cover":null}],"gone":[]}}
+      }
+    },
+    {
+      "name": "equal_order_at_greater_order_goes_first",
+      "local": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:1","y:2"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "remote": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:2","y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
+      },
+      "expected": {
+        "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
+        "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:2","y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
       }
     }
   ]

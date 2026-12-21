@@ -11,6 +11,7 @@ mod logo;
 mod mpris;
 mod picker;
 mod recommend;
+mod relay;
 mod sources;
 mod sync;
 mod theme;
