@@ -220,20 +220,45 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
-fn dial(url: &str, deadline: Instant) -> Option<(Socket, TcpStream)> {
+/// Dropping it tells the watchdog the relay is done.
+struct Watchdog(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+fn left(deadline: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())
+}
+
+/// The first addresses of a host, looked up on a thread we may abandon: the resolver has no timeout of its own.
+fn resolve(host: String, port: u16, deadline: Instant) -> Option<Vec<std::net::SocketAddr>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send((host.as_str(), port).to_socket_addrs().map(|a| a.take(4).collect::<Vec<_>>()));
+    });
+    rx.recv_timeout(left(deadline)?).ok()?.ok()
+}
+
+/// Connects and handshakes. A watchdog closes the socket at the deadline, so no read or write, however slow the relay
+/// trickles bytes, outlives it.
+fn dial(url: &str, deadline: Instant) -> Option<(Socket, Watchdog)> {
     let (host, port) = parse_url(url)?;
-    let addr = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
-    let left = |d: Instant| d.checked_duration_since(Instant::now()).filter(|l| !l.is_zero());
-    let tcp = TcpStream::connect_timeout(&addr, left(deadline)?).ok()?;
+    let tcp = resolve(host, port, deadline)?.into_iter().find_map(|addr| TcpStream::connect_timeout(&addr, left(deadline)?).ok())?;
+    let handle = tcp.try_clone().ok()?;
+    let (stop, rx) = std::sync::mpsc::channel::<()>();
+    let dog = Watchdog(stop);
+    let wait = left(deadline)?;
+    let killed = handle.try_clone().ok()?;
+    std::thread::spawn(move || {
+        if rx.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = killed.shutdown(std::net::Shutdown::Both);
+        }
+    });
     tcp.set_read_timeout(left(deadline)).ok()?;
     tcp.set_write_timeout(left(deadline)).ok()?;
-    let handle = tcp.try_clone().ok()?;
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
     let connector = url.starts_with("wss://").then(|| tungstenite::Connector::Rustls(tls_config()));
     let (ws, _) = tungstenite::client_tls_with_config(url, tcp, Some(config), connector).ok()?;
-    // short reads from here on, so the loops below notice the deadline
+    // short reads from here on, so the loops below notice the deadline between frames
     handle.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    Some((ws, handle))
+    Some((ws, dog))
 }
 
 /// The next text frame, or None at the deadline or when the relay hangs up.
@@ -254,10 +279,10 @@ fn send(ws: &mut Socket, text: String) -> Option<()> {
     ws.send(Message::text(text)).ok()
 }
 
-fn fetch_one(url: &str, id: &Identity) -> (Vec<Event>, bool) {
-    let deadline = Instant::now() + RELAY_TIMEOUT;
+fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) {
+    let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
-    let Some((mut ws, _tcp)) = dial(url, deadline) else { return (events, false) };
+    let Some((mut ws, _dog)) = dial(url, deadline) else { return (events, false) };
     let sub = "sonavelt";
     if send(&mut ws, req_msg(sub, id)).is_none() {
         return (events, false);
@@ -284,17 +309,21 @@ fn fetch_one(url: &str, id: &Identity) -> (Vec<Event>, bool) {
 
 /// Every relay in parallel; the events of all of them, and how many reached the end of their list.
 pub fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, usize) {
+    fetch_within(relays, id, RELAY_TIMEOUT)
+}
+
+fn fetch_within(relays: &[String], id: &Identity, timeout: Duration) -> (Vec<Event>, usize) {
     let results: Vec<(Vec<Event>, bool)> = std::thread::scope(|s| {
-        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id))).collect();
+        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id, timeout))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let answered = results.iter().filter(|r| r.1).count();
     (results.into_iter().flat_map(|r| r.0).collect(), answered)
 }
 
-fn publish_one(url: &str, events: &[Event]) -> bool {
-    let deadline = Instant::now() + RELAY_TIMEOUT;
-    let Some((mut ws, _tcp)) = dial(url, deadline) else { return false };
+fn publish_one(url: &str, events: &[Event], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let Some((mut ws, _dog)) = dial(url, deadline) else { return false };
     let mut pending: HashSet<String> = events.iter().map(|e| e.id.to_hex()).collect();
     for e in events {
         if send(&mut ws, event_msg(e)).is_none() {
@@ -316,11 +345,15 @@ fn publish_one(url: &str, events: &[Event]) -> bool {
 
 /// How many relays took every event.
 pub fn publish(relays: &[String], events: &[Event]) -> usize {
+    publish_within(relays, events, RELAY_TIMEOUT)
+}
+
+fn publish_within(relays: &[String], events: &[Event], timeout: Duration) -> usize {
     if events.is_empty() {
         return 0;
     }
     std::thread::scope(|s| {
-        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || publish_one(url, events))).collect();
+        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || publish_one(url, events, timeout))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or(false)).filter(|ok| *ok).count()
     })
 }
@@ -534,6 +567,57 @@ mod tests {
         for bad in ["", "https://x.com", "wss://", "wss://:1", "wss://x.com:notaport", "wss://u@x.com", "relay.damus.io"] {
             assert_eq!(parse_url(bad), None, "{bad}");
         }
+    }
+
+    /// A relay that misbehaves for `secs`: "silent" takes the connection and says nothing, "trickle" sends a byte every 300 ms,
+    /// "mute" finishes the websocket handshake and then says nothing.
+    fn bad_relay(kind: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let end = Instant::now() + Duration::from_secs(4);
+            match kind {
+                "silent" => std::thread::sleep(Duration::from_secs(4)),
+                "trickle" => {
+                    while Instant::now() < end && stream.write_all(b"x").is_ok() {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+                _ => {
+                    let _ws = tungstenite::accept(stream);
+                    std::thread::sleep(Duration::from_secs(4));
+                }
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn stalling_relays_hit_the_deadline() {
+        let id = fixture_id();
+        let events = seal(&id, "favorites", &favorites(3), 1766400000);
+        for kind in ["silent", "trickle", "mute"] {
+            let relays = vec![bad_relay(kind)];
+            let t = Instant::now();
+            let (got, answered) = fetch_within(&relays, &id, Duration::from_secs(1));
+            assert_eq!((got.len(), answered), (0, 0), "{kind}");
+            assert!(t.elapsed() < Duration::from_millis(2000), "fetch {kind}: {:?}", t.elapsed());
+
+            let relays = vec![bad_relay(kind)];
+            let t = Instant::now();
+            assert_eq!(publish_within(&relays, &events, Duration::from_secs(1)), 0, "{kind}");
+            assert!(t.elapsed() < Duration::from_millis(2000), "publish {kind}: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn unresolvable_or_refused_relays_return_quickly() {
+        let id = fixture_id();
+        let relays = vec!["wss://nonexistent.invalid".to_string(), "ws://127.0.0.1:1".to_string(), "wss://".to_string()];
+        let t = Instant::now();
+        assert_eq!(fetch_within(&relays, &id, Duration::from_secs(1)).1, 0);
+        assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
     }
 
     // Network: cargo test -- --ignored live_relay
