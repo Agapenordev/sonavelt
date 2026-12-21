@@ -75,8 +75,12 @@ dependencies {
     implementation("androidx.media3:media3-database:$media3")
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.26.0") // sync: Schnorr signatures and ECDH
+    implementation("com.squareup.okhttp3:okhttp:5.5.1") // sync: websockets to Nostr relays
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517") // the real org.json; android.jar only has stubs
+    testImplementation("fr.acinq.secp256k1:secp256k1-kmp-jni-jvm:0.26.0") // the same native secp256k1, for the JVM
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
 }
