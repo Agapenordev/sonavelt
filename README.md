@@ -15,6 +15,10 @@
   <a href="#build-from-source">Build</a>
 </p>
 
+<p align="center">
+  <a href="https://rustyard.store/apps/sonavelt/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+</p>
+
 ## Download
 
 | Latest release | Get started |
