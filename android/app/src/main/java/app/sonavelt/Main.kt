@@ -92,10 +92,12 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         // binding the service gives the player its media session: notification, lock screen, headset buttons
         controller = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
+        SonaveltApp.state.opened()
     }
 
     override fun onStop() {
         SonaveltApp.state.savePosition()
+        SonaveltApp.state.closed()
         controller?.let(MediaController::releaseFuture)
         super.onStop()
     }
@@ -134,6 +136,7 @@ fun Root(app: AppState) {
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
             if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
+            app.syncAsk?.let { SyncAskSheet(app, it.n) }
             app.tour?.let { TourOverlay(app, it) }
         }
     }
@@ -338,6 +341,16 @@ private fun Notice(glyph: String, color: androidx.compose.ui.graphics.Color, tit
                 }
             }
         }
+    }
+}
+
+/** Asks before a sync removes many songs from every device; syncs wait for the answer, so it stays until one is given. */
+@Composable
+private fun SyncAskSheet(app: AppState, n: Int) = Sheet({}) {
+    T("Remove $n songs from all your devices?", 22, TEXT, SemiBold, lines = 3)
+    Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Pill("Remove", white(26), TEXT) { app.answerSync(remove = true) }
+        Pill("Keep them", TEXT, INK) { app.answerSync(remove = false) }
     }
 }
 

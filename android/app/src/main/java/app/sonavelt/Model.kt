@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import java.util.TreeMap
 import kotlin.math.roundToLong
 
@@ -117,6 +118,14 @@ class Library(
         }
     }
 
+    /** Gone with everything kept by its name, so a new playlist with that name starts afresh. */
+    fun deletePlaylist(name: String) {
+        playlists.remove(name)
+        covers.remove(name)
+        pinned.remove(name)
+        playlistIds.remove(name)
+    }
+
     fun hide(t: Track) { feedback.hidden.add(t.key) }
     fun hideArtist(t: Track) { feedback.hiddenArtists.add(artistKey(t.artist)) }
     fun skipped(t: Track) { feedback.skips.merge(t.key, 1, Int::plus) }
@@ -167,6 +176,18 @@ class Library(
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib
         }
+    }
+}
+
+/** Writes `text` to a temporary file, then renames it over `file`, so a crash mid-write never leaves half a file. */
+fun writeAtomic(file: File, text: String) {
+    val tmp = File(file.path + ".tmp")
+    try {
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) throw IOException("Couldn't replace ${file.name}")
+    } catch (e: Exception) {
+        tmp.delete()
+        throw e
     }
 }
 

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: the sync key stays on this phone, out of backups -->
+<full-backup-content>
+    <exclude domain="file" path="sync.json" />
+    <exclude domain="file" path="sync.json.tmp" />
+</full-backup-content>

@@ -77,6 +77,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.26.0") // sync: Schnorr signatures and ECDH
     implementation("com.squareup.okhttp3:okhttp:5.5.1") // sync: websockets to Nostr relays
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0") // sync: scanning the pairing code without Google Play services
+    implementation("com.google.zxing:core:3.5.3") // sync: drawing the pairing code
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     testImplementation("junit:junit:4.13.2")

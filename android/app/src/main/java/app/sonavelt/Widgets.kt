@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -233,12 +234,13 @@ fun Swatch(label: String, dot: Color, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, size: Int = 16, icon: String? = Ic.MAGNIFYING_GLASS, ime: ImeAction = ImeAction.Search, onGo: () -> Unit = {}) {
+fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, size: Int = 16, icon: String? = Ic.MAGNIFYING_GLASS, ime: ImeAction = ImeAction.Search, secret: Boolean = false, onGo: () -> Unit = {}) {
     BasicTextField(
         value, onChange, modifier, singleLine = true,
         textStyle = TextStyle(fontFamily = Sans, fontSize = size.sp, color = TEXT),
         cursorBrush = SolidColor(TEXT),
-        keyboardOptions = KeyboardOptions(imeAction = ime),
+        // a secret gets no suggestions, and the keyboard doesn't learn it
+        keyboardOptions = if (secret) KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ime) else KeyboardOptions(imeAction = ime),
         keyboardActions = KeyboardActions(onAny = { onGo() }),
         decorationBox = { inner ->
             Row(Modifier.clip(RoundedCornerShape(10.dp)).background(white(16)).padding(horizontal = 14.dp, vertical = (size * 0.7f).dp), verticalAlignment = Alignment.CenterVertically) {

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and newer: the sync key stays on this phone, out of backups and device transfers -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="sync.json" />
+        <exclude domain="file" path="sync.json.tmp" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="sync.json" />
+        <exclude domain="file" path="sync.json.tmp" />
+    </device-transfer>
+</data-extraction-rules>

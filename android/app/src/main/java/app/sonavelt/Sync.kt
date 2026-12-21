@@ -9,9 +9,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.encodeToJsonElement
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -509,6 +513,80 @@ data class SyncState(
 ) {
     // the key must never reach a log
     override fun toString() = "SyncState(nsec=<redacted>, relays=$relays, snapshot=$snapshot, lastSync=$lastSync, lastFull=$lastFull, unsupported=$unsupported)"
+
+    /** The text of `sync.json`, made on the thread that owns the state and written on another. */
+    fun encode(): String = stateJson.encodeToString(this)
+
+    /** The link another device pastes to join: `sonavelt-sync:<nsec>?relay=<url>&relay=<url>`. */
+    fun pairUri(): String = buildString {
+        append("sonavelt-sync:").append(nsec)
+        relays.forEachIndexed { i, r -> append(if (i == 0) '?' else '&').append("relay=").append(pctEncode(r)) }
+    }
+
+    companion object {
+        private val stateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        /** Null when there is no state file (sync is off) or it can't be read. */
+        fun load(file: File): SyncState? = runCatching { stateJson.decodeFromString<SyncState>(file.readText()) }.getOrNull()?.also { st ->
+            st.snapshot.lists = byId<ListDoc>().apply { putAll(st.snapshot.lists) }
+        }
+
+        fun save(file: File, text: String): Result<Unit> = runCatching { writeAtomic(file, text) }
+
+        /** A missing file is fine: sync is off either way. */
+        fun forget(file: File): Result<Unit> = runCatching { if (!file.delete() && file.exists()) throw IOException("Couldn't remove ${file.name}") }
+    }
+}
+
+private fun pctEncode(s: String) = buildString {
+    for (c in s) if (c in ":/?&=#% ") append("%%%02X".format(c.code)) else append(c)
+}
+
+internal fun pctDecode(s: String): String {
+    val b = s.toByteArray()
+    val out = ByteArrayOutputStream(b.size)
+    val hex = { x: Byte -> x.toInt().toChar().digitToIntOrNull(16)?.takeIf { x in 0..127 } }
+    var i = 0
+    while (i < b.size) {
+        val hi = if (b[i] == '%'.code.toByte() && i + 2 < b.size) hex(b[i + 1]) else null
+        val lo = if (hi != null) hex(b[i + 2]) else null
+        if (hi != null && lo != null) {
+            out.write(hi * 16 + lo)
+            i += 3
+        } else {
+            out.write(b[i].toInt())
+            i += 1
+        }
+    }
+    return out.toByteArray().toString(Charsets.UTF_8)
+}
+
+const val NOT_A_SYNC_LINK = "That isn't a Sonavelt sync link"
+
+/** A pairing link or a bare `nsec1...` into the key and the relays to use (the defaults when none are given); null when it is neither. */
+fun parsePair(text: String): Pair<String, List<String>>? {
+    val s = text.trim()
+    val rest = s.removePrefix("sonavelt-sync:")
+    val key = rest.substringBefore('?')
+    val query = if ('?' in rest) rest.substringAfter('?') else ""
+    val nsec = key.trim()
+    Nostr.Identity.fromNsec(nsec) ?: return null
+    val relays = mutableListOf<String>()
+    for (part in query.split('&')) if (part.startsWith("relay=")) addRelay(relays, pctDecode(part.removePrefix("relay=")).trim())
+    return nsec to relays.ifEmpty { Nostr.DEFAULT_RELAYS }
+}
+
+/** Relay addresses typed one per line: the `wss://` ones, each once, at most 8. */
+fun relayLines(text: String): List<String> {
+    val relays = mutableListOf<String>()
+    for (line in text.split('\n')) addRelay(relays, line.trim())
+    return relays
+}
+
+private fun addRelay(relays: MutableList<String>, url: String) {
+    // as the desktop counts: bytes, and any whitespace or control character
+    val clean = url.toByteArray().size <= 256 && url.none { it.isWhitespace() || it.isISOControl() }
+    if (relays.size < 8 && clean && url.startsWith("wss://") && url.length > "wss://".length && url !in relays) relays += url
 }
 
 /** Whether a sync at `now` sends every doc, not only the ones the relays lack. */

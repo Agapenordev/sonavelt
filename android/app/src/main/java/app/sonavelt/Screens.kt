@@ -62,6 +62,27 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.PersistableBundle
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.delay
 
 @Composable
 fun Spinner(size: Dp = 20.dp, color: Color = TEXT2) {
@@ -615,6 +636,7 @@ private fun SettingRow(title: String, desc: String, below: Boolean = false, cont
 private val CATEGORIES = listOf(
     Triple(Category.Appearance, Ic.PALETTE, "Your picture, background and colors"),
     Triple(Category.Playback, Ic.WAVEFORM, "Sound, speed and skipping"),
+    Triple(Category.Sync, Ic.ARROWS_CLOCKWISE, "Your library on all your devices"),
     Triple(Category.Recommendations, Ic.SPARKLE, "What you've hidden and blocked genres"),
     Triple(Category.App, Ic.DEVICE_MOBILE, "Updates, storage and the tour"),
 )
@@ -692,6 +714,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     SettingRow("Playback speed", "For songs, with the pitch kept. Stations always play live", below = true) { SpeedPicker(app) }
                 }
+                Category.Sync -> SyncSettings(app)
                 Category.Recommendations -> {
                     val fb = app.lib.feedback
                     SettingRow("What you've hidden", "${fb.hidden.size} songs and ${fb.hiddenArtists.size} artists hidden from Home, ${fb.unliked.size} songs un-hearted") {
@@ -737,6 +760,116 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 }
             }
             Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+private const val SYNC_ABOUT = "Keep your liked songs and playlists the same on all your devices. Encrypted, no account"
+
+/** Settings > Sync: turn it on or join; once on, how it's going, pairing another device, the relays, turning it off. */
+@Composable
+private fun SyncSettings(app: AppState) {
+    val ctx = LocalContext.current
+    var link by remember { mutableStateOf("") }
+    var joinNote by remember { mutableStateOf<String?>(null) }
+    fun join(text: String) = app.joinSync(text) { note -> joinNote = note; if (note == null) link = "" }
+    val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let(::join) }
+    fun startScan() = scan.launch(
+        ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the code from Add a device").setBeepEnabled(false).setOrientationLocked(false),
+    )
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) startScan() else joinNote = "Without the camera, paste the link instead"
+    }
+    // a sync still on its way back belongs to the key before, so a new key waits for it
+    val settling = "sync" in app.busy || "sync-key" in app.busy
+    val st = app.sync
+    if (st == null) {
+        SettingRow("Sync", SYNC_ABOUT, below = true) {
+            if (settling) Spinner() else Pill("Turn on sync", app.accent, INK) { app.turnOnSync() }
+        }
+        SettingRow("Join from another device", "Scan the code from Add a device on your other device, or paste its link", below = true) {
+            Column {
+                Pill("Scan the code", white(26), TEXT) {
+                    if (settling) return@Pill
+                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScan()
+                    else camera.launch(Manifest.permission.CAMERA)
+                }
+                Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Input(link, "Sync link or key", { link = it; joinNote = null }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go, secret = true) { if (!settling && link.isNotBlank()) join(link) }
+                    if (link.isNotBlank()) Box(Modifier.padding(start = 8.dp)) { Pill("Join", if (settling) white(26) else app.accent, if (settling) TEXT2 else INK) { if (!settling) join(link) } }
+                }
+                joinNote?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 4.dp)) }
+            }
+        }
+        return
+    }
+    var pair by remember { mutableStateOf(false) }
+    var relays by remember(st) { mutableStateOf(st.relays.joinToString("\n")) }
+    var relaysNote by remember(st) { mutableStateOf<String?>(null) }
+    // "Synced 2 min ago" moves on while the page is open
+    val now by produceState(unixNow()) { while (true) { delay(15_000); value = unixNow() } }
+    SettingRow("Sync", SYNC_ABOUT, below = true) { Pill("Turn off sync", white(26), TEXT) { app.stopSync() } }
+    SettingRow("Status", syncLine(app.syncStatus, st, app.syncAsk != null, now)) { if (app.syncStatus.running) Spinner() }
+    val uri = st.pairUri()
+    SettingRow(
+        "Your devices",
+        if (pair) "Anyone with this code can read your library. Only scan it with your own devices" else "Show a code to scan on another device, or a link to paste on a computer",
+        below = true,
+    ) {
+        if (!pair) return@SettingRow Pill("Add a device", white(26), TEXT) { pair = true }
+        Column {
+            Qr(uri, 240.dp)
+            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill("Copy link", white(26), TEXT, Ic.COPY) { copySecret(ctx, uri); app.toast("Sync link copied") }
+                Pill("Hide", white(26), TEXT) { pair = false }
+            }
+        }
+    }
+    SettingRow("Relays", "Public Nostr relays that keep your encrypted library. One address per line", below = true) {
+        Column {
+            BasicTextField(
+                relays, { relays = it; relaysNote = null }, Modifier.fillMaxWidth(),
+                textStyle = TextStyle(fontFamily = Mono, fontSize = 13.sp, color = TEXT, lineHeight = 18.sp),
+                cursorBrush = SolidColor(TEXT), minLines = 3,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                decorationBox = { inner -> Box(Modifier.clip(RoundedCornerShape(10.dp)).background(white(16)).padding(horizontal = 14.dp, vertical = 10.dp)) { inner() } },
+            )
+            Box(Modifier.padding(top = 8.dp)) {
+                Pill("Save relays", white(26), TEXT) { app.saveRelays(relays) { note, kept -> relaysNote = note; kept?.let { relays = it } } }
+            }
+            relaysNote?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 4.dp)) }
+        }
+    }
+}
+
+/** The pairing link on the clipboard, marked sensitive so Android doesn't show it in its copied preview. */
+private fun copySecret(ctx: Context, text: String) {
+    val clip = ClipData.newPlainText("Sonavelt sync link", text)
+    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+}
+
+/** A QR code of `text`: dark modules on a light tile, about `size` square, with a 4-module quiet zone. */
+@Composable
+private fun Qr(text: String, size: Dp) {
+    val code = remember(text) {
+        runCatching { QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0, mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 0)) }.getOrNull()
+    } ?: return
+    val n = code.width
+    Canvas(Modifier.size(size)) {
+        // whole pixels per module, so no module blurs into the next
+        val m = maxOf(2f, kotlin.math.floor(this.size.minDimension / (n + 8)))
+        val side = m * (n + 8)
+        drawRoundRect(TEXT, size = Size(side, side), cornerRadius = CornerRadius(8.dp.toPx()))
+        for (y in 0 until n) {
+            // one rect per run of dark modules, so no seams show between them
+            var x = 0
+            while (x < n) {
+                if (!code[x, y]) { x++; continue }
+                val start = x
+                while (x < n && code[x, y]) x++
+                drawRect(INK, Offset((start + 4) * m, (y + 4) * m), Size((x - start) * m, m))
+            }
         }
     }
 }

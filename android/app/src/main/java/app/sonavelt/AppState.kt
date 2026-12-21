@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -34,12 +35,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
 
 val VERSION: String = BuildConfig.VERSION_NAME
+private const val PAUSED = "Your library couldn't be read, so sync is paused"
+
+fun unixNow() = System.currentTimeMillis() / 1000
 val GENRES = listOf("lofi", "jazz", "house", "techno", "synthwave", "chillout", "hiphop", "rock", "classical", "ambient", "reggae", "kpop", "metal", "afrobeat")
 
 sealed interface View {
@@ -69,7 +74,67 @@ val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Libra
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
-enum class Category { Appearance, Playback, Recommendations, App }
+enum class Category { Appearance, Playback, Sync, Recommendations, App }
+
+/** How sync is going, for Settings. */
+data class SyncStatus(
+    /** Unix seconds of the last sync that left the relays agreeing with this device */
+    val lastOk: Long = 0,
+    /** Relays that answered the last fetch, of how many are set */
+    val answered: Int = 0,
+    val relays: Int = 0,
+    val running: Boolean = false,
+    val error: String? = null,
+)
+
+/** The line under Status in Settings > Sync. */
+fun syncLine(status: SyncStatus, st: SyncState, asking: Boolean, now: Long): String {
+    if (asking) return "Waiting for your answer"
+    if (status.running) return "Syncing…"
+    if (st.unsupported) return "Update Sonavelt to keep syncing"
+    status.error?.let { return it }
+    val ago = (now - st.lastSync).coerceAtLeast(0)
+    var line = when {
+        st.lastSync == 0L -> "Not synced yet"
+        ago < 60 -> "Synced just now"
+        ago < 3600 -> "Synced ${ago / 60} min ago"
+        ago < 86400 -> "Synced ${ago / 3600} h ago"
+        ago < 2 * 86400 -> "Synced yesterday"
+        else -> "Synced ${ago / 86400} days ago"
+    }
+    if (status.answered > 0 && status.answered < status.relays) line += " · ${status.relays - status.answered} of ${status.relays} relays not answering"
+    return line
+}
+
+/** When the next sync starts, in milliseconds of uptime: on coming to the foreground (at most once a minute, as some
+ *  relays refuse quick reconnects), 5 s after a synced change, and every 5 min while the app is open. */
+class SyncClock {
+    var due: Long? = null
+        private set
+    private var last: Long? = null
+    /** The due time is the 5-minute poll, which only runs while the app is open. */
+    private var poll = false
+
+    fun opened(now: Long) { if (last.let { it == null || now - it >= 60_000 }) at(now) }
+    fun closed() { if (poll) due = null }
+    fun edited(now: Long) = at(now + 5_000)
+    fun at(t: Long) { due = t; poll = false }
+    fun started(now: Long, open: Boolean) { last = now; due = if (open) now + 300_000 else null; poll = open }
+    fun ready(now: Long) = due.let { it != null && now >= it }
+}
+
+/** After a merge the library reaches the disk first: a snapshot ahead of the file would turn the songs the file lacks
+ *  into removals. The error to show when a save fails; nothing after it is saved. */
+suspend fun saveInOrder(library: suspend () -> Throwable?, state: suspend () -> Throwable?): String? {
+    library()?.let { return "Couldn't save your library: ${why(it)}" }
+    state()?.let { return "Couldn't save sync state: ${why(it)}" }
+    return null
+}
+
+fun why(e: Throwable) = e.message ?: e.javaClass.simpleName
+
+/** A sync that would remove `n` songs from every device, held with what it fetched until you answer. */
+class SyncAsk(val st: SyncState, val remote: Map<String, String>, val answered: List<String>, val n: Int)
 
 /** An import on its way into Your library: its name once known, how many songs and how many are looked up. */
 class Importing(val name: String, val total: Int, val cover: String? = null) {
@@ -108,6 +173,8 @@ class AppState(val ctx: Context) {
     private val firstRun = !libFile.exists()
     private val raw = Library.load(libFile).also { if (firstRun) it.tourPending = true }
     private var dirty = false
+    /** One file write at a time, in the order asked: the library and the sync state never overtake each other. */
+    private val disk = Dispatchers.IO.limitedParallelism(1)
 
     /** Bumped on every library change, so anything showing the library redraws. */
     var rev by mutableIntStateOf(0)
@@ -180,6 +247,23 @@ class AppState(val ctx: Context) {
     var cacheBytes by mutableStateOf<Long?>(null)
     var update by mutableStateOf<Update>(Update.Idle)
 
+    private val syncFile = File(ctx.filesDir, "sync.json")
+    /** Sync's key, relays and last agreed state; null while sync is off. */
+    var sync by mutableStateOf(SyncState.load(syncFile))
+        private set
+    var syncStatus by mutableStateOf(SyncStatus(relays = sync?.relays?.size ?: 0, error = if (sync != null && raw.loadFailed) PAUSED else null))
+        private set
+    /** Many songs would go from every device: syncs wait until you answer. */
+    var syncAsk by mutableStateOf<SyncAsk?>(null)
+        private set
+    private val syncClock = SyncClock()
+    /** The library's sync fingerprint, and the `rev` and uptime it was taken at. */
+    private var syncPrint = if (sync != null) fingerprint(raw) else 0L
+    private var printRev = rev
+    private var printAt = 0L
+    /** The app is on screen. */
+    private var open = false
+
     /** Every track handed to the player, by key, so its items map back to tracks. */
     private val registry = HashMap<String, Track>()
     private var fallbackTried = false
@@ -229,14 +313,19 @@ class AppState(val ctx: Context) {
     fun changed() { rev++; dirty = true }
 
     fun saveNow() {
-        if (!dirty) return
+        // an unreadable library.json stays as it is: the empty library this session started with must not replace it
+        if (!dirty || raw.loadFailed) return
         dirty = false
         val text = Library.json.encodeToString(raw)
-        main.launch(Dispatchers.IO) {
-            val tmp = File(libFile.path + ".tmp")
-            // write-then-rename so a crash mid-write never corrupts the library
-            runCatching { tmp.writeText(text); tmp.renameTo(libFile) }
-        }
+        main.launch(disk) { runCatching { writeAtomic(libFile, text) } }
+    }
+
+    /** `saveNow`, waiting for the disk and saying what went wrong: sync must not record a state the file doesn't hold. */
+    private suspend fun saveLibrary(): Throwable? {
+        if (raw.loadFailed) return IOException("Your library couldn't be read")
+        dirty = false
+        val text = Library.json.encodeToString(raw)
+        return withContext(disk) { runCatching { writeAtomic(libFile, text) }.exceptionOrNull() }?.also { dirty = true }
     }
 
     fun go(v: View) {
@@ -748,8 +837,7 @@ class AppState(val ctx: Context) {
     }
 
     fun deletePlaylist(name: String) {
-        raw.playlists.remove(name)
-        raw.covers.remove(name)
+        raw.deletePlaylist(name)
         changed()
         back()
     }
@@ -825,6 +913,181 @@ class AppState(val ctx: Context) {
         changed()
     }
 
+    // ---------- sync ----------
+
+    /** The app came to the foreground: sync, unless one started less than a minute ago. */
+    fun opened() {
+        open = true
+        if (sync != null) syncClock.opened(SystemClock.elapsedRealtime())
+    }
+
+    /** Off screen: the 5-minute poll stops; a sync for a change just made still goes out. */
+    fun closed() {
+        open = false
+        syncClock.closed()
+    }
+
+    /** Starts a sync when one is due, and notices changes to what sync carries. */
+    private fun syncTick() {
+        if (sync == null || raw.loadFailed) return
+        val now = SystemClock.elapsedRealtime()
+        if (rev != printRev && now - printAt >= 2_000) {
+            printRev = rev
+            printAt = now
+            val print = fingerprint(raw)
+            if (print != syncPrint) syncClock.edited(now)
+            syncPrint = print
+        }
+        if (syncClock.ready(now) && "sync" !in busy && syncAsk == null) syncStart()
+    }
+
+    private fun identity(st: SyncState) = Nostr.Identity.fromNsec(st.nsec) ?: throw IllegalArgumentException(NOT_A_SYNC_LINK)
+
+    private fun syncStart() {
+        val st = sync ?: return
+        val relays = st.relays.toList()
+        syncClock.started(SystemClock.elapsedRealtime(), open)
+        syncStatus = syncStatus.copy(running = true, relays = relays.size)
+        task("sync") {
+            val fetched = io {
+                val id = identity(st)
+                val (events, answered) = Nostr.fetch(relays, id)
+                Nostr.open(id, events) to answered
+            }
+            if (sync !== st) return@task
+            syncStatus = syncStatus.copy(running = false)
+            val (remote, answered) = fetched.getOrElse { syncStatus = syncStatus.copy(error = why(it)); return@task }
+            syncStatus = syncStatus.copy(answered = answered.size)
+            if (answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, answered, false)
+        }
+    }
+
+    /** Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
+     *  answered: one that didn't may hold a doc from a newer Sonavelt. */
+    private suspend fun syncRun(st: SyncState, remote: Map<String, String>, answered: List<String>, confirmed: Boolean) {
+        if (raw.loadFailed) return
+        val now = unixNow()
+        val full = fullDue(st, now)
+        val publish = when (val c = cycle(raw, st, remote, now, confirmed)) {
+            is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, answered, c.n); return }
+            is Cycle.Done -> c.publish
+        }
+        changed()
+        // the merge's own changes aren't edits to sync again
+        syncPrint = fingerprint(raw)
+        printRev = rev
+        saveInOrder({ saveLibrary() }, { saveSync(st) })?.let { syncStatus = syncStatus.copy(error = it); return }
+        if (sync !== st) return
+        if (publish.isEmpty()) {
+            st.lastSync = now
+            syncStatus = syncStatus.copy(lastOk = now, error = null)
+            return
+        }
+        val docs = publish.mapNotNull { name -> st.snapshot.docJson(name, now)?.let { name to it } }
+        syncStatus = syncStatus.copy(running = true)
+        val accepted = io {
+            val id = identity(st)
+            Nostr.publish(answered, docs.flatMap { (name, json) -> Nostr.seal(id, name, json, now) })
+        }.getOrDefault(0)
+        if (sync !== st) return
+        syncStatus = syncStatus.copy(running = false)
+        if (accepted == 0) {
+            // the relays still differ, so the next sync sends the same docs again
+            syncStatus = syncStatus.copy(error = "No relay took the changes")
+            return
+        }
+        val done = unixNow()
+        st.lastSync = done
+        if (full) st.lastFull = done
+        syncStatus = syncStatus.copy(lastOk = done, error = saveSync(st)?.let { "Couldn't save sync state: ${why(it)}" })
+    }
+
+    /** Writes sync.json, unless sync was turned off or given another key meanwhile: that would bring the old key back. */
+    private suspend fun saveSync(st: SyncState): Throwable? {
+        if (sync !== st) return null
+        val text = st.encode()
+        return withContext(disk) { SyncState.save(syncFile, text) }.exceptionOrNull()
+    }
+
+    /** The answer to "Remove n songs from all your devices?", run against what the asking sync fetched. */
+    fun answerSync(remove: Boolean) {
+        val ask = syncAsk ?: return
+        syncAsk = null
+        val st = sync?.takeIf { it === ask.st } ?: return
+        if (!remove) {
+            keepRemoved(raw, st.snapshot, unixNow())
+            changed()
+        }
+        task("sync") { syncRun(st, ask.remote, ask.answered, remove) }
+    }
+
+    /** Turns sync on with this key and these relays, from nothing on this device, and syncs right away. Null when it
+     *  worked, else what went wrong. */
+    private suspend fun syncBegin(nsec: String, relays: List<String>): String? {
+        val st = SyncState(nsec, relays)
+        val text = st.encode()
+        withContext(disk) { SyncState.save(syncFile, text) }.exceptionOrNull()?.let { return "Couldn't save the sync key: ${why(it)}" }
+        sync = st
+        syncAsk = null
+        syncStatus = SyncStatus(relays = relays.size, error = if (raw.loadFailed) PAUSED else null)
+        syncPrint = fingerprint(raw)
+        printRev = rev
+        syncClock.at(SystemClock.elapsedRealtime())
+        return null
+    }
+
+    fun turnOnSync() {
+        if ("sync-key" in busy) return
+        task("sync-key") { syncBegin(Nostr.Identity.generate().nsec(), Nostr.DEFAULT_RELAYS)?.let(::toast) }
+    }
+
+    /** Joins with a pasted or scanned link; what went wrong goes to `note`, null when it worked. */
+    fun joinSync(text: String, note: (String?) -> Unit) {
+        val (nsec, relays) = parsePair(text) ?: return note(NOT_A_SYNC_LINK)
+        if ("sync-key" in busy) return
+        task("sync-key") { note(syncBegin(nsec, relays)) }
+    }
+
+    /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
+     *  since it would come back at the next launch. */
+    fun stopSync() {
+        val st = sync ?: return
+        // off at once, so a sync still running can't write the key back after it is removed
+        sync = null
+        main.launch {
+            withContext(disk) { SyncState.forget(syncFile) }.exceptionOrNull()?.let {
+                if (sync == null) sync = st
+                syncStatus = syncStatus.copy(error = "Couldn't turn off sync: ${why(it)}")
+                return@launch
+            }
+            syncAsk = null
+            syncStatus = SyncStatus()
+            toast("Sync is off")
+        }
+    }
+
+    /** Saves the relays typed one per line; `note` gets what went wrong, or null and the cleaned list when saved. */
+    fun saveRelays(text: String, note: (String?, String?) -> Unit) {
+        val st = sync ?: return
+        val relays = relayLines(text)
+        if (relays.isEmpty()) return note("Add at least one address that starts with wss://", null)
+        val old = st.relays
+        st.relays = relays
+        val saved = st.encode()
+        main.launch {
+            withContext(disk) { SyncState.save(syncFile, saved) }.exceptionOrNull()?.let {
+                if (st.relays === relays) st.relays = old
+                return@launch note("Couldn't save the relays: ${why(it)}", null)
+            }
+            // what was kept: lines that weren't wss:// addresses, and any past 8, are gone
+            note(null, relays.joinToString("\n"))
+            if (sync === st) {
+                syncStatus = syncStatus.copy(relays = relays.size)
+                syncClock.at(SystemClock.elapsedRealtime())
+            }
+        }
+    }
+
     // ---------- per-second and per-frame logic ----------
 
     private var saveClock = 0
@@ -844,6 +1107,7 @@ class AppState(val ctx: Context) {
         }
         lastPos = position()
         if (++saveClock % 15 == 0) saveNow()
+        syncTick()
     }
 
     /** Each frame the background draws: the beat level and the aura's colors. */
