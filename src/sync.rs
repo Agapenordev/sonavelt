@@ -170,8 +170,12 @@ impl Entry for TrackEntry {
         self.at = at;
     }
     fn wins_tie(&self, o: &Self) -> bool {
-        (&self.title, &self.artist, &self.album, &self.art, self.duration.map(f64::to_bits))
-            > (&o.title, &o.artist, &o.album, &o.art, o.duration.map(f64::to_bits))
+        let seconds = match (self.duration, o.duration) {
+            // adding 0.0 turns -0.0 into 0.0, which total_cmp would otherwise order apart
+            (Some(a), Some(b)) => (a + 0.0).total_cmp(&(b + 0.0)),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        };
+        (&self.title, &self.artist, &self.album, &self.art).cmp(&(&o.title, &o.artist, &o.album, &o.art)).then(seconds).is_gt()
     }
 }
 
@@ -238,9 +242,9 @@ fn track(e: &TrackEntry, key: &str) -> Option<Track> {
     Some(Track { title: e.title.clone(), artist: e.artist.clone(), source, duration: e.duration, art: e.art.clone(), album: e.album.clone() })
 }
 
-/// A playlist entry's track key: its id without the `#n` of a repeat.
+/// A playlist entry's track key: its id without the ` #n` of a repeat.
 fn base(id: &str) -> &str {
-    match id.rsplit_once('#') {
+    match id.rsplit_once(" #") {
         Some((key, n)) if n.parse::<u32>().is_ok_and(|n| n >= 2) => key,
         _ => id,
     }
@@ -298,7 +302,7 @@ pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
         for (t, key) in tracks.iter().map(|t| (t, t.key())).filter(|(_, k)| !is_local(k)) {
             let n = repeats.entry(key.clone()).or_default();
             *n += 1;
-            let id = if *n == 1 { key } else { format!("{key}#{n}") };
+            let id = if *n == 1 { key } else { format!("{key} #{n}") };
             list.order.push(id.clone());
             list.set.items.push(entry_of(t, id));
         }
@@ -347,6 +351,10 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
     let empty = ListDoc::default();
     let mut lists = BTreeMap::new();
     for (pid, v) in &view.lists {
+        // an empty playlist whose doc never arrived must not publish an empty doc over the real one
+        if v.order.is_empty() && v.set.items.is_empty() && !snapshot.lists.contains_key(pid) {
+            continue;
+        }
         let old = snapshot.lists.get(pid).unwrap_or(&empty);
         let order_at = if v.order == old.order { old.order_at } else { after(now, old.order_at) };
         lists.insert(pid.clone(), ListDoc { order_at, order: v.order.clone(), set: diff_set(&v.set, &old.set, now, same, Entry::at) });
@@ -654,13 +662,51 @@ mod tests {
         lib.playlists.insert("Mix".into(), vec![yt("x"), yt("x")]);
         let v = view(&mut lib, &Docs::default());
         let pid = &lib.playlist_ids["Mix"];
-        assert_eq!(v.lists[pid].order, ["y:x", "y:x#2"]);
+        assert_eq!(v.lists[pid].order, ["y:x", "y:x #2"]);
         let d = diff(&v, &Docs::default(), 10);
         let m = merge(&d, &d);
         assert_eq!(m.lists[pid].set.items.len(), 2);
         let mut other = Library::default();
         apply(&m, &mut other);
         assert_eq!(other.playlists["Mix"], vec![yt("x"), yt("x")]);
+    }
+
+    #[test]
+    fn radio_url_ending_in_hash_stays_intact() {
+        let radio = Track { source: Source::Radio("http://x/live#2".into()), ..yt("r") };
+        let mut lib = Library::default();
+        lib.playlists.insert("Radio".into(), vec![radio.clone(), radio.clone()]);
+        let v = view(&mut lib, &Docs::default());
+        assert_eq!(v.lists[&lib.playlist_ids["Radio"]].order, ["r:http://x/live#2", "r:http://x/live#2 #2"]);
+        let mut other = Library::default();
+        apply(&diff(&v, &Docs::default(), 10), &mut other);
+        assert_eq!(other.playlists["Radio"], vec![radio.clone(), radio]);
+    }
+
+    #[test]
+    fn absent_list_doc_is_not_invented() {
+        let remote = lists(set(vec![entry("p", 5, "Gym")], vec![]), vec![]);
+        let (mut lib, mut snapshot) = (Library::default(), Docs::default());
+        sync_once(&mut lib, &mut snapshot, &remote, 10);
+        assert_eq!(lib.playlists["Gym"], vec![]);
+        let local = diff(&view(&mut lib, &snapshot), &snapshot, 20);
+        assert_eq!(local.doc_json("playlist:p", 20), None);
+        // a playlist emptied on purpose still sends its removals
+        let mut lib = Library::default();
+        lib.playlists.insert("Run".into(), vec![yt("a")]);
+        let mut snapshot = Docs::default();
+        sync_once(&mut lib, &mut snapshot, &Docs::default(), 10);
+        lib.playlists.get_mut("Run").unwrap().clear();
+        let local = diff(&view(&mut lib, &snapshot), &snapshot, 20);
+        assert_eq!(local.lists[&lib.playlist_ids["Run"]].set.gone, vec![gone("y:a", 20)]);
+    }
+
+    #[test]
+    fn duration_ties_compare_numerically() {
+        let with = |d: f64| TrackEntry { duration: Some(d), ..t("y:a", 1) };
+        assert!(with(10.0).wins_tie(&with(2.0)) && !with(2.0).wins_tie(&with(10.0)));
+        assert!(!with(-0.0).wins_tie(&with(0.0)) && !with(0.0).wins_tie(&with(-0.0)));
+        assert!(with(0.0).wins_tie(&TrackEntry { duration: None, ..t("y:a", 1) }));
     }
 
     #[test]
