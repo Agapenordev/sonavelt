@@ -2,6 +2,7 @@
 package app.sonavelt
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.TreeMap
@@ -88,7 +89,14 @@ class Library(
     var seenVersion: String = "",
     /** A playlist's own picture, by playlist name: the cover of an imported Spotify playlist. */
     val covers: MutableMap<String, String> = mutableMapOf(),
+    /** Each playlist's sync id, by playlist name. */
+    var playlistIds: MutableMap<String, String> = TreeMap(),
+    /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
+    var pinned: MutableSet<String> = mutableSetOf(),
 ) {
+    /** The file was there but couldn't be read: sync must not take this empty library for yours. */
+    @Transient var loadFailed = false
+
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
     fun playlistCovers(name: String): List<Track> =
         covers[name]?.let { listOf(picture(it, name)) } ?: playlists[name].orEmpty().take(4)
@@ -154,7 +162,8 @@ class Library(
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
 
         fun load(file: File): Library {
-            val lib = runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse { Library() }
+            val lib = if (!file.exists()) Library()
+            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse { Library().apply { loadFailed = true } }
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib
         }

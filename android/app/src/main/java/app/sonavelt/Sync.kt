@@ -1,0 +1,566 @@
+// Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
+// Port of sync.rs; both platforms must give the same merge, byte for byte, or devices republish over each other.
+package app.sonavelt
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.TreeMap
+
+/** Rust's `str` order: by code point, which UTF-16 `compareTo` isn't past U+FFFF. */
+fun cmpCodePoints(a: String, b: String): Int {
+    var i = 0
+    while (i < a.length && i < b.length) {
+        val x = a.codePointAt(i)
+        val y = b.codePointAt(i)
+        if (x != y) return x.compareTo(y)
+        i += Character.charCount(x)
+    }
+    return (a.length - i).compareTo(b.length - i)
+}
+
+private val CodePoints = Comparator<String> { a, b -> cmpCodePoints(a, b) }
+
+private fun cmpOpt(a: String?, b: String?) = when {
+    a == null || b == null -> (a != null).compareTo(b != null)
+    else -> cmpCodePoints(a, b)
+}
+
+private fun cmpLists(a: List<String>, b: List<String>): Int {
+    for (i in 0 until minOf(a.size, b.size)) cmpCodePoints(a[i], b[i]).let { if (it != 0) return it }
+    return a.size.compareTo(b.size)
+}
+
+private fun firstNonZero(vararg c: Int) = c.firstOrNull { it != 0 } ?: 0
+
+private fun <V> byId() = TreeMap<String, V>(CodePoints)
+
+@Serializable
+data class Gone(val id: String, val at: Long)
+
+/** The `Set` of the format: what is there, and what was removed when. */
+@Serializable
+data class SyncSet<E>(val items: List<E> = emptyList(), val gone: List<Gone> = emptyList())
+
+interface Entry<E : Entry<E>> {
+    val id: String
+    val at: Long
+    fun withAt(at: Long): E
+    /** Between two adds of one id in the same second, whether this one supplies the fields: the same answer on every device. */
+    fun winsTie(o: E): Boolean
+}
+
+@Serializable
+data class TrackEntry(
+    override val id: String = "",
+    override val at: Long = 0,
+    val title: String = "",
+    val artist: String = "",
+    val duration: Double? = null,
+    val album: String? = null,
+    val art: String? = null,
+) : Entry<TrackEntry> {
+    override fun withAt(at: Long) = copy(at = at)
+    override fun winsTie(o: TrackEntry): Boolean {
+        val d = duration
+        val od = o.duration
+        // adding 0.0 turns -0.0 into 0.0, which compareTo would otherwise order apart
+        val seconds = if (d != null && od != null) (d + 0.0).compareTo(od + 0.0) else (d != null).compareTo(od != null)
+        return firstNonZero(cmpCodePoints(title, o.title), cmpCodePoints(artist, o.artist), cmpOpt(album, o.album), cmpOpt(art, o.art), seconds) > 0
+    }
+}
+
+@Serializable
+data class PlainEntry(override val id: String, override val at: Long) : Entry<PlainEntry> {
+    override fun withAt(at: Long) = copy(at = at)
+    override fun winsTie(o: PlainEntry) = false
+}
+
+@Serializable
+data class ListEntry(
+    override val id: String = "",
+    override val at: Long = 0,
+    val name: String = "",
+    val pinned: Boolean = false,
+    val cover: String? = null,
+) : Entry<ListEntry> {
+    override fun withAt(at: Long) = copy(at = at)
+    override fun winsTie(o: ListEntry) = firstNonZero(cmpCodePoints(name, o.name), pinned.compareTo(o.pinned), cmpOpt(cover, o.cover)) > 0
+}
+
+@Serializable
+data class FeedbackDoc(
+    val unliked: SyncSet<TrackEntry> = SyncSet(),
+    val hidden: SyncSet<PlainEntry> = SyncSet(),
+    val artists: SyncSet<PlainEntry> = SyncSet(),
+    val genres: SyncSet<PlainEntry> = SyncSet(),
+)
+
+@Serializable
+data class ListDoc(
+    @SerialName("order_at") val orderAt: Long = 0,
+    val order: List<String> = emptyList(),
+    val set: SyncSet<TrackEntry> = SyncSet(),
+)
+
+enum class DocError {
+    /** Written by a newer Sonavelt (`v` above 1): left alone */
+    Unsupported,
+    Malformed,
+}
+
+@Serializable
+private class InSet<S>(val set: S)
+
+/** The format version this build writes; a doc with a higher one is left alone. */
+private const val FORMAT = 1
+/** Tombstones only need to outlive the longest a device stays offline. */
+private const val KEEP_GONE = 90 * 86400L
+/** Past this, every doc goes out again, to heal relays that dropped some. */
+private const val FULL_EVERY = 7 * 86400L
+
+private val wireJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+private inline fun <reified T> wire(doc: T): String = buildJsonObject {
+    put("v", JsonPrimitive(FORMAT))
+    for ((k, v) in wireJson.encodeToJsonElement(doc) as JsonObject) put(k, v)
+}.toString()
+
+private fun satAdd(a: Long, b: Long) = if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
+
+/** Timestamps are unsigned on the desktop: a negative one is a malformed doc there too. */
+private fun <E : Entry<E>> SyncSet<E>.valid() = items.all { it.at >= 0 } && gone.all { it.at >= 0 }
+
+@Serializable
+data class Docs(
+    var favorites: SyncSet<TrackEntry> = SyncSet(),
+    var feedback: FeedbackDoc = FeedbackDoc(),
+    var index: SyncSet<ListEntry> = SyncSet(),
+    /** `playlist:<id>` documents by playlist id */
+    var lists: Map<String, ListDoc> = emptyMap(),
+) {
+    /** One document as it goes on the wire, without tombstones older than 90 days at `now`; null for an unknown name. */
+    fun docJson(name: String, now: Long): String? = when (name) {
+        "favorites" -> wire(InSet(pruned(favorites, now)))
+        "feedback" -> feedback.let { f -> wire(FeedbackDoc(pruned(f.unliked, now), pruned(f.hidden, now), pruned(f.artists, now), pruned(f.genres, now))) }
+        "playlists" -> wire(InSet(pruned(index, now)))
+        else -> {
+            val l = if (name.startsWith("playlist:")) lists[name.removePrefix("playlist:")] else null
+            l?.let { wire(ListDoc(it.orderAt, it.order, pruned(it.set, now))) }
+        }
+    }
+
+    /** Puts one document read from the relays in place of what this has for it; null when it could. */
+    fun putDoc(name: String, json: String): DocError? {
+        val doc = runCatching { Json.parseToJsonElement(json) }.getOrNull() as? JsonObject ?: return DocError.Malformed
+        val v = (doc["v"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toULongOrNull() ?: return DocError.Malformed
+        if (v > FORMAT.toULong()) return DocError.Unsupported
+        return runCatching {
+            when (name) {
+                "favorites" -> favorites = wireJson.decodeFromJsonElement<InSet<SyncSet<TrackEntry>>>(doc).set.also { require(it.valid()) }
+                "feedback" -> feedback = wireJson.decodeFromJsonElement<FeedbackDoc>(doc).also { f ->
+                    require(f.unliked.valid() && f.hidden.valid() && f.artists.valid() && f.genres.valid())
+                }
+                "playlists" -> index = wireJson.decodeFromJsonElement<InSet<SyncSet<ListEntry>>>(doc).set.also { require(it.valid()) }
+                else -> {
+                    val id = name.removePrefix("playlist:")
+                    require(name.startsWith("playlist:") && id.isNotEmpty())
+                    val l = wireJson.decodeFromJsonElement<ListDoc>(doc)
+                    require(l.orderAt >= 0 && l.set.valid())
+                    lists = byId<ListDoc>().apply { putAll(lists); put(id, l) }
+                }
+            }
+            Unit
+        }.fold({ null }, { DocError.Malformed })
+    }
+}
+
+private fun <E : Entry<E>> sorted(s: SyncSet<E>) = SyncSet(s.items.sortedWith(compareBy(CodePoints) { it.id }), s.gone.sortedWith(compareBy(CodePoints) { it.id }))
+
+private fun <E : Entry<E>> pruned(s: SyncSet<E>, now: Long) = sorted(s).let { it.copy(gone = it.gone.filter { g -> satAdd(g.at, KEEP_GONE) >= now }) }
+
+/** A time after `t` for something this device saw at `t`, so its own change wins even when its clock is behind. */
+private fun after(now: Long, t: Long) = maxOf(now, satAdd(t, 1))
+
+/** Files on this phone, and anything else that isn't a video or a station (pictures): never sent, kept in place. */
+private fun isLocal(key: String) = !key.startsWith("y:") && !key.startsWith("r:")
+
+private fun entryOf(t: Track, id: String) = TrackEntry(id, 0, t.title, t.artist, t.duration, t.album, t.art)
+
+private fun track(e: TrackEntry, key: String): Track? =
+    if (isLocal(key)) null else Track(e.title, e.artist, key, e.duration, e.art, e.album)
+
+/** A playlist entry's track key: its id without the ` #n` of a repeat. */
+private fun base(id: String): String {
+    val i = id.lastIndexOf(" #")
+    if (i < 0) return id
+    val n = id.substring(i + 2).toUIntOrNull()
+    return if (n != null && n >= 2u) id.substring(0, i) else id
+}
+
+private fun trackSet(tracks: List<Track>): SyncSet<TrackEntry> {
+    val seen = HashSet<String>()
+    return SyncSet(tracks.filter { !isLocal(it.key) && seen.add(it.key) }.map { entryOf(it, it.key) })
+}
+
+private fun plainSet(ids: List<String>): SyncSet<PlainEntry> {
+    val seen = HashSet<String>()
+    return SyncSet(ids.filter { seen.add(it) }.map { PlainEntry(it, 0) })
+}
+
+/** 16 random lowercase hex characters. */
+fun newPlaylistId(): String = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+
+/** The library as documents, with no times decided yet. Gives every playlist an id, taking back from `snapshot`
+ *  ids the library lost. */
+fun view(lib: Library, snapshot: Docs): Docs {
+    val used = HashSet<String>()
+    val ids = TreeMap<String, String>()
+    for (name in lib.playlists.keys) {
+        val old = lib.playlistIds[name]?.takeIf { it !in used }
+        val id = old
+            ?: snapshot.index.items.firstOrNull { it.name == name && it.id !in used && it.id !in lib.playlistIds.values }?.id
+            ?: newPlaylistId()
+        used += id
+        ids[name] = id
+    }
+    lib.playlistIds = ids
+
+    val fb = lib.feedback
+    val feedback = FeedbackDoc(trackSet(fb.unliked), plainSet(fb.hidden.filter { !isLocal(it) }), plainSet(fb.hiddenArtists), plainSet(fb.hiddenGenres))
+    val index = mutableListOf<ListEntry>()
+    val lists = byId<ListDoc>()
+    for ((name, tracks) in lib.playlists) {
+        val pid = ids.getValue(name)
+        index += ListEntry(pid, 0, name, name in lib.pinned, lib.covers[name])
+        val repeats = HashMap<String, Int>()
+        val order = mutableListOf<String>()
+        val items = mutableListOf<TrackEntry>()
+        for (t in tracks.filter { !isLocal(it.key) }) {
+            val n = repeats.merge(t.key, 1, Int::plus)!!
+            val id = if (n == 1) t.key else "${t.key} #$n"
+            order += id
+            items += entryOf(t, id)
+        }
+        lists[pid] = ListDoc(0, order, SyncSet(items))
+    }
+    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists)
+}
+
+private fun <E : Entry<E>> diffSet(view: SyncSet<E>, snap: SyncSet<E>, now: Long, changed: (E, E) -> Boolean = { _, _ -> false }, eff: (E) -> Long = { it.at }): SyncSet<E> {
+    val old = snap.items.associateBy { it.id }
+    val wasGone = snap.gone.associate { it.id to it.at }
+    val seen = HashSet<String>()
+    val items = view.items.filter { seen.add(it.id) }.map { e ->
+        val s = old[e.id]
+        e.withAt(
+            when {
+                s == null -> maxOf(now, wasGone[e.id] ?: 0)
+                changed(e, s) -> after(now, s.at)
+                else -> s.at
+            },
+        )
+    }
+    val gone = snap.items.filter { it.id !in seen }.map { Gone(it.id, after(now, eff(it))) } +
+        snap.gone.filter { it.id !in seen && it.id !in old && satAdd(it.at, KEEP_GONE) >= now }
+    return sorted(SyncSet(items, gone))
+}
+
+private fun newestAdd(l: ListDoc) = l.set.items.maxOfOrNull { it.at } ?: 0
+
+/** When a playlist was last added to: songs added after it was deleted bring it back. */
+private fun effective(e: ListEntry, lists: Map<String, ListDoc>) = maxOf(e.at, lists[e.id]?.let(::newestAdd) ?: 0)
+
+/** The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`. */
+fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
+    val index = diffSet(view.index, snapshot.index, now, { v, s -> v.name != s.name || v.pinned != s.pinned || v.cover != s.cover }) { effective(it, snapshot.lists) }
+    val lists = byId<ListDoc>()
+    for ((pid, v) in view.lists) {
+        // an empty playlist whose doc never arrived must not publish an empty doc over the real one
+        if (v.order.isEmpty() && v.set.items.isEmpty() && pid !in snapshot.lists) continue
+        val old = snapshot.lists[pid] ?: ListDoc()
+        val orderAt = if (v.order == old.order) old.orderAt else after(now, old.orderAt)
+        lists[pid] = ListDoc(orderAt, v.order, diffSet(v.set, old.set, now))
+    }
+    // a deleted or folded playlist keeps its songs as they were while the index remembers it
+    val known = index.items.map { it.id }.toSet() + index.gone.map { it.id }
+    for ((pid, old) in snapshot.lists) if (pid !in view.lists && pid in known) lists[pid] = old.copy(set = pruned(old.set, now))
+    val v = view.feedback
+    val s = snapshot.feedback
+    return Docs(
+        diffSet(view.favorites, snapshot.favorites, now),
+        FeedbackDoc(diffSet(v.unliked, s.unliked, now), diffSet(v.hidden, s.hidden, now), diffSet(v.artists, s.artists, now), diffSet(v.genres, s.genres, now)),
+        index,
+        lists,
+    )
+}
+
+private fun <E : Entry<E>> newer(e: E, than: E) = e.at > than.at || e.at == than.at && e.winsTie(than)
+
+/** Per id the latest add and the latest removal; the id is present when its add (as `eff` counts it) is not older. */
+private fun <E : Entry<E>> mergeSet(a: SyncSet<E>, b: SyncSet<E>, eff: (E) -> Long = { it.at }): SyncSet<E> {
+    val adds = byId<E>()
+    for (e in a.items + b.items) {
+        val best = adds.getOrPut(e.id) { e }
+        if (newer(e, best)) adds[e.id] = e
+    }
+    val gone = byId<Long>()
+    for (g in a.gone + b.gone) gone[g.id] = maxOf(gone[g.id] ?: 0, g.at)
+    val items = adds.values.filter { e -> gone[e.id].let { it == null || eff(e) >= it } }
+    val removed = gone.filter { (id, at) -> adds[id].let { it == null || eff(it) < at } }.map { (id, at) -> Gone(id, at) }
+    return SyncSet(items, removed)
+}
+
+/** The order of the side that changed it last, then what only the other side has, in its order. */
+private fun mergeList(a: ListDoc, b: ListDoc): ListDoc {
+    val set = mergeSet(a.set, b.set)
+    val aFirst = a.orderAt > b.orderAt || a.orderAt == b.orderAt && cmpLists(a.order, b.order) >= 0
+    val (first, second) = if (aFirst) a to b else b to a
+    val present = set.items.map { it.id }.toSet()
+    val placed = HashSet<String>()
+    val order = (first.order + second.order).filter { it in present && placed.add(it) }.toMutableList()
+    // entries no order mentions (a doc from a faulty writer) go last
+    set.items.filter { it.id !in placed }.forEach { order += it.id }
+    return ListDoc(maxOf(a.orderAt, b.orderAt), order, set)
+}
+
+/** Live playlists with one name become the one with the smallest id: the others hand over their songs and end. */
+private fun fold(index: SyncSet<ListEntry>, lists: MutableMap<String, ListDoc>): SyncSet<ListEntry> {
+    val winners = HashMap<String, String>()
+    val losers = mutableListOf<Pair<ListEntry, String>>()
+    for (e in index.items) {
+        val w = winners[e.name]
+        if (w != null) losers += e to w else winners[e.name] = e.id
+    }
+    val gone = index.gone.toMutableList()
+    for ((loser, winner) in losers) {
+        // past its newest song too, so those songs don't bring it back on the next merge
+        val at = effective(loser, lists) + 1
+        lists[loser.id]?.let { from -> lists[winner] = mergeList(lists[winner] ?: ListDoc(), from) }
+        gone += Gone(loser.id, at)
+    }
+    val ended = losers.map { it.first.id }.toSet()
+    return SyncSet(index.items.filter { it.id !in ended }, gone.sortedWith(compareBy(CodePoints) { it.id }))
+}
+
+/** Both sides' changes together; the same result whichever side is `a`. */
+fun merge(a: Docs, b: Docs): Docs {
+    val lists = byId<ListDoc>()
+    for (pid in a.lists.keys + b.lists.keys) lists[pid] = mergeList(a.lists[pid] ?: ListDoc(), b.lists[pid] ?: ListDoc())
+    val index = fold(mergeSet(a.index, b.index) { effective(it, lists) }, lists)
+    val fa = a.feedback
+    val fb = b.feedback
+    return Docs(
+        mergeSet(a.favorites, b.favorites),
+        FeedbackDoc(mergeSet(fa.unliked, fb.unliked), mergeSet(fa.hidden, fb.hidden), mergeSet(fa.artists, fb.artists), mergeSet(fa.genres, fb.genres)),
+        index,
+        lists,
+    )
+}
+
+/** `old` rewritten to the merged entries: kept ones stay in place, new ones join (newest first at the front, or
+ *  oldest first at the end), and what isn't synced (`local`) goes back to its index. */
+private fun <T, E : Entry<E>> rebuild(old: List<T>, key: (T) -> String, merged: List<E>, make: (E) -> T?, front: Boolean, local: (String) -> Boolean): List<T> {
+    val present = merged.map { it.id }.toSet()
+    val seen = HashSet<String>()
+    val kept = old.filter { key(it).let { k -> k in present && seen.add(k) } }
+    val new = merged.filter { it.id !in seen }.sortedWith { x, y -> firstNonZero(x.at.compareTo(y.at), cmpCodePoints(x.id, y.id)) }
+    val out = (if (front) new.reversed().mapNotNull(make) + kept else kept + new.mapNotNull(make)).toMutableList()
+    for ((i, t) in old.withIndex()) if (local(key(t))) out.add(minOf(i, out.size), t)
+    return out
+}
+
+private fun <T> MutableList<T>.setAll(xs: List<T>) {
+    clear()
+    addAll(xs)
+}
+
+/** Writes the merged documents into the library, keeping its local files where they were. */
+fun apply(merged: Docs, lib: Library) {
+    val whole = { e: TrackEntry -> track(e, e.id) }
+    val plain = { e: PlainEntry -> e.id }
+    val name = { s: String -> s }
+    // artist and genre names are never files; desktop asks is_local of them too, which only a name starting "l:" could trip
+    val never = { _: String -> false }
+    lib.favorites.setAll(rebuild(lib.favorites, Track::key, merged.favorites.items, whole, true, ::isLocal))
+    val fb = lib.feedback
+    val m = merged.feedback
+    fb.unliked.setAll(rebuild(fb.unliked, Track::key, m.unliked.items, whole, false, ::isLocal))
+    fb.hidden.setAll(rebuild(fb.hidden, name, m.hidden.items, plain, false, ::isLocal))
+    fb.hiddenArtists.setAll(rebuild(fb.hiddenArtists, name, m.artists.items, plain, false, never))
+    fb.hiddenGenres.setAll(rebuild(fb.hiddenGenres, name, m.genres.items, plain, false, never))
+
+    val live = merged.index.items.map { it.id }.toSet()
+    val names = lib.playlistIds.entries.associate { (n, id) -> id to n }
+    val playlists = TreeMap<String, MutableList<Track>>()
+    val pinned = mutableSetOf<String>()
+    val covers = mutableMapOf<String, String>()
+    val ids = TreeMap<String, String>()
+    for (e in merged.index.items) {
+        // a playlist from another device with the name of one of ours that ended (folded) takes its local files
+        val ended = e.name.takeIf { lib.playlistIds[e.name].let { it == null || it !in live } }
+        val old = (names[e.id] ?: ended)?.let { lib.playlists[it] }.orEmpty()
+        val tracks = merged.lists[e.id]?.let { l ->
+            val byId = l.set.items.associateBy { it.id }
+            l.order.mapNotNull { id -> byId[id]?.let { track(it, base(id)) } }
+        }.orEmpty().toMutableList()
+        for ((i, t) in old.withIndex()) if (isLocal(t.key)) tracks.add(minOf(i, tracks.size), t)
+        playlists[e.name] = tracks
+        if (e.pinned) pinned += e.name
+        e.cover?.let { covers[e.name] = it }
+        ids[e.name] = e.id
+    }
+    lib.playlists = playlists
+    lib.pinned = pinned
+    lib.covers.clear()
+    lib.covers.putAll(covers)
+    lib.playlistIds = ids
+}
+
+/** Per list (liked songs, then each playlist): how many songs `local` newly removes, and how many the snapshot had. */
+private fun losses(snapshot: Docs, local: Docs): List<Pair<Int, Int>> {
+    fun newlyGone(had: SyncSet<TrackEntry>, now: SyncSet<TrackEntry>): Int {
+        val ids = had.items.map { it.id }.toSet()
+        return now.gone.count { it.id in ids }
+    }
+    val live = snapshot.index.items.map { it.id }.toSet()
+    val deleted = local.index.gone.map { it.id }.filter { it in live }.toSet()
+    val out = mutableListOf(newlyGone(snapshot.favorites, local.favorites) to snapshot.favorites.items.size)
+    for ((pid, had) in snapshot.lists) {
+        val lost = if (pid in deleted) had.set.items.size else local.lists[pid]?.let { newlyGone(had.set, it.set) } ?: 0
+        out += lost to had.set.items.size
+    }
+    return out
+}
+
+/** Songs this sync would remove from every device: from liked songs and playlists, and all of a deleted playlist. */
+fun removals(snapshot: Docs, local: Docs) = losses(snapshot, local).sumOf { it.first }
+
+/** Whether to ask before publishing: more than 20 removals, or more than half of a list of at least 10. */
+fun needsConfirm(snapshot: Docs, local: Docs): Boolean {
+    val losses = losses(snapshot, local)
+    return losses.sumOf { it.first } > 20 || losses.any { (lost, had) -> had >= 10 && lost * 2 > had }
+}
+
+/** Changes when anything sync carries changes, so a sync can follow an edit. The same across launches. */
+fun fingerprint(lib: Library): Long {
+    val bytes = ByteArrayOutputStream()
+    val out = DataOutputStream(bytes)
+    fun str(s: String?) {
+        out.writeBoolean(s != null)
+        if (s != null) s.toByteArray().let { out.writeInt(it.size); out.write(it) }
+    }
+    fun strs(xs: Collection<String>) {
+        out.writeInt(xs.size)
+        xs.forEach(::str)
+    }
+    fun tracks(list: List<Track>) {
+        out.writeInt(list.size)
+        for (t in list) {
+            str(t.key); str(t.title); str(t.artist)
+            out.writeBoolean(t.duration != null)
+            out.writeLong(t.duration?.toRawBits() ?: 0)
+            str(t.album); str(t.art)
+        }
+    }
+    tracks(lib.favorites)
+    out.writeInt(lib.playlists.size)
+    for ((name, list) in lib.playlists) {
+        str(name)
+        tracks(list)
+    }
+    strs(lib.pinned.sortedWith(CodePoints))
+    // sorted: apply rebuilds covers in another order without changing them
+    lib.covers.entries.sortedWith(compareBy(CodePoints) { it.key }).let { c -> out.writeInt(c.size); c.forEach { str(it.key); str(it.value) } }
+    val fb = lib.feedback
+    tracks(fb.unliked)
+    strs(fb.hidden); strs(fb.hiddenArtists); strs(fb.hiddenGenres)
+    out.flush()
+    return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())).long
+}
+
+/** What one sync decided. */
+sealed class Cycle {
+    /** Merged into the library and the snapshot; these docs go to the relays. */
+    data class Done(val publish: List<String>) : Cycle()
+    /** This many songs would go from every device: ask first. Nothing has changed. */
+    data class Confirm(val n: Int) : Cycle()
+}
+
+/** What this device keeps to sync: the key, the relays and the last agreed state. Never part of the library or its backups. */
+@Serializable
+data class SyncState(
+    var nsec: String = "",
+    var relays: List<String> = emptyList(),
+    var snapshot: Docs = Docs(),
+    @SerialName("last_sync") var lastSync: Long = 0,
+    @SerialName("last_full") var lastFull: Long = 0,
+    var unsupported: Boolean = false,
+) {
+    // the key must never reach a log
+    override fun toString() = "SyncState(nsec=<redacted>, relays=$relays, snapshot=$snapshot, lastSync=$lastSync, lastFull=$lastFull, unsupported=$unsupported)"
+}
+
+/** Whether a sync at `now` sends every doc, not only the ones the relays lack. */
+fun fullDue(st: SyncState, now: Long) = now - st.lastFull > FULL_EVERY
+
+/** The library's changes since the last sync, merged with `remote` (json by doc name) against the current library, so
+ *  an edit made during the fetch survives. On `Done` the library and snapshot hold the merge, and `publish` names the
+ *  docs the relays don't have as merged. A remote doc this build can't read is left out of both, so a newer
+ *  Sonavelt's doc is never written over. */
+fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, confirmed: Boolean): Cycle {
+    if (lib.loadFailed) return Cycle.Done(emptyList())
+    val theirs = Docs()
+    val held = HashSet<String>()
+    var unsupported = false
+    for ((name, json) in remote) {
+        val err = theirs.putDoc(name, json) ?: continue
+        unsupported = unsupported || err == DocError.Unsupported
+        held += name
+    }
+    val ids = lib.playlistIds
+    val local = diff(view(lib, st.snapshot), st.snapshot, now)
+    if (!confirmed && needsConfirm(st.snapshot, local)) {
+        lib.playlistIds = ids
+        return Cycle.Confirm(removals(st.snapshot, local))
+    }
+    val merged = merge(local, theirs)
+    apply(merged, lib)
+    val full = fullDue(st, now)
+    val names = listOf("favorites", "feedback", "playlists") + merged.lists.keys.map { "playlist:$it" }
+    // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
+    fun stale(name: String) = full || merged.docJson(name, now) != (if (name in remote) theirs.docJson(name, now) else null)
+    val publish = names.filter { it !in held && stale(it) }
+    st.snapshot = merged
+    st.unsupported = unsupported
+    return Cycle.Done(publish)
+}
+
+private fun <E : Entry<E>> unremove(local: SyncSet<E>, snap: SyncSet<E>): SyncSet<E> {
+    val had = snap.items.map { it.id }.toSet()
+    return local.copy(gone = local.gone.filter { it.id !in had })
+}
+
+/** Puts back everything the library lost since the snapshot, keeping what it gained: "Keep them" when asked about removals. */
+fun keepRemoved(lib: Library, snapshot: Docs, now: Long) {
+    val local = diff(view(lib, snapshot), snapshot, now)
+    val f = local.feedback
+    val s = snapshot.feedback
+    val kept = Docs(
+        unremove(local.favorites, snapshot.favorites),
+        FeedbackDoc(unremove(f.unliked, s.unliked), unremove(f.hidden, s.hidden), unremove(f.artists, s.artists), unremove(f.genres, s.genres)),
+        unremove(local.index, snapshot.index),
+        local.lists.mapValuesTo(byId<ListDoc>()) { (pid, l) -> snapshot.lists[pid]?.let { l.copy(set = unremove(l.set, it.set)) } ?: l },
+    )
+    apply(merge(kept, snapshot), lib)
+}
