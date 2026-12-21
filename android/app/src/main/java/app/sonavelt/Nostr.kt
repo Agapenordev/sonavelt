@@ -348,7 +348,7 @@ object Nostr {
             if (slot == null || e.createdAt > slot.createdAt || e.createdAt == slot.createdAt && e.id < slot.id) newest[d] = e
         }
         val docs = sortedMapOf<String, String>()
-        for (name in listOf("favorites", "feedback", "playlists")) openDoc(id, newest, name)?.let { docs[name] = it }
+        for (name in listOf("favorites", "feedback", "playlists", "profile")) openDoc(id, newest, name)?.let { docs[name] = it }
         val index = Docs()
         if (docs["playlists"]?.let { index.putDoc("playlists", it) == null } == true) {
             for (pid in index.index.items.map { it.id } + index.index.gone.map { it.id }) {

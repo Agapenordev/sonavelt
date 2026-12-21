@@ -44,7 +44,7 @@ has `d` tag of the name `X` when `i == 0`, else `X#i`. A doc is usable only when
 present with the same `gen`. Otherwise it counts as **absent**, never as empty. Per `d` tag a reader keeps the
 event with the newest `created_at`; on a tie, the lowest event id (as NIP-01 relays do).
 
-Doc names: `favorites`, `feedback`, `playlists`, `playlist:<id>`.
+Doc names: `favorites`, `feedback`, `playlists`, `profile`, `playlist:<id>`.
 
 Adding a track source prefix requires a higher `v` so older clients cannot drop unfamiliar tracks.
 When the playlist index cannot be read, hold all `playlist:<id>` documents too.
@@ -57,6 +57,7 @@ Set<E>      : {"items":[E...],"gone":[Gone...]}
 favorites   : {"v":1,"set":Set<Track entry>}
 feedback    : {"v":1,"unliked":Set<Track entry>,"hidden":Set<Plain>,"artists":Set<Plain>,"genres":Set<Plain>}
 playlists   : {"v":1,"set":Set<{"id":"<pid>","at":t,"name":"Gym","pinned":false,"cover":null}>}
+profile     : {"v":1,"name":{"value":"Sam","at":t},"picture":{"value":"<base64 of a 256 px square JPEG>","at":t}}
 playlist:<p>: {"v":1,"order_at":t,"order":["y:abc","y:def","y:abc #2"],"set":Set<Track entry>}
 ```
 
@@ -69,6 +70,11 @@ days are dropped when a doc is written.
 
 **Playlist order merge:** take `order` from the side with the higher `order_at` and keep the present ids,
 then append the other side's present ids that are missing, in that side's order.
+
+**Profile merge:** each field on its own, higher `at` wins, on a tie the greater value. A field that has
+never synced on this device (`at` 0 in the snapshot) gives way to a non-empty one on the relays, so a device
+that joins takes the profile already there. A profile with nothing in it is not published. When the profile
+can't be read, the snapshot's is kept, so local edits still count as changes later.
 
 **Index rules applied after merging `playlists`:** (1) an id's effective add time is the higher of its
 entry's `at` and the newest `at` in its `playlist:<id>` set, so songs added after a delete bring the playlist

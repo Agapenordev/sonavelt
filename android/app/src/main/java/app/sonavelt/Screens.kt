@@ -637,9 +637,9 @@ private fun SettingRow(title: String, desc: String, below: Boolean = false, cont
 }
 
 private val CATEGORIES = listOf(
-    Triple(Category.Appearance, Ic.PALETTE, "Your picture, background and colors"),
+    Triple(Category.Profile, Ic.USER, "Your picture, name and sync"),
+    Triple(Category.Appearance, Ic.PALETTE, "Background and colors"),
     Triple(Category.Playback, Ic.WAVEFORM, "Sound, speed and skipping"),
-    Triple(Category.Sync, Ic.ARROWS_CLOCKWISE, "Your library on all your devices"),
     Triple(Category.Recommendations, Ic.SPARKLE, "What you've hidden and blocked genres"),
     Triple(Category.App, Ic.DEVICE_MOBILE, "Updates, storage and the tour"),
 )
@@ -674,20 +674,16 @@ fun SettingsCatPage(app: AppState, cat: Category) {
     val s = app.lib.settings
     fun set(f: (Settings) -> Settings) = app.updateSettings(f)
     var genre by remember { mutableStateOf("") }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(app::setAvatar) }
     LaunchedEffect(cat) { if (cat == Category.App) app.measureCache() }
     Page {
         item {
             Header(cat.name)
             when (cat) {
+                Category.Profile -> {
+                    ProfileSettings(app)
+                    SyncSettings(app)
+                }
                 Category.Appearance -> {
-                    SettingRow("Your picture", "Shown at the top of each page", below = true) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Avatar(app, 56.dp) { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                            Pill(if (app.avatar == null) "Choose a picture" else "Change", white(26), TEXT, Ic.IMAGE) { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                            if (app.avatar != null) IconBtn(Ic.TRASH) { app.removeAvatar() }
-                        }
-                    }
                     SettingRow("Background", "What fills the screen behind everything", below = true) {
                         Segmented(s.background, listOf(Background.Aura to "Aura", Background.BlurredCover to "Blurred cover", Background.Solid to "Solid")) { v -> set { it.copy(background = v) } }
                     }
@@ -717,7 +713,6 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     SettingRow("Playback speed", "For songs, with the pitch kept. Stations always play live", below = true) { SpeedPicker(app) }
                 }
-                Category.Sync -> SyncSettings(app)
                 Category.Recommendations -> {
                     val fb = app.lib.feedback
                     SettingRow("What you've hidden", "${fb.hidden.size} songs and ${fb.hiddenArtists.size} artists hidden from Home, ${fb.unliked.size} songs un-hearted") {
@@ -767,42 +762,74 @@ fun SettingsCatPage(app: AppState, cat: Category) {
     }
 }
 
-private const val SYNC_ABOUT = "Keep your liked songs and playlists the same on all your devices. Encrypted, no account"
+private const val SYNC_ABOUT = "Keep your profile, liked songs and playlists the same on all your devices. Encrypted, no account"
 
-/** Settings > Sync: turn it on or join; once on, how it's going, pairing another device, the relays, turning it off. */
+/** Your picture and name, at the top of Settings > Profile. */
 @Composable
-private fun SyncSettings(app: AppState) {
+private fun ProfileSettings(app: AppState) {
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(app::setAvatar) }
+    fun choose() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    val p = app.lib.profile
+    Row(Modifier.padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Avatar(app, 80.dp) { choose() }
+        Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Input(p.name, "Your name", { app.setProfile(p.copy(name = it.take(40))) }, Modifier.fillMaxWidth(), 16, null, ImeAction.Done)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill(if (p.picture.isEmpty()) "Choose a picture" else "Change picture", white(26), TEXT, Ic.IMAGE) { choose() }
+                if (p.picture.isNotEmpty()) IconBtn(Ic.TRASH) { app.setProfile(p.copy(picture = "")) }
+            }
+        }
+    }
+}
+
+/** Joining another device's sync: its code through the camera, or its link. While sync is on, this swaps the key for that one. */
+@Composable
+private fun JoinSync(app: AppState, title: String, desc: String) {
     val ctx = LocalContext.current
     var link by remember { mutableStateOf("") }
-    var joinNote by remember { mutableStateOf<String?>(null) }
-    fun join(text: String) = app.joinSync(text) { note -> joinNote = note; if (note == null) link = "" }
-    val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let(::join) }
+    var note by remember { mutableStateOf<String?>(null) }
+    // a sync still on its way back belongs to the key before, so a new key waits for it
+    val settling = "sync" in app.busy || "sync-key" in app.busy
+    fun join(text: String) { if (!settling) app.joinSync(text) { n -> note = n; if (n == null) link = "" } }
+    val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { text -> app.joinSync(text) { note = it } } }
     fun startScan() = scan.launch(
         ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the code from Add a device").setBeepEnabled(false).setOrientationLocked(false),
     )
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) startScan() else joinNote = "Without the camera, paste the link instead"
+        if (ok) startScan() else note = "Allow the camera in Android's settings, or paste the link instead"
     }
-    // a sync still on its way back belongs to the key before, so a new key waits for it
+    SettingRow(title, desc, below = true) {
+        Column {
+            Pill("Scan code", if (app.sync == null) app.accent else white(26), if (app.sync == null) INK else TEXT, Ic.QR_CODE) {
+                if (settling) return@Pill
+                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScan()
+                else camera.launch(Manifest.permission.CAMERA)
+            }
+            Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Input(link, "Or paste the sync link", { link = it; note = null }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go, secret = true) { if (link.isNotBlank()) join(link) }
+                Box(Modifier.padding(start = 8.dp)) {
+                    if (link.isBlank()) Pill("Paste", white(26), TEXT) {
+                        val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
+                        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                        if (text.isBlank()) note = "Nothing copied yet" else { link = text; join(text) }
+                    } else Pill("Join", if (settling) white(26) else app.accent, if (settling) TEXT2 else INK) { join(link) }
+                }
+            }
+            note?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 4.dp)) }
+        }
+    }
+}
+
+/** Turn sync on or join; once on, how it's going, pairing another device, the relays, turning it off. */
+@Composable
+private fun SyncSettings(app: AppState) {
+    val ctx = LocalContext.current
     val settling = "sync" in app.busy || "sync-key" in app.busy
     val st = app.sync
     if (st == null) {
-        SettingRow("Sync", SYNC_ABOUT, below = true) {
-            if (settling) Spinner() else Pill("Turn on sync", app.accent, INK) { app.turnOnSync() }
-        }
-        SettingRow("Join from another device", "Scan the code from Add a device on your other device, or paste its link", below = true) {
-            Column {
-                Pill("Scan the code", white(26), TEXT) {
-                    if (settling) return@Pill
-                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScan()
-                    else camera.launch(Manifest.permission.CAMERA)
-                }
-                Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Input(link, "Sync link or key", { link = it; joinNote = null }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go, secret = true) { if (!settling && link.isNotBlank()) join(link) }
-                    if (link.isNotBlank()) Box(Modifier.padding(start = 8.dp)) { Pill("Join", if (settling) white(26) else app.accent, if (settling) TEXT2 else INK) { if (!settling) join(link) } }
-                }
-                joinNote?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 4.dp)) }
-            }
+        JoinSync(app, "Sync with your computer or another phone", "In Sonavelt there, click your picture, turn on sync and choose Add a device. Then scan its code or paste its link")
+        SettingRow("Or start here", SYNC_ABOUT, below = true) {
+            if (settling) Spinner() else Pill("Turn on sync", white(26), TEXT) { app.turnOnSync() }
         }
         return
     }
@@ -825,11 +852,11 @@ private fun SyncSettings(app: AppState) {
     SettingRow("Status", syncLine(app.syncStatus, st, app.syncAsk != null, now)) { if (app.syncStatus.running) Spinner() }
     val uri = st.pairUri()
     SettingRow(
-        "Your devices",
+        "Add a device",
         if (pair) "Anyone with this code can read your library. Only scan it with your own devices" else "Show a code to scan on another device, or a link to paste on a computer",
         below = true,
     ) {
-        if (!pair) return@SettingRow Pill("Add a device", white(26), TEXT) { pair = true }
+        if (!pair) return@SettingRow Pill("Add a device", app.accent, INK) { pair = true }
         Column {
             Qr(uri, 240.dp)
             Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -838,6 +865,7 @@ private fun SyncSettings(app: AppState) {
             }
         }
     }
+    JoinSync(app, "Join another device instead", "Scan or paste its code to sync with that device. Your songs here are added to its library")
     SettingRow("Relays", "Public Nostr relays that keep your encrypted library. One address per line", below = true) {
         Column {
             BasicTextField(

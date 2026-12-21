@@ -4,6 +4,18 @@
   "relay": {"d": {"favorites": "aaa4479e8de682c29ffa71f6f36dedf9", "playlists": "83a1b94995cdcfbb1311475e10841b83", "playlist:0123456789abcdef": "b3711dc81fd6debfa3fd60f9dd156f22"}, "sealed": {"name": "favorites", "doc": "{\"v\":1,\"set\":{\"items\":[{\"id\":\"y:000000\",\"at\":1766300000,\"title\":\"Song number 0\",\"artist\":\"Band 0\",\"duration\":201.5,\"album\":null,\"art\":null},{\"id\":\"y:000001\",\"at\":1766300000,\"title\":\"Song number 1\",\"artist\":\"Band 1\",\"duration\":201.5,\"album\":null,\"art\":null}],\"gone\":[]}}", "event": {"id":"4e3eb3a744df3e1b5dfc5ec7148f449bae32bf75dbbe3b5014bdd406ce6448e4","pubkey":"e19cfc5dfd1d44dbffc72b4f4be9f204c5a1af2fbd9b5831f660c06244d5d4d0","created_at":1766400000,"kind":30078,"tags":[["d","aaa4479e8de682c29ffa71f6f36dedf9"]],"content":"AkvJwaha5BoonyK0l5lkhdbAX18znk+TDZKaJV1CCZvLsJ78cZvbSAZB0/H1ub3oxkiqpcYgNhe9faCcepoQSyktJ4xum3J6TlCaHdyCyT8PBeQnJuQmiHE8lMBdAJWDJop4KTmgz0ZiZi5IKwGmL43wXlBVa6p/0fP2F63zpBvjffHnNmBe/tK8tbtGZO1KXv+G49xbjMsuOCdeTBzKRzzHa/W5fk80ZsPs128GmzdcicYHe9WLBb+zO7R8lfY0TcMzt4Yi+8JCq6bjJqz2VbhGG+Q6WEABevpfMkmU8g0rm/v7uIyAVbMPzIbg8Sp1sf7B9GiVB3onRbTLhIYTaSRnKLwK902LM7nOugYaxnk3kl3vVFOaDJOYpuP0lNFz45Q5s7z/oQZ7OWV7rfL040zwHZkrvGsyL1NqrUUfQZPj2Gc=","sig":"d7627315145fe45f0385eed7e905c0c50c93c8e561be1ce13c51631a57196fbf2d04a093f0e1e71c51084245460daa2e275d0dd46f96663592ac060fa49399d2"}}},
   "merge": [
     {
+      "name": "profile_fields_newest_wins",
+      "local": {"profile": {"v": 1, "name": {"value": "Sam", "at": 1766300005}, "picture": {"value": "QQ==", "at": 1766300001}}},
+      "remote": {"profile": {"v": 1, "name": {"value": "Alex", "at": 1766300001}, "picture": {"value": "", "at": 1766300009}}},
+      "expected": {"profile": {"v": 1, "name": {"value": "Sam", "at": 1766300005}, "picture": {"value": "", "at": 1766300009}}}
+    },
+    {
+      "name": "profile_tie_larger_value_wins",
+      "local": {"profile": {"v": 1, "name": {"value": "\uff5e", "at": 1766300005}, "picture": {"value": "", "at": 0}}},
+      "remote": {"profile": {"v": 1, "name": {"value": "\ud83d\ude00", "at": 1766300005}, "picture": {"value": "", "at": 0}}},
+      "expected": {"profile": {"v": 1, "name": {"value": "\ud83d\ude00", "at": 1766300005}, "picture": {"value": "", "at": 0}}}
+    },
+    {
       "name": "same_name_lists_fold",
       "local": {
         "playlists": {"v":1,"set":{"items":[{"id":"bbbbbbbbbbbbbbbb","at":1766300005,"name":"Gym","pinned":false,"cover":null}],"gone":[]}},

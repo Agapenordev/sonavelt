@@ -1,7 +1,7 @@
 # Privacy
 
 Sonavelt has no accounts, no telemetry and no server of its own. Your library stays on your device by default.
-If you turn on sync, your devices send encrypted copies of favorites, playlists and recommendation
+If you turn on sync, your devices send encrypted copies of your profile (name and picture), favorites, playlists and recommendation
 feedback to your chosen Nostr relays. Local files, downloads, listening history and settings stay on
 each device. Keep the pairing code and link private. Either gives access to your synced library.
 Turning sync off removes the key from that device. Relays may keep encrypted copies.
@@ -15,7 +15,7 @@ Sonavelt connects to these services:
 | Radio stations | You play a station; station logos are looked up | The usual request to play the stream or load the station's website |
 | [LRCLIB](https://lrclib.net) | A song starts playing | The song's title and artist, to find its lyrics |
 | [SponsorBlock](https://sponsor.ajay.app) | A YouTube song starts playing, unless *Skip non-music parts* is off | The first 4 characters of a hash of the video's ID, shared by many videos, so it can't tell which one plays |
-| Nostr relays you sync through | Sync is on (it's off unless you turn it on in Settings > Sync) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
+| Nostr relays you sync through | Sync is on (it's off unless you turn it on in your profile) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
 | [GitHub](https://github.com/Agapenordev/sonavelt/releases) | At start, to check for a new version; when you install one | Only the request for the latest release |
 
 To know whether it is offline, the desktop player opens a connection to `www.youtube.com` every

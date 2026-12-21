@@ -52,6 +52,10 @@ data class Settings(
     val speed: Float = 1f,
 )
 
+/** Your name and picture (a small square JPEG in base64), the same on every device you sync. */
+@Serializable
+data class Profile(val name: String = "", val picture: String = "")
+
 /** What you've told Sonavelt you don't want, so recommendations stop offering it. */
 @Serializable
 data class Feedback(
@@ -94,6 +98,7 @@ class Library(
     var playlistIds: MutableMap<String, String> = TreeMap(),
     /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
     var pinned: MutableSet<String> = mutableSetOf(),
+    var profile: Profile = Profile(),
 ) {
     /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
     @Volatile @Transient var loadFailed = false

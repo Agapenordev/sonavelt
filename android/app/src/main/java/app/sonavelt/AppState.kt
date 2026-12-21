@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.util.Base64
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -34,6 +35,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
@@ -73,7 +75,7 @@ val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Libra
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
-enum class Category { Appearance, Playback, Sync, Recommendations, App }
+enum class Category { Profile, Appearance, Playback, Recommendations, App }
 
 /** How sync is going, for Settings. */
 data class SyncStatus(
@@ -86,7 +88,7 @@ data class SyncStatus(
     val error: String? = null,
 )
 
-/** The line under Status in Settings > Sync. */
+/** The line under Status in Settings > Profile. */
 fun syncLine(status: SyncStatus, st: SyncState, asking: Boolean, now: Long): String {
     if (asking) return "Waiting for your answer"
     if (status.running) return "Syncing…"
@@ -305,7 +307,15 @@ class AppState(val ctx: Context) {
             (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
         }
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
-        main.launch { avatar = io { BitmapFactory.decodeFile(avatarFile.path)?.asImageBitmap() }.getOrNull() }
+        main.launch {
+            // before syncing profiles, the picture was a file of its own
+            if (raw.profile.picture.isEmpty() && !raw.loadFailed) io { BitmapFactory.decodeFile(avatarFile.path)?.let(::pictureText) }.getOrNull()?.let {
+                raw.profile = raw.profile.copy(picture = it)
+                if (saveLibrary() == null) avatarFile.delete()
+                changed()
+            }
+            showAvatar()
+        }
         // a new library starts with the tour, once the first page is up
         if (raw.tourPending) main.launch { delay(900); tour = 0 }
         if (raw.loadFailed || (firstRun && sync != null)) setAside()
@@ -472,14 +482,25 @@ class AppState(val ctx: Context) {
             }
             val side = minOf(bmp.width, bmp.height)
             val square = Bitmap.createScaledBitmap(Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side), 256, 256, true)
-            val tmp = File(avatarFile.path + ".tmp")
-            tmp.outputStream().use { square.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            tmp.renameTo(avatarFile)
-            square
-        }.onSuccess { avatar = it.asImageBitmap() }.onFailure { toast("Couldn't use that picture") }
+            pictureText(square)
+        }.onSuccess { setProfile(raw.profile.copy(picture = it)) }.onFailure { toast("Couldn't use that picture") }
     }
 
-    fun removeAvatar() { avatarFile.delete(); avatar = null }
+    fun setProfile(p: Profile) {
+        val redraw = p.picture != raw.profile.picture
+        raw.profile = p
+        changed()
+        if (redraw) main.launch { showAvatar() }
+    }
+
+    private fun pictureText(b: Bitmap): String =
+        ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray().let { Base64.encodeToString(it, Base64.NO_WRAP) }
+
+    private suspend fun showAvatar() {
+        val picture = raw.profile.picture
+        val shown = io { Base64.decode(picture, Base64.DEFAULT).let { BitmapFactory.decodeByteArray(it, 0, it.size) }?.asImageBitmap() }.getOrNull()
+        if (picture == raw.profile.picture) avatar = shown
+    }
 
     /** A new version to get, or this one's notes not opened yet. */
     val unread get() = (update is Update.Available && !bellSeen) || (lib.seenVersion != VERSION && Updater.whatsNew.isNotEmpty())
@@ -993,11 +1014,13 @@ class AppState(val ctx: Context) {
         val full = fullDue(st, now)
         // Relay edits can save st while the library write is pending. Keep its previous snapshot until success.
         val next = st.copy()
+        val picture = raw.profile.picture
         val publish = when (val c = cycle(raw, next, remote, now, confirmed)) {
             is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, answered, c.n); return }
             is Cycle.Done -> c.publish
         }
         changed()
+        if (raw.profile.picture != picture) main.launch { showAvatar() }
         // the merge's own changes aren't edits to sync again
         syncPrint = fingerprint(raw)
         printRev = rev
@@ -1078,7 +1101,10 @@ class AppState(val ctx: Context) {
         task("sync-key") {
             // checking the key is elliptic-curve math
             val (nsec, relays) = withContext(Dispatchers.IO) { parsePair(text) } ?: return@task note(NOT_A_SYNC_LINK)
-            note(syncBegin(nsec, relays))
+            if (sync?.nsec == nsec) return@task note("This device already syncs with that link")
+            val error = syncBegin(nsec, relays)
+            if (error == null) toast("Joined your other device")
+            note(error)
         }
     }
 

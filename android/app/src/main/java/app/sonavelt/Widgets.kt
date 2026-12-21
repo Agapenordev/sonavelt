@@ -297,7 +297,7 @@ fun TopButtons(app: AppState) {
         Box(Modifier.mark(app, "settings")) {
             IconBtn(Ic.GEAR_SIX, if (app.update is Update.Available) app.accent else null) { app.go(View.Settings) }
         }
-        Avatar(app, 32.dp) { app.go(View.SettingsCat(Category.Appearance)) }
+        Avatar(app, 32.dp) { app.go(View.SettingsCat(Category.Profile)) }
     }
 }
 

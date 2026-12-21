@@ -1,6 +1,6 @@
 //! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
 
-use crate::library::{Library, Source, Track, new_playlist_id};
+use crate::library::{Library, Profile, Source, Track, new_playlist_id};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -70,6 +70,21 @@ pub struct ListDoc {
     pub set: Set<TrackEntry>,
 }
 
+/// One value and when it was set; `at` is 0 until it first syncs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stamped {
+    pub value: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileDoc {
+    pub name: Stamped,
+    pub picture: Stamped,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Docs {
@@ -78,6 +93,7 @@ pub struct Docs {
     pub index: Set<ListEntry>,
     /// `playlist:<id>` documents by playlist id
     pub lists: BTreeMap<String, ListDoc>,
+    pub profile: ProfileDoc,
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,6 +114,7 @@ impl Docs {
                 wire(FeedbackDoc { unliked, hidden, artists, genres })
             }
             "playlists" => wire(InSet { set: pruned(&self.index, now) }),
+            "profile" => wire(self.profile.clone()),
             _ => {
                 let l = self.lists.get(name.strip_prefix("playlist:")?)?;
                 wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
@@ -120,6 +137,7 @@ impl Docs {
             "favorites" => self.favorites = parse::<InSet<_>>(doc)?.set,
             "feedback" => self.feedback = parse(doc)?,
             "playlists" => self.index = parse::<InSet<_>>(doc)?.set,
+            "profile" => self.profile = parse(doc)?,
             _ => {
                 let id = name.strip_prefix("playlist:").filter(|id| !id.is_empty()).ok_or(DocError::Malformed)?;
                 self.lists.insert(id.to_owned(), parse(doc)?);
@@ -286,7 +304,9 @@ pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
         artists: plain_set(&fb.hidden_artists),
         genres: plain_set(&fb.hidden_genres),
     };
-    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, ..Default::default() };
+    let unstamped = |value: &String| Stamped { value: value.clone(), at: 0 };
+    let profile = ProfileDoc { name: unstamped(&lib.profile.name), picture: unstamped(&lib.profile.picture) };
+    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, profile, ..Default::default() };
     for (name, tracks) in &lib.playlists {
         let pid = lib.playlist_ids[name].clone();
         docs.index.items.push(ListEntry {
@@ -340,6 +360,14 @@ fn effective(e: &ListEntry, lists: &BTreeMap<String, ListDoc>) -> u64 {
     e.at.max(lists.get(&e.id).map_or(0, newest_add))
 }
 
+fn stamp(view: &Stamped, snap: &Stamped, now: u64) -> Stamped {
+    if view.value == snap.value { snap.clone() } else { Stamped { value: view.value.clone(), at: after(now, snap.at) } }
+}
+
+fn latest(a: &Stamped, b: &Stamped) -> Stamped {
+    if (a.at, &a.value) >= (b.at, &b.value) { a.clone() } else { b.clone() }
+}
+
 /// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
 pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
     fn same<E>(_: &E, _: &E) -> bool {
@@ -374,6 +402,10 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
         },
         index,
         lists,
+        profile: ProfileDoc {
+            name: stamp(&view.profile.name, &snapshot.profile.name, now),
+            picture: stamp(&view.profile.picture, &snapshot.profile.picture, now),
+        },
     }
 }
 
@@ -457,6 +489,7 @@ pub fn merge(a: &Docs, b: &Docs) -> Docs {
         },
         index,
         lists,
+        profile: ProfileDoc { name: latest(&a.profile.name, &b.profile.name), picture: latest(&a.profile.picture, &b.profile.picture) },
     }
 }
 
@@ -506,6 +539,8 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     fb.hidden = rebuild(&fb.hidden, String::clone, &m.hidden.items, plain, false, is_local);
     fb.hidden_artists = rebuild(&fb.hidden_artists, String::clone, &m.artists.items, plain, false, never);
     fb.hidden_genres = rebuild(&fb.hidden_genres, String::clone, &m.genres.items, plain, false, never);
+
+    lib.profile = Profile { name: merged.profile.name.value.clone(), picture: merged.profile.picture.value.clone() };
 
     let live: HashSet<&str> = merged.index.items.iter().map(|e| e.id.as_str()).collect();
     let names: HashMap<&str, &str> = lib.playlist_ids.iter().map(|(name, id)| (id.as_str(), name.as_str())).collect();
@@ -578,7 +613,7 @@ pub fn fingerprint(lib: &Library) -> u64 {
     (&lib.pinned, &lib.covers).hash(&mut h);
     let fb = &lib.feedback;
     tracks(&mut h, &fb.unliked);
-    (&fb.hidden, &fb.hidden_artists, &fb.hidden_genres).hash(&mut h);
+    (&fb.hidden, &fb.hidden_artists, &fb.hidden_genres, &lib.profile).hash(&mut h);
     h.finish()
 }
 
@@ -622,15 +657,28 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
         theirs.lists.clear();
     }
     let ids = lib.playlist_ids.clone();
-    let local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
+    let mut local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
+    // a device that joins takes the profile that is already there; its own only fills what that one lacks
+    let (was, mine, there) = (&st.snapshot.profile, &mut local.profile, &theirs.profile);
+    for (was, mine, there) in [(&was.name, &mut mine.name, &there.name), (&was.picture, &mut mine.picture, &there.picture)] {
+        if was.at == 0 && !there.value.is_empty() {
+            *mine = Stamped::default();
+        }
+    }
     if !confirmed && needs_confirm(&st.snapshot, &local) {
         lib.playlist_ids = ids;
         return Cycle::Confirm(removals(&st.snapshot, &local));
     }
-    let merged = merge(&local, &theirs);
+    let mut merged = merge(&local, &theirs);
     apply(&merged, lib);
+    if held.contains("profile") {
+        // not agreed with anyone yet: still this device's change once the profile can be read
+        merged.profile = st.snapshot.profile.clone();
+    }
     let full = full_due(st, now);
-    let names = ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
+    let profile = (merged.profile != ProfileDoc::default()).then(|| "profile".to_string());
+    let names =
+        ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(profile).chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
     let publish = names.filter(|name| !held.contains(name.as_str()) && !(lists_held && name.starts_with("playlist:")) && stale(name)).collect();
@@ -1187,6 +1235,47 @@ mod tests {
         assert!(!b.favorites.iter().any(|t| t.key() == "y:a"));
         assert_eq!(sync_once(&mut a, &mut sa, &relay, 60), relay);
         assert_eq!(sync_once(&mut b, &mut sb, &relay, 70), relay);
+    }
+
+    #[test]
+    fn joining_takes_the_profile_already_there() {
+        let (mut a, mut b) = (Library::default(), Library::default());
+        let (mut sa, mut sb) = (SyncState::default(), SyncState::default());
+        let through = |lib: &mut Library, st: &mut SyncState, relay: &BTreeMap<String, String>, now| {
+            let Cycle::Done { publish } = cycle(lib, st, relay, now, false) else { panic!("asked to confirm") };
+            let mut relay = relay.clone();
+            relay.extend(publish.into_iter().map(|n| (n.clone(), st.snapshot.doc_json(&n, now).unwrap())));
+            relay
+        };
+        a.profile = Profile { name: "Sam".into(), picture: String::new() };
+        b.profile = Profile { name: "Phone".into(), picture: "cGlj".into() };
+        let relay = through(&mut a, &mut sa, &BTreeMap::new(), 10);
+        let relay = through(&mut b, &mut sb, &relay, 20);
+        let relay = through(&mut a, &mut sa, &relay, 30);
+        let both = Profile { name: "Sam".into(), picture: "cGlj".into() };
+        assert_eq!((&a.profile, &b.profile), (&both, &both));
+        // after that the newest edit wins, also a removal
+        b.profile = Profile { name: "Sam B".into(), picture: String::new() };
+        let relay = through(&mut b, &mut sb, &relay, 40);
+        let relay = through(&mut a, &mut sa, &relay, 50);
+        assert_eq!(a.profile, b.profile);
+        assert_eq!(a.profile.name, "Sam B");
+        assert_eq!(through(&mut b, &mut sb, &relay, 60), relay);
+    }
+
+    #[test]
+    fn a_newer_profile_is_left_alone() {
+        let mut lib = Library::default();
+        lib.profile.name = "Sam".into();
+        let mut st = SyncState { last_full: 10, ..Default::default() };
+        let mut relay = BTreeMap::from([("profile".to_string(), r#"{"v":2}"#.to_string())]);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &relay, 10, false) else { panic!("asked to confirm") };
+        assert!(st.unsupported && !publish.contains(&"profile".to_string()));
+        assert_eq!((lib.profile.name.as_str(), &st.snapshot.profile), ("Sam", &ProfileDoc::default()));
+        // once it can be read, the one already there wins as on any join
+        relay.insert("profile".into(), r#"{"v":1,"name":{"value":"Alex","at":5}}"#.into());
+        cycle(&mut lib, &mut st, &relay, 20, false);
+        assert_eq!(lib.profile.name, "Alex");
     }
 
     #[test]

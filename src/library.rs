@@ -482,9 +482,19 @@ pub struct Library {
     pub covers: BTreeMap<String, String>,
     /// A playlist's stable id by name, so a rename on one device isn't a new playlist on another.
     pub playlist_ids: BTreeMap<String, String>,
+    /// Your name and picture, the same on every device you sync.
+    pub profile: Profile,
     /// `library.json` existed but didn't parse: saving over it would destroy what's there.
     #[serde(skip)]
     pub load_failed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    /// A small square JPEG in base64; empty when there is none.
+    pub picture: String,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -548,6 +558,7 @@ impl Default for Library {
             qpos: 0,
             covers: BTreeMap::new(),
             playlist_ids: BTreeMap::new(),
+            profile: Profile::default(),
             load_failed: false,
         }
     }

@@ -82,6 +82,7 @@ object Ic {
     const val PROHIBIT = "\uE3DE"
     const val QUEUE = "\uE6AC"
     const val RADIO = "\uE77E"
+    const val QR_CODE = "\uE3E6"
     const val REPEAT = "\uE3F6"
     const val REPEAT_ONCE = "\uE3F8"
     const val SHUFFLE = "\uE422"

@@ -145,6 +145,13 @@ private fun satAdd(a: Long, b: Long) = if (a > Long.MAX_VALUE - b) Long.MAX_VALU
 /** Timestamps are unsigned on the desktop: a negative one is a malformed doc there too. */
 private fun <E : Entry<E>> SyncSet<E>.valid() = items.all { it.at >= 0 } && gone.all { it.at >= 0 }
 
+/** One value and when it was set; `at` is 0 until it first syncs. */
+@Serializable
+data class Stamped(val value: String = "", val at: Long = 0)
+
+@Serializable
+data class ProfileDoc(val name: Stamped = Stamped(), val picture: Stamped = Stamped())
+
 @Serializable
 data class Docs(
     var favorites: SyncSet<TrackEntry> = SyncSet(),
@@ -152,12 +159,14 @@ data class Docs(
     var index: SyncSet<ListEntry> = SyncSet(),
     /** `playlist:<id>` documents by playlist id */
     var lists: Map<String, ListDoc> = emptyMap(),
+    var profile: ProfileDoc = ProfileDoc(),
 ) {
     /** One document as it goes on the wire, without tombstones older than 90 days at `now`; null for an unknown name. */
     fun docJson(name: String, now: Long): String? = when (name) {
         "favorites" -> wire(InSet(pruned(favorites, now)))
         "feedback" -> feedback.let { f -> wire(FeedbackDoc(pruned(f.unliked, now), pruned(f.hidden, now), pruned(f.artists, now), pruned(f.genres, now))) }
         "playlists" -> wire(InSet(pruned(index, now)))
+        "profile" -> wire(profile)
         else -> {
             val l = if (name.startsWith("playlist:")) lists[name.removePrefix("playlist:")] else null
             l?.let { wire(ListDoc(it.orderAt, it.order, pruned(it.set, now))) }
@@ -176,6 +185,7 @@ data class Docs(
                     require(f.unliked.valid() && f.hidden.valid() && f.artists.valid() && f.genres.valid())
                 }
                 "playlists" -> index = wireJson.decodeFromJsonElement<InSet<SyncSet<ListEntry>>>(doc).set.also { require(it.valid()) }
+                "profile" -> profile = wireJson.decodeFromJsonElement<ProfileDoc>(doc).also { require(it.name.at >= 0 && it.picture.at >= 0) }
                 else -> {
                     val id = name.removePrefix("playlist:")
                     require(name.startsWith("playlist:") && id.isNotEmpty())
@@ -258,7 +268,7 @@ fun view(lib: Library, snapshot: Docs): Docs {
         }
         lists[pid] = ListDoc(0, order, SyncSet(items))
     }
-    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists)
+    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists, ProfileDoc(Stamped(lib.profile.name), Stamped(lib.profile.picture)))
 }
 
 private fun <E : Entry<E>> diffSet(view: SyncSet<E>, snap: SyncSet<E>, now: Long, changed: (E, E) -> Boolean = { _, _ -> false }, eff: (E) -> Long = { it.at }): SyncSet<E> {
@@ -285,6 +295,10 @@ private fun newestAdd(l: ListDoc) = l.set.items.maxOfOrNull { it.at } ?: 0
 /** When a playlist was last added to: songs added after it was deleted bring it back. */
 private fun effective(e: ListEntry, lists: Map<String, ListDoc>) = maxOf(e.at, lists[e.id]?.let(::newestAdd) ?: 0)
 
+private fun stamp(view: Stamped, snap: Stamped, now: Long) = if (view.value == snap.value) snap else Stamped(view.value, after(now, snap.at))
+
+private fun latest(a: Stamped, b: Stamped) = if (firstNonZero(a.at.compareTo(b.at), cmpCodePoints(a.value, b.value)) >= 0) a else b
+
 /** The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`. */
 fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
     val index = diffSet(view.index, snapshot.index, now, { v, s -> v.name != s.name || v.pinned != s.pinned || v.cover != s.cover }) { effective(it, snapshot.lists) }
@@ -306,6 +320,7 @@ fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
         FeedbackDoc(diffSet(v.unliked, s.unliked, now), diffSet(v.hidden, s.hidden, now), diffSet(v.artists, s.artists, now), diffSet(v.genres, s.genres, now)),
         index,
         lists,
+        ProfileDoc(stamp(view.profile.name, snapshot.profile.name, now), stamp(view.profile.picture, snapshot.profile.picture, now)),
     )
 }
 
@@ -369,6 +384,7 @@ fun merge(a: Docs, b: Docs): Docs {
         FeedbackDoc(mergeSet(fa.unliked, fb.unliked), mergeSet(fa.hidden, fb.hidden), mergeSet(fa.artists, fb.artists), mergeSet(fa.genres, fb.genres)),
         index,
         lists,
+        ProfileDoc(latest(a.profile.name, b.profile.name), latest(a.profile.picture, b.profile.picture)),
     )
 }
 
@@ -403,6 +419,8 @@ fun apply(merged: Docs, lib: Library) {
     fb.hidden.setAll(rebuild(fb.hidden, name, m.hidden.items, plain, false, ::isLocal))
     fb.hiddenArtists.setAll(rebuild(fb.hiddenArtists, name, m.artists.items, plain, false, never))
     fb.hiddenGenres.setAll(rebuild(fb.hiddenGenres, name, m.genres.items, plain, false, never))
+
+    lib.profile = Profile(merged.profile.name.value, merged.profile.picture.value)
 
     val live = merged.index.items.map { it.id }.toSet()
     val names = lib.playlistIds.entries.associate { (n, id) -> id to n }
@@ -489,6 +507,7 @@ fun fingerprint(lib: Library): Long {
     val fb = lib.feedback
     tracks(fb.unliked)
     strs(fb.hidden); strs(fb.hiddenArtists); strs(fb.hiddenGenres)
+    str(lib.profile.name); str(lib.profile.picture)
     out.flush()
     return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())).long
 }
@@ -611,14 +630,20 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     if (listsHeld) theirs.lists = emptyMap()
     val ids = lib.playlistIds
     val local = diff(view(lib, st.snapshot), st.snapshot, now)
+    // a device that joins takes the profile that is already there; its own only fills what that one lacks
+    fun joining(was: Stamped, mine: Stamped, there: Stamped) = if (was.at == 0L && there.value.isNotEmpty()) Stamped() else mine
+    val was = st.snapshot.profile
+    local.profile = local.profile.let { ProfileDoc(joining(was.name, it.name, theirs.profile.name), joining(was.picture, it.picture, theirs.profile.picture)) }
     if (!confirmed && needsConfirm(st.snapshot, local)) {
         lib.playlistIds = ids
         return Cycle.Confirm(removals(st.snapshot, local))
     }
     val merged = merge(local, theirs)
     apply(merged, lib)
+    // not agreed with anyone yet: still this device's change once the profile can be read
+    if ("profile" in held) merged.profile = was
     val full = fullDue(st, now)
-    val names = listOf("favorites", "feedback", "playlists") + merged.lists.keys.map { "playlist:$it" }
+    val names = listOf("favorites", "feedback", "playlists") + listOf("profile").filter { merged.profile != ProfileDoc() } + merged.lists.keys.map { "playlist:$it" }
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     fun stale(name: String) = full || merged.docJson(name, now) != (if (name in remote) theirs.docJson(name, now) else null)
     val publish = names.filter { it !in held && !(listsHeld && it.startsWith("playlist:")) && stale(it) }
@@ -642,6 +667,7 @@ fun keepRemoved(lib: Library, snapshot: Docs, now: Long) {
         FeedbackDoc(unremove(f.unliked, s.unliked), unremove(f.hidden, s.hidden), unremove(f.artists, s.artists), unremove(f.genres, s.genres)),
         unremove(local.index, snapshot.index),
         local.lists.mapValuesTo(byId<ListDoc>()) { (pid, l) -> snapshot.lists[pid]?.let { l.copy(set = unremove(l.set, it.set)) } ?: l },
+        local.profile,
     )
     apply(merge(kept, snapshot), lib)
 }

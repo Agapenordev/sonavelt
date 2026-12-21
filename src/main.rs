@@ -22,6 +22,7 @@ mod updater;
 mod viz;
 
 use art::ArtCache;
+use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
 use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
@@ -151,7 +152,8 @@ enum Msg {
     ArtistPhotos(Vec<(String, sources::ArtistPhoto)>),
     ArtistIdeas(Vec<(sources::ArtistInfo, String)>),
     /// The picture chosen for your profile, saved; None when the dialog was cancelled
-    Avatar(Option<Result<(), String>>),
+    /// The picture chosen for the profile, as it is kept in the library; `None` when the dialog was closed.
+    Avatar(Option<Result<String, String>>),
     /// Whether YouTube could be reached.
     Online(bool),
     /// Songs to suggest under a playlist.
@@ -209,20 +211,20 @@ enum Tab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Category {
+    Profile,
     Appearance,
     Playback,
     Library,
-    Sync,
     Recommendations,
     App,
     Shortcuts,
 }
 
 const CATEGORIES: [(Category, &str, &str); 7] = [
+    (Category::Profile, icon::USER, "Profile and sync"),
     (Category::Appearance, icon::PALETTE, "Appearance"),
     (Category::Playback, icon::WAVEFORM, "Playback"),
     (Category::Library, icon::HARD_DRIVE, "Library"),
-    (Category::Sync, icon::ARROWS_CLOCKWISE, "Sync"),
     (Category::Recommendations, icon::SPARKLE, "Recommendations"),
     (Category::App, icon::MONITOR, "App"),
     (Category::Shortcuts, icon::KEYBOARD, "Shortcuts"),
@@ -415,7 +417,7 @@ struct App {
     artist_photos: HashMap<String, sources::ArtistPhoto>,
     /// Artists like the ones you play, each with the one of yours that led to it
     artist_ideas: Vec<(sources::ArtistInfo, String)>,
-    /// Your profile picture, from `avatar.png` in the config folder
+    /// Your profile picture, from the library's profile
     avatar: Option<egui::TextureHandle>,
     /// Non-music parts per YouTube video, looked up when it starts.
     offtopic: HashMap<String, Vec<(f64, f64)>>,
@@ -440,7 +442,7 @@ struct App {
     sync_confirm: Option<(BTreeMap<String, String>, Vec<String>, usize)>,
     /// The docs on their way to the relays are the weekly full set.
     sync_full: bool,
-    /// The pairing code is showing in Settings > Sync.
+    /// The pairing code is showing in Settings > Profile and sync.
     sync_pair: bool,
     /// The link or key pasted to join, and why it didn't work.
     sync_join: String,
@@ -554,7 +556,7 @@ impl App {
             marks: HashMap::new(),
             artist_photos: HashMap::new(),
             artist_ideas: vec![],
-            avatar: avatar_texture(&ctx),
+            avatar: None,
             picker: None,
             pick_query: String::new(),
             genre_input: String::new(),
@@ -637,6 +639,17 @@ impl App {
                 Msg::MissingDownloads(missing)
             });
         }
+        // before syncing profiles, the picture was a file of its own
+        if app.lib.profile.picture.is_empty()
+            && !app.lib.load_failed
+            && let Ok(picture) = profile_picture(&old_avatar_path())
+        {
+            app.lib.profile.picture = picture;
+            if app.lib.try_save().is_ok() {
+                let _ = std::fs::remove_file(old_avatar_path());
+            }
+        }
+        app.avatar = avatar_texture(&app.ctx, &app.lib.profile.picture);
         app.spawn("tools", || Msg::ToolsMissing(tools::missing()));
         app.check_update(true);
         if app.home.stale() {
@@ -1330,6 +1343,7 @@ impl App {
         let now = unix_now();
         let full = sync::full_due(st, now);
         let saved = st.snapshot.clone();
+        let picture = self.lib.profile.picture.clone();
         let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
             sync::Cycle::Confirm(n) => {
                 self.sync_confirm = Some((remote, answered, n));
@@ -1338,6 +1352,9 @@ impl App {
             }
             sync::Cycle::Done { publish } => publish,
         };
+        if self.lib.profile.picture != picture {
+            self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
+        }
         // the library first: a snapshot ahead of the file would turn the songs the file lacks into removals
         if let Err(e) = self.lib.try_save() {
             // back to what sync.json holds, so saving the relays later can't put this snapshot beside the old file
@@ -1674,7 +1691,11 @@ impl App {
                 Msg::Avatar(saved) => {
                     self.busy.remove("avatar");
                     match saved {
-                        Some(Ok(())) => self.avatar = avatar_texture(&self.ctx),
+                        Some(Ok(picture)) => {
+                            self.lib.profile.picture = picture;
+                            self.lib.save();
+                            self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
+                        }
                         Some(Err(e)) => self.toast(e),
                         None => {}
                     }
@@ -1924,7 +1945,7 @@ impl App {
         if self.recording_shortcut.is_some() && (self.view != View::Settings || self.category != Category::Shortcuts) {
             self.recording_shortcut = None;
         }
-        if (self.view != View::Settings || self.category != Category::Sync) && (self.sync_pair || self.sync_relays.is_some() || !self.sync_join.is_empty()) {
+        if (self.view != View::Settings || self.category != Category::Profile) && (self.sync_pair || self.sync_relays.is_some() || !self.sync_join.is_empty()) {
             // the pairing code and a pasted link are secrets: they go when the section closes
             self.sync_pair = false;
             self.sync_join.clear();
@@ -2448,6 +2469,7 @@ impl App {
                         }
                         self.lib = lib;
                         self.lib.save();
+                        self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
                         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
                         self.apply_sound();
                         self.toast("Library restored from backup");
@@ -3870,19 +3892,14 @@ impl App {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| self.notifications(ui));
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-            let p = ui.painter();
-            match &self.avatar {
-                Some(tex) => {
-                    egui::Image::new((tex.id(), Vec2::splat(28.0))).corner_radius(14).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(28.0)));
-                }
-                None => {
-                    p.circle_filled(r.center(), 14.0, accent.gamma_multiply(0.35));
-                    p.text(r.center(), egui::Align2::CENTER_CENTER, icon::USER, FontId::proportional(16.0), TEXT);
-                }
-            }
+            paint_avatar(ui, self.avatar.as_ref(), r.center(), 14.0, accent);
             ui.painter().circle_stroke(r.center(), 14.0, Stroke::new(1.0, white(40)));
-            if resp.on_hover_text("Profile").clicked() {
-                self.category = Category::Appearance;
+            let name = self.lib.profile.name.trim();
+            let named = !name.is_empty()
+                && ui.available_width() > 240.0
+                && ui.add(egui::Label::new(RichText::new(name).size(14.0).color(TEXT2)).selectable(false).sense(Sense::click())).clicked();
+            if resp.on_hover_text("Profile and sync").clicked() || named {
+                self.category = Category::Profile;
                 self.set_view(View::Settings);
             }
         });
@@ -4973,26 +4990,46 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// Where your profile picture is kept, as a square PNG.
-fn avatar_path() -> std::path::PathBuf {
+/// Where the profile picture was kept before it moved into the library.
+fn old_avatar_path() -> std::path::PathBuf {
     dirs::config_dir().unwrap_or_default().join("sonavelt").join("avatar.png")
 }
 
-fn avatar_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let img = image::open(avatar_path()).ok()?.to_rgba8();
+fn avatar_texture(ctx: &egui::Context, picture: &str) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(&BASE64.decode(picture).ok()?).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(ctx.load_texture("avatar", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img), egui::TextureOptions::LINEAR))
 }
 
-/// Crop the middle square of a picture and keep it small enough for the profile circle.
-fn save_avatar(from: &std::path::Path) -> Result<(), String> {
-    let img = image::open(from).map_err(|e| format!("Couldn't open that picture: {e}"))?;
+/// The middle square of a picture as a small JPEG in base64, light enough to sync.
+fn profile_picture(from: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(from).map_err(|e| format!("Couldn't open that picture: {e}"))?;
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("Couldn't open that picture: {e}"))?;
     let side = img.width().min(img.height());
     let square = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
-    let small = square.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
-    let to = avatar_path();
-    let _ = std::fs::create_dir_all(to.parent().unwrap());
-    small.save(&to).map_err(|e| format!("Couldn't save the picture: {e}"))
+    let small = square.resize_exact(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8();
+    // JPEG has no transparency: clear parts turn black, as on Android
+    let rgb = image::RgbImage::from_fn(256, 256, |x, y| {
+        let [r, g, b, a] = small.get_pixel(x, y).0;
+        image::Rgb([r, g, b].map(|c| (c as u16 * a as u16 / 255) as u8))
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&rgb).map_err(|e| format!("Couldn't save the picture: {e}"))?;
+    Ok(BASE64.encode(jpeg))
+}
+
+/// Your picture in a circle, or a person mark until you pick one.
+fn paint_avatar(ui: &Ui, picture: Option<&egui::TextureHandle>, center: egui::Pos2, radius: f32, accent: Color32) {
+    match picture {
+        Some(tex) => {
+            let size = Vec2::splat(radius * 2.0);
+            egui::Image::new((tex.id(), size)).corner_radius(radius as u8).paint_at(ui, Rect::from_center_size(center, size));
+        }
+        None => {
+            ui.painter().circle_filled(center, radius, accent.gamma_multiply(0.35));
+            ui.painter().text(center, egui::Align2::CENTER_CENTER, icon::USER, FontId::proportional(radius.mul_add(0.5, 9.0)), TEXT);
+        }
+    }
 }
 
 fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -5652,7 +5689,7 @@ impl App {
         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
         self.art = ArtCache::new(&self.ctx); // textures belonged to the old renderer
         self.logo = logo_texture(&self.ctx);
-        self.avatar = avatar_texture(&self.ctx);
+        self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
         self.view_since = 0.0;
         self.sync_pair = false;
         self.seen = HashSet::from([(std::mem::discriminant(&self.view), 0)]);
@@ -6068,34 +6105,8 @@ impl App {
                     egui::Frame::new().fill(white(8)).corner_radius(14).stroke(Stroke::new(1.0, HAIR)).inner_margin(Margin::symmetric(20, 6)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         match self.category {
+                            Category::Profile => self.profile_settings(ui, accent),
                             Category::Appearance => {
-                                let mut choose = false;
-                                let mut remove = false;
-                                let choosing = self.busy.contains("avatar");
-                                row(ui, "Profile picture", "Shown at the top right of every page", |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                                        match &self.avatar {
-                                            Some(tex) => egui::Image::new((tex.id(), Vec2::splat(40.0))).corner_radius(20).paint_at(ui, r),
-                                            None => {
-                                                ui.painter().circle_filled(r.center(), 20.0, accent.gamma_multiply(0.35));
-                                                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon::USER, FontId::proportional(18.0), TEXT);
-                                            }
-                                        }
-                                        ui.add_space(8.0);
-                                        choose = ui.add_enabled(!choosing, egui::Button::new(if choosing { "Choosing…" } else { "Choose picture" })).clicked();
-                                        if self.avatar.is_some() {
-                                            remove = ui.button("Remove").clicked();
-                                        }
-                                    });
-                                });
-                                if choose {
-                                    self.spawn("avatar", || Msg::Avatar(picker::image().map(|p| save_avatar(&p))));
-                                }
-                                if remove {
-                                    let _ = std::fs::remove_file(avatar_path());
-                                    self.avatar = None;
-                                }
                                 let s = &mut self.lib.settings;
                                 row(ui, "Background", "What fills the window behind everything", |ui| {
                                     segmented(
@@ -6233,7 +6244,6 @@ impl App {
                                     });
                                 });
                             }
-                            Category::Sync => self.sync_settings(ui, accent),
                             Category::Recommendations => {
                                 let s = &mut self.lib.settings;
                                 row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
@@ -6495,13 +6505,81 @@ impl App {
 }
 
 impl App {
-    /// Settings > Sync: turn it on or join; once on, how it's going, pairing another device, the relays, turning it off.
-    fn sync_settings(&mut self, ui: &mut Ui, accent: Color32) {
-        const ABOUT: &str = "Keep your liked songs and playlists the same on all your devices. Encrypted, no account";
+    /// Settings > Profile and sync: your picture and name, then the same profile and library on your other devices.
+    fn profile_settings(&mut self, ui: &mut Ui, accent: Color32) {
+        let (mut choose, mut remove, mut named) = (false, false, false);
+        let choosing = self.busy.contains("avatar");
+        row(ui, "Picture", "Shown at the top right of every page", |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                paint_avatar(ui, self.avatar.as_ref(), r.center(), 28.0, accent);
+                ui.add_space(8.0);
+                choose = ui.add_enabled(!choosing, egui::Button::new(if choosing { "Choosing…" } else { "Choose picture" })).clicked();
+                if self.avatar.is_some() {
+                    remove = ui.button("Remove").clicked();
+                }
+            });
+        });
+        row(ui, "Name", "Shown beside your picture", |ui| {
+            let w = ui.available_width().min(260.0);
+            named = ui.add(input(&mut self.lib.profile.name, "Your name", w, 14.0).char_limit(40)).lost_focus();
+        });
+        if choose {
+            self.spawn("avatar", || Msg::Avatar(picker::image().map(|p| profile_picture(&p))));
+        }
+        if remove {
+            self.lib.profile.picture.clear();
+            self.avatar = None;
+        }
+        if remove || named {
+            self.lib.save();
+        }
+        self.sync_settings(ui, accent);
+    }
+
+    /// Where the link from another device goes. Joining while sync is on swaps this device's key for that one.
+    fn sync_join_row(&mut self, ui: &mut Ui, title: &str, desc: &str) {
         // a sync still on its way back belongs to the key before, so a new key waits for it
         let settling = self.busy.contains("sync");
+        let mut join = false;
+        row(ui, title, desc, |ui| {
+            ui.horizontal(|ui| {
+                let hint = format!("{}  Paste the sync link here", icon::LINK);
+                let r = ui.add(input(&mut self.sync_join, &hint, ui.available_width().min(260.0), 14.0).password(true));
+                let ready = !settling && !self.sync_join.trim().is_empty();
+                join = ui.add_enabled(ready, egui::Button::new("Join")).clicked() || (ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+            });
+            if let Some(note) = &self.sync_join_note {
+                ui.add_space(4.0);
+                ui.label(RichText::new(note).size(13.0).color(TEXT2));
+            }
+        });
+        if !join {
+            return;
+        }
+        let begun = sync::parse_pair(&self.sync_join).and_then(|(nsec, relays)| {
+            if self.sync.as_ref().is_some_and(|st| st.nsec == nsec) {
+                return Err("This device already syncs with that link".into());
+            }
+            self.sync_begin(nsec, relays)
+        });
+        match begun {
+            Ok(()) => {
+                self.sync_join.clear();
+                self.sync_join_note = None;
+                self.sync_pair = false;
+                self.toast("Joined your other device");
+            }
+            Err(e) => self.sync_join_note = Some(e),
+        }
+    }
+
+    /// Turn sync on or join; once on, how it's going, pairing another device, the relays, turning it off.
+    fn sync_settings(&mut self, ui: &mut Ui, accent: Color32) {
+        const ABOUT: &str = "Keep your profile, liked songs and playlists the same on all your devices. Encrypted, no account";
+        let settling = self.busy.contains("sync");
         let Some(st) = &self.sync else {
-            let (mut on, mut join) = (false, false);
+            let mut on = false;
             row(ui, "Sync", ABOUT, |ui| {
                 if settling {
                     ui.spinner();
@@ -6509,31 +6587,11 @@ impl App {
                     on = pill(ui, "Turn on sync", accent, INK).clicked();
                 }
             });
-            row(ui, "Join from another device", "Paste the link from Add a device on your other device", |ui| {
-                ui.horizontal(|ui| {
-                    let r =
-                        ui.add(input(&mut self.sync_join, &format!("{}  Sync link or key", icon::LINK), ui.available_width().min(260.0), 14.0).password(true));
-                    let ready = !settling && !self.sync_join.trim().is_empty();
-                    join = ui.add_enabled(ready, egui::Button::new("Join")).clicked() || (ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                });
-                if let Some(note) = &self.sync_join_note {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(note).size(13.0).color(TEXT2));
-                }
-            });
+            self.sync_join_row(ui, "Already syncing another device?", "Choose Add a device there, copy its link and paste it here");
             if on {
                 let relays = relay::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
                 if let Err(e) = self.sync_begin(relay::Identity::generate().nsec(), relays) {
                     self.toast(e);
-                }
-            }
-            if join {
-                match sync::parse_pair(&self.sync_join).and_then(|(nsec, relays)| self.sync_begin(nsec, relays)) {
-                    Ok(()) => {
-                        self.sync_join.clear();
-                        self.sync_join_note = None;
-                    }
-                    Err(e) => self.sync_join_note = Some(e),
                 }
             }
             return;
@@ -6550,10 +6608,10 @@ impl App {
             }
         });
         let desc = match uri {
-            Some(_) => "Anyone with this code can read your library. Only scan it with your own devices",
-            None => "Show a code to scan on your phone, or a link to paste on another computer",
+            Some(_) => "On your phone, tap your picture in Sonavelt, then Scan code. Keep the code private: anyone with it can read your library",
+            None => "Show a code to scan on your phone, or a link to paste on another device",
         };
-        row(ui, "Your devices", desc, |ui| match &uri {
+        row(ui, "Add a device", desc, |ui| match &uri {
             Some(uri) => {
                 qr(ui, uri, 200.0);
                 ui.add_space(12.0);
@@ -6568,11 +6626,12 @@ impl App {
                 });
             }
             None => {
-                if ui.button("Add a device").clicked() {
+                if pill(ui, "Add a device", accent, INK).clicked() {
                     pair = Some(true);
                 }
             }
         });
+        self.sync_join_row(ui, "Join another device instead", "Paste its link to sync with that device. Your songs here are added to its library");
         let text = self.sync_relays.get_or_insert(saved);
         row(ui, "Relays", "Public Nostr relays that keep your encrypted library. One address per line", |ui| {
             ui.add(
@@ -6624,7 +6683,7 @@ impl App {
     }
 }
 
-/// The line under Status in Settings > Sync.
+/// The line under Status in Settings > Profile and sync.
 fn sync_line(status: &SyncStatus, st: &sync::SyncState, asking: bool, now: u64) -> String {
     if asking {
         return "Waiting for your answer".into();

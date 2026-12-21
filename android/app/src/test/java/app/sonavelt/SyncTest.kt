@@ -587,6 +587,35 @@ class SyncTest {
         assertFalse("feedback" in publish)
     }
 
+    @Test fun joiningTakesTheProfileAlreadyThere() {
+        val a = Library().apply { profile = Profile("Sam") }
+        val b = Library().apply { profile = Profile("Phone", "cGlj") }
+        val sa = SyncState(lastFull = now)
+        val sb = SyncState(lastFull = now)
+        val relay = mutableMapOf<String, String>()
+        fun sync(lib: Library, st: SyncState, at: Long) = done(cycle(lib, st, relay.toMap(), at, false)).also { names -> names.forEach { relay[it] = st.snapshot.docJson(it, at)!! } }
+        sync(a, sa, now); sync(b, sb, now + 10); sync(a, sa, now + 20)
+        assertEquals(Profile("Sam", "cGlj"), a.profile)
+        assertEquals(a.profile, b.profile)
+        // after that the newest edit wins, also a removal
+        b.profile = Profile("Sam B")
+        sync(b, sb, now + 30); sync(a, sa, now + 40)
+        assertEquals(Profile("Sam B"), a.profile)
+        assertTrue(sync(b, sb, now + 50).isEmpty())
+    }
+
+    @Test fun newerProfileIsLeftAlone() {
+        val lib = Library().apply { profile = Profile("Sam") }
+        val st = SyncState(lastFull = now)
+        assertFalse("profile" in done(cycle(lib, st, mapOf("profile" to """{"v":2}"""), now, false)))
+        assertTrue(st.unsupported)
+        assertEquals("Sam", lib.profile.name)
+        assertEquals(ProfileDoc(), st.snapshot.profile)
+        // once it can be read, the one already there wins as on any join
+        done(cycle(lib, st, mapOf("profile" to """{"v":1,"name":{"value":"Alex","at":5}}"""), now + 10, false))
+        assertEquals("Alex", lib.profile.name)
+    }
+
     @Test fun cyclePublishesWhenRemoteDiffersEvenIfSnapshotMatches() {
         val lib = Library()
         lib.favorites += yt("a")
