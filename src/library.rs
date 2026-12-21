@@ -480,6 +480,11 @@ pub struct Library {
     pub qpos: usize,
     /// A playlist's own picture, by playlist name: the cover of an imported Spotify playlist.
     pub covers: BTreeMap<String, String>,
+    /// A playlist's stable id by name, so a rename on one device isn't a new playlist on another.
+    pub playlist_ids: BTreeMap<String, String>,
+    /// `library.json` existed but didn't parse: saving over it would destroy what's there.
+    #[serde(skip)]
+    pub load_failed: bool,
 }
 
 /// What you've told Sonavelt you don't want, so recommendations stop offering it.
@@ -542,6 +547,8 @@ impl Default for Library {
             queue: vec![],
             qpos: 0,
             covers: BTreeMap::new(),
+            playlist_ids: BTreeMap::new(),
+            load_failed: false,
         }
     }
 }
@@ -562,11 +569,17 @@ pub fn migrate_from_rustwave() {
 
 impl Library {
     pub fn load() -> Self {
-        let file = path();
+        Self::load_from(&path())
+    }
+
+    fn load_from(file: &std::path::Path) -> Self {
         if matches!(file.try_exists(), Ok(false)) {
             return Self { setup_pending: true, ..Self::default() };
         }
-        let mut lib: Self = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let parsed: Option<Self> = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let load_failed = parsed.is_none();
+        let mut lib = parsed.unwrap_or_default();
+        lib.load_failed = load_failed;
         let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
         for t in lists.flatten() {
             t.title = plain_text(&t.title);
@@ -634,6 +647,9 @@ impl Library {
         }
         if let Some(cover) = self.covers.remove(from) {
             self.covers.insert(name.to_owned(), cover);
+        }
+        if let Some(id) = self.playlist_ids.remove(from) {
+            self.playlist_ids.insert(name.to_owned(), id);
         }
         Some(name.to_owned())
     }
@@ -887,9 +903,48 @@ pub fn from_spotify_csv(text: &str) -> Vec<(String, String, Option<f64>)> {
         .collect()
 }
 
+/// A fresh playlist id: 16 hex chars from a randomly keyed hasher and the clock.
+#[allow(dead_code)] // used by the sync tasks that follow
+pub fn new_playlist_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    format!("{:016x}", h.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_id_follows_rename() {
+        let mut lib = Library::default();
+        lib.playlists.insert("A".into(), vec![]);
+        lib.playlist_ids.insert("A".into(), "x".into());
+        lib.rename_playlist("A", "B");
+        assert_eq!(lib.playlist_ids, BTreeMap::from([("B".to_owned(), "x".to_owned())]));
+    }
+
+    #[test]
+    fn bad_library_sets_load_failed() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-lib-{}", new_playlist_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("library.json");
+        assert!(!Library::load_from(&file).load_failed);
+        std::fs::write(&file, "not json {").unwrap();
+        assert!(Library::load_from(&file).load_failed);
+        std::fs::write(&file, "{}").unwrap();
+        assert!(!Library::load_from(&file).load_failed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_playlist_id_is_16_hex() {
+        let id = new_playlist_id();
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_ne!(id, new_playlist_id());
+    }
 
     #[test]
     fn old_libraries_keep_their_background_and_start_without_downloads() {
