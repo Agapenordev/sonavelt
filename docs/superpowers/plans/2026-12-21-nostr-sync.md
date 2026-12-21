@@ -53,10 +53,10 @@ Set<E>      : {"items":[E...],"gone":[Gone...]}
 favorites   : {"v":1,"set":Set<Track entry>}
 feedback    : {"v":1,"unliked":Set<Track entry>,"hidden":Set<Plain>,"artists":Set<Plain>,"genres":Set<Plain>}
 playlists   : {"v":1,"set":Set<{"id":"<pid>","at":t,"name":"Gym","pinned":false,"cover":null}>}
-playlist:<p>: {"v":1,"order_at":t,"order":["y:abc","y:def","y:abc#2"],"set":Set<Track entry>}
+playlist:<p>: {"v":1,"order_at":t,"order":["y:abc","y:def","y:abc #2"],"set":Set<Track entry>}
 ```
 
-A playlist entry's id is the track key, plus `#n` for its n-th repeat (n ≥ 2). Playlist ids are 16 random
+A playlist entry's id is the track key, plus ` #n` (a space, then `#n`) for its n-th repeat (n ≥ 2); the space keeps a radio URL ending in `#2` from reading as a repeat. Playlist ids are 16 random
 hex chars.
 
 **Set merge:** per id, take the latest add and the latest gone; the id is present when `add.at >= gone.at`.
@@ -77,7 +77,10 @@ with the same `at`: the entry whose fields compare greater wins (track: title, a
 duration in that order, null lowest; list entry: name, pinned, cover, false < true). Same `order_at`:
 the side whose `order` list is greater element by element goes first. `diff` stamps a change to
 something seen at `t` with `max(now, t + 1)`, and a re-add after a tombstone at `g` with `max(now, g)`,
-so a device with a slow clock still overrides its own earlier state. `doc_json` sorts `items` and `gone`
+so a device with a slow clock still overrides its own earlier state. An index tombstone is
+stamped `max(now, effective + 1)`, where effective is rule 1's time (entry `at` or newest song). All string
+comparisons and sorts use Unicode code point order (Rust `str` order; Kotlin must compare code points,
+not UTF-16 units). Durations compare numerically, with `-0.0 == 0.0`. `doc_json` sorts `items` and `gone`
 by id. A playlist the index tombstones keeps its list doc unchanged; the index decides it is gone.
 
 ## Review Focus
