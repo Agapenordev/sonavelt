@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
@@ -265,7 +266,7 @@ private fun LazyListScope.searchStart(app: AppState, width: Dp, go: (String) -> 
         val gap = 12.dp
         val (cols, w) = cardColumns(width, 160.dp, gap)
         items(GENRES.sortedBy { genreName(it) }.chunked(cols)) { row ->
-            Row(Modifier.padding(bottom = gap), horizontalArrangement = Arrangement.spacedBy(gap)) { row.forEach { g -> GenreTile(g, Modifier.width(w)) { go(g) } } }
+            Row(Modifier.padding(bottom = gap), horizontalArrangement = Arrangement.spacedBy(gap)) { row.forEach { g -> IconTile(genreName(g), genreIcon(g), Modifier.width(w)) { go(g) } } }
         }
         return
     }
@@ -288,14 +289,14 @@ private fun LazyListScope.searchStart(app: AppState, width: Dp, go: (String) -> 
     }
 }
 
-/** A genre as a tile: its name, and its mark tilted into the corner, cut off by the edge. */
+/** A place or a genre as a tile: its name, and its mark tilted into the corner, cut off by the edge. */
 @Composable
-private fun GenreTile(tag: String, modifier: Modifier, onClick: () -> Unit) {
+private fun IconTile(label: String, glyph: String, modifier: Modifier, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     Box(modifier.height(88.dp).clip(RoundedCornerShape(12.dp)).background(white((14 + 10 * h).toInt())).tap(src, onClick = onClick)) {
-        T(genreName(tag), 17, TEXT, SemiBold, modifier = Modifier.padding(start = 14.dp, top = 12.dp))
-        Icon(genreIcon(tag), 56, white((60 + 50 * h).toInt()), Modifier.align(Alignment.BottomEnd).offset(x = 8.dp, y = 10.dp).graphicsLayer { rotationZ = 17f - 8f * h })
+        T(label, 17, TEXT, SemiBold, modifier = Modifier.padding(start = 14.dp, top = 12.dp))
+        Icon(glyph, 56, white((60 + 50 * h).toInt()), Modifier.align(Alignment.BottomEnd).offset(x = 8.dp, y = 10.dp).graphicsLayer { rotationZ = 17f - 8f * h })
     }
 }
 
@@ -351,7 +352,7 @@ fun RadioPage(app: AppState) = Page { width ->
 // ---------- Library ----------
 
 @Composable
-fun NavItem(glyph: String, label: String, count: Int? = null, dot: Color? = null, onClick: () -> Unit) {
+fun NavItem(glyph: String, label: String, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     Row(
@@ -360,64 +361,70 @@ fun NavItem(glyph: String, label: String, count: Int? = null, dot: Color? = null
     ) {
         Icon(glyph, 19, lerp(TEXT2, TEXT, h))
         T(label, 16, lerp(TEXT2, TEXT, h), modifier = Modifier.weight(1f).padding(start = 14.dp))
-        when {
-            dot != null -> Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
-            count != null && count > 0 -> T("$count", 14, MUTED)
-        }
     }
 }
 
-@Composable
-private fun Section(s: String) = T(s, 20, TEXT, SemiBold)
-
+/** What you played and heard, then your playlists as covers, Favorites first. Holding one opens its options. */
 @Composable
 fun LibraryPage(app: AppState) {
-    // copied: the library changes its lists in place, which a row holding on to them would never notice
-    val playlists = app.lib.playlists.mapValues { it.value.toList() }
-    Page {
+    val lib = app.lib
+    // copied: the library changes its lists in place, which rows holding on to them would never notice
+    val playlists = lib.playlists.map { (name, songs) -> name to songs.size }
+    val liked = lib.favorites.size
+    val importing = app.importing
+    Page { width ->
+        val gap = 16.dp
+        val (cols, cw) = cardColumns(width, 150.dp, gap)
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 20.dp)) {
                 LogoMark(Modifier.size(32.dp))
                 T("Sonavelt", 28, TEXT, SemiBold, modifier = Modifier.weight(1f).padding(start = 10.dp))
                 TopButtons(app)
             }
-            Row(Modifier.padding(top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { Section("Playlists") }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                IconTile("Recently played", Ic.CLOCK_COUNTER_CLOCKWISE, Modifier.weight(1f)) { app.go(View.Recent) }
+                IconTile("Heard on radio", Ic.BROADCAST, Modifier.weight(1f)) { app.go(View.Heard) }
+            }
+            Row(Modifier.padding(top = 24.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                T("Playlists", 22, TEXT, SemiBold, modifier = Modifier.weight(1f))
                 // its icon, not its touch area, ends at the margin
                 Box(Modifier.offset(x = 10.dp)) { IconBtn(Ic.PLUS, TEXT, iconSize = 21) { app.adding = true } }
             }
-            Shelf {
-                // an import fills in here, first, while its songs are looked up
-                app.importing?.let { job -> item(key = "importing") { ImportCard(job) } }
-                items(playlists.keys.toList(), key = { it }) { n ->
-                    val songs = playlists[n].orEmpty()
-                    val covers = app.lib.playlistCovers(n)
-                    Column(Modifier.width(140.dp).tap(onLong = { app.listMenu = n }) { app.go(View.Playlist(n)) }) {
-                        if (covers.isEmpty()) Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) { Icon(Ic.PLAYLIST, 32, MUTED) }
-                        else Collage(covers)
-                        Spacer(Modifier.height(8.dp))
-                        T(n, 15, TEXT, SemiBold)
-                        T(count(songs.size, "song"), 13, TEXT2)
-                    }
-                }
-                // with a playlist here already, the + above is enough
-                if (playlists.isEmpty()) item {
-                    Column(Modifier.width(140.dp).tap { app.adding = true }) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).border(1.dp, HAIR, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) { Icon(Ic.PLUS, 36, TEXT2) }
-                        Spacer(Modifier.height(8.dp))
-                        T("New or import", 15, TEXT, SemiBold)
-                    }
+        }
+        val cards = buildList<@Composable () -> Unit> {
+            add { ListCard("Favorites", count(liked, "song"), View.Favorites, app) { FavoritesCover(10, 52, Modifier.fillMaxSize()) } }
+            // an import fills in here while its songs are looked up
+            if (importing != null) add { ImportCard(importing) }
+            for ((name, n) in playlists) add {
+                val covers = app.lib.playlistCovers(name)
+                ListCard(name, count(n, "song"), View.Playlist(name), app) {
+                    if (covers.isNotEmpty()) Collage(covers)
+                    else Box(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(white(13)), contentAlignment = Alignment.Center) { Icon(Ic.PLAYLIST, 36, MUTED) }
                 }
             }
-            Box(Modifier.padding(top = 28.dp, bottom = 8.dp)) { Section("Your music") }
-            Column(Modifier.bleed(12.dp)) {
-                NavItem(Ic.HEART, "Favorites", app.lib.favorites.size) { app.go(View.Favorites) }
-                NavItem(Ic.CLOCK_COUNTER_CLOCKWISE, "Recently played") { app.go(View.Recent) }
-                NavItem(Ic.FOLDER_SIMPLE, "Your files") { app.go(View.Local) }
-                NavItem(Ic.BROADCAST, "Heard on radio") { app.go(View.Heard) }
-                NavItem(Ic.QUEUE, "Queue", app.queue.size) { app.go(View.Queue) }
+            // with a playlist here already, the + above is enough
+            if (playlists.isEmpty() && importing == null) add {
+                Column(Modifier.tap { app.adding = true }) {
+                    Box(Modifier.fillMaxWidth().aspectRatio(1f).border(1.dp, HAIR, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) { Icon(Ic.PLUS, 36, TEXT2) }
+                    T("New or import", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 10.dp))
+                }
             }
         }
+        items(cards.chunked(cols)) { row ->
+            Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(gap)) { row.forEach { card -> Box(Modifier.width(cw)) { card() } } }
+        }
+    }
+}
+
+/** A playlist in Library: its cover, name and size. */
+@Composable
+private fun ListCard(name: String, meta: String, view: View, app: AppState, cover: @Composable () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Column(Modifier.tap(src, onLong = { app.listMenu = view }) { app.go(view) }) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).scale(1f - 0.03f * h)) { cover() }
+        T(name, 15, TEXT, SemiBold, modifier = Modifier.padding(top = 10.dp))
+        T(meta, 13, TEXT2)
     }
 }
 
@@ -425,7 +432,7 @@ fun LibraryPage(app: AppState) {
 @Composable
 private fun ImportCard(job: Importing) {
     val done by produceState(job.done.get(), job) { while (true) { value = job.done.get(); kotlinx.coroutines.delay(200) } }
-    Column(Modifier.width(140.dp)) {
+    Column {
         Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) {
             job.cover?.let { ArtImage(picture(it, job.name), 8, Modifier.fillMaxSize()) }
             Box(Modifier.fillMaxSize().background(black(90)))
@@ -470,7 +477,13 @@ fun ListPage(app: AppState, view: View) {
     val lib = app.lib
     when (view) {
         View.Favorites -> Page {
-            item { Header("Favorites", count(lib.favorites.size, "song")); if (lib.favorites.isNotEmpty()) PlayButtons(app, { lib.favorites.toList() }); FilterBox(app, lib.favorites.size) }
+            item {
+                Box(Modifier.tap(onLong = { app.listMenu = view }) {}) {
+                    CoverHeader(app, emptyList(), "Playlist", "Favorites", count(lib.favorites.size, "song")) { FavoritesCover(12, 56, Modifier.fillMaxSize()) }
+                }
+                if (lib.favorites.isNotEmpty()) PlayButtons(app, { lib.favorites.toList() })
+                FilterBox(app, lib.favorites.size)
+            }
             if (lib.favorites.isEmpty()) item { EmptyState(app, Ghost.Covers(Ic.HEART), "No favorites yet", "Tap the heart on any song to keep it here", listOf(Go.Search)) }
             trackRows(app, lib.favorites.toList(), view, removable = true)
         }
@@ -499,7 +512,7 @@ fun PlaylistPage(app: AppState, name: String) {
     val list = app.lib.playlists[name]?.toList().orEmpty()
     Page {
         item {
-            Box(Modifier.tap(onLong = { app.listMenu = name }) {}) { CoverHeader(app, app.lib.playlistCovers(name), "Playlist", name, count(list.size, "song")) }
+            Box(Modifier.tap(onLong = { app.listMenu = View.Playlist(name) }) {}) { CoverHeader(app, app.lib.playlistCovers(name), "Playlist", name, count(list.size, "song")) }
             val add = @Composable { IconBtn(Ic.PLUS, null, 44.dp, 22) { app.picker = name } }
             if (list.isNotEmpty()) PlayButtons(app, { list }, add) else Box(Modifier.padding(bottom = 16.dp)) { Pill("Add songs", app.accent, INK, Ic.PLUS) { app.picker = name } }
             FilterBox(app, list.size)
@@ -586,7 +599,7 @@ private val CATEGORIES = listOf(
     Triple(Category.Profile, Ic.USER, "Your picture, name and sync"),
     Triple(Category.Appearance, Ic.PALETTE, "Background and colors"),
     Triple(Category.Music, Ic.WAVEFORM, "Sound, skipping and recommendations"),
-    Triple(Category.General, Ic.DEVICE_MOBILE, "Updates, storage and the tour"),
+    Triple(Category.General, Ic.DEVICE_MOBILE, "Your files, updates and storage"),
 )
 
 @Composable
@@ -687,6 +700,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 Category.General -> {
                     val u = app.update
                     Panel(null) {
+                        SettingRow("Your files", "Songs stored on this phone") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
                         SettingRow(
                             "Sonavelt $VERSION",
                             when (u) {

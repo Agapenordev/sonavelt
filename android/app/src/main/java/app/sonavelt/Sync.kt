@@ -554,6 +554,19 @@ fun fingerprint(lib: Library): Long {
     return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())).long
 }
 
+/** What Home's picks are made from, to tell whether a sync brought enough for new ones. */
+class SyncTaste(lib: Library) {
+    private val chosen = lib.feedback.let { fb ->
+        val lists = listOf(lib.favorites, fb.unliked) + lib.playlists.values
+        listOf(lists.map { l -> l.map { it.key } }, fb.hidden.toList(), fb.hiddenArtists.toList(), fb.hiddenGenres.toList())
+    }
+    private val played = lib.recent.map { it.key }.toSet()
+
+    /** A like, a playlist or a block counts at once. Plays need a handful, or every song on another device would
+     *  change the page under you, unless you `asked` for the sync. */
+    fun wantsNewPicks(now: SyncTaste, asked: Boolean) = chosen != now.chosen || (now.played - played).size >= if (asked) 1 else 5
+}
+
 /** What one sync decided. */
 sealed class Cycle {
     /** Merged into the library and the snapshot; these docs go to the relays. */

@@ -329,16 +329,21 @@ fun TabHeader(app: AppState, title: String, meta: String? = null) {
 /** Records where this sits on screen, for the tour to light it up. */
 fun Modifier.mark(app: AppState, name: String) = onGloballyPositioned { app.marks[name] = it.boundsInRoot() }
 
+/** The cover of Favorites: a heart on the desktop's deep red. */
+@Composable
+fun FavoritesCover(radius: Int, heart: Int, modifier: Modifier) =
+    Box(modifier.clip(RoundedCornerShape(radius.dp)).background(FAVORITES_TILE), contentAlignment = Alignment.Center) { FillIcon(Ic.HEART, heart, TEXT) }
+
 /** A collection page's opening: its cover (round for an artist) and, beside it, what it is and its name. */
 @Composable
-fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String, meta: String, round: Boolean = false) {
+fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String, meta: String, round: Boolean = false, cover: (@Composable () -> Unit)? = null) {
     // a grey square with an icon in it reads as a missing picture: without art, the plain page title
-    if (covers.isEmpty()) return Header(title, meta)
+    if (covers.isEmpty() && cover == null) return Header(title, meta)
     BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
         val side = (maxWidth * 0.4f).coerceIn(120.dp, 200.dp)
         Row(verticalAlignment = Alignment.Bottom) {
             Box(Modifier.size(side).shadow(18.dp, if (round) CircleShape else RoundedCornerShape(12.dp), ambientColor = black(140), spotColor = black(140))) {
-                if (round || covers.size < 4) ArtImage(covers[0], 12, Modifier.fillMaxSize(), hi = true, circle = round) else Collage(covers)
+                if (cover != null) cover() else if (round || covers.size < 4) ArtImage(covers[0], 12, Modifier.fillMaxSize(), hi = true, circle = round) else Collage(covers)
             }
             Column(Modifier.weight(1f).padding(start = 16.dp)) {
                 T(kind, 13, TEXT2)

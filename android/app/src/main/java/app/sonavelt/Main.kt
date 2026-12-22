@@ -132,7 +132,7 @@ fun Root(app: AppState) {
             Toast(app)
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
-            app.listMenu?.let { name -> BackHandler { app.listMenu = null }; PlaylistSheet(app, name) }
+            app.listMenu?.let { v -> BackHandler { app.listMenu = null }; PlaylistSheet(app, v) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
             if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
             app.syncAsk?.let { SyncAskSheet(app, it.n) }
@@ -302,8 +302,11 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
 
 /** The options of a playlist, from holding it: play it, change it, save it as a file, delete it. */
 @Composable
-private fun PlaylistSheet(app: AppState, name: String) {
-    val list = app.lib.playlists[name]?.toList().orEmpty()
+private fun PlaylistSheet(app: AppState, view: View) {
+    // Favorites plays and exports like a playlist, but its name and place are fixed
+    val own = view is View.Playlist
+    val name = (view as? View.Playlist)?.name ?: "Favorites"
+    val list = (if (own) app.lib.playlists[name] else app.lib.favorites)?.toList().orEmpty()
     var naming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var to by remember { mutableStateOf(name) }
@@ -320,9 +323,8 @@ private fun PlaylistSheet(app: AppState, name: String) {
     }
     Sheet(::close) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
-            val covers = app.lib.playlistCovers(name)
-            Box(Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) {
-                covers.firstOrNull()?.let { ArtImage(it, 8, Modifier.fillMaxSize()) } ?: Icon(Ic.PLAYLIST, 20, MUTED)
+            if (!own) FavoritesCover(8, 20, Modifier.size(48.dp)) else Box(Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) {
+                app.lib.playlistCovers(name).firstOrNull()?.let { ArtImage(it, 8, Modifier.fillMaxSize()) } ?: Icon(Ic.PLAYLIST, 20, MUTED)
             }
             Column(Modifier.padding(start = 14.dp)) {
                 T(name, 16, TEXT, SemiBold)
@@ -346,11 +348,13 @@ private fun PlaylistSheet(app: AppState, name: String) {
                     MenuItem(Ic.PLAY, "Play") { close(); app.playList(list, 0) }
                     MenuItem(Ic.SHUFFLE, "Shuffle") { close(); app.shufflePlay(list) }
                 }
-                MenuItem(Ic.PLUS, "Add songs") { close(); app.picker = name }
-                MenuItem(Ic.PENCIL_SIMPLE, "Rename") { naming = true }
+                if (own) {
+                    MenuItem(Ic.PLUS, "Add songs") { close(); app.picker = name }
+                    MenuItem(Ic.PENCIL_SIMPLE, "Rename") { naming = true }
+                }
                 // characters file systems don't allow in names, not only path separators
                 if (list.isNotEmpty()) MenuItem(Ic.EXPORT, "Export as a file") { export.launch(name.replace(Regex("[/\\\\:*?\"<>|]"), "-") + ".m3u") }
-                MenuItem(Ic.TRASH, "Delete") { deleting = true }
+                if (own) MenuItem(Ic.TRASH, "Delete") { deleting = true }
             }
         }
     }

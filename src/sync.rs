@@ -670,6 +670,30 @@ pub fn fingerprint(lib: &Library) -> u64 {
     h.finish()
 }
 
+/// What Home's picks are made from, to tell whether a sync brought enough for new ones.
+pub struct Taste {
+    chosen: u64,
+    played: HashSet<String>,
+}
+
+impl Taste {
+    pub fn of(lib: &Library) -> Self {
+        let mut h = DefaultHasher::new();
+        let fb = &lib.feedback;
+        for list in [&lib.favorites, &fb.unliked].into_iter().chain(lib.playlists.values()) {
+            list.iter().map(Track::key).collect::<Vec<_>>().hash(&mut h);
+        }
+        (&fb.hidden, &fb.hidden_artists, &fb.hidden_genres).hash(&mut h);
+        Self { chosen: h.finish(), played: lib.recent.iter().map(Track::key).collect() }
+    }
+
+    /// A like, a playlist or a block counts at once. Plays need a handful, or every song on another device would
+    /// change the page under you, unless you `asked` for the sync.
+    pub fn wants_new_picks(&self, now: &Self, asked: bool) -> bool {
+        self.chosen != now.chosen || now.played.difference(&self.played).count() >= if asked { 1 } else { 5 }
+    }
+}
+
 /// What one sync decided.
 #[derive(Debug, PartialEq)]
 pub enum Cycle {
@@ -1327,6 +1351,22 @@ mod tests {
         assert_eq!(a.profile, b.profile);
         assert_eq!(a.profile.name, "Sam B");
         assert_eq!(through(&mut b, &mut sb, &relay, 60), relay);
+    }
+
+    #[test]
+    fn a_sync_brings_new_picks_when_it_brings_taste() {
+        let song = |id: &str| Track { source: Source::YouTube(id.into()), title: id.into(), artist: String::new(), duration: None, art: None, album: None };
+        let mut lib = Library { recent: vec![song("a")], ..Default::default() };
+        let before = Taste::of(&lib);
+        assert!(!before.wants_new_picks(&Taste::of(&lib), true));
+        lib.recent.insert(0, song("b"));
+        assert!(!before.wants_new_picks(&Taste::of(&lib), false));
+        assert!(before.wants_new_picks(&Taste::of(&lib), true));
+        lib.recent.extend(["c", "d", "e", "f"].map(song));
+        assert!(before.wants_new_picks(&Taste::of(&lib), false));
+        let before = Taste::of(&lib);
+        lib.favorites.push(song("a"));
+        assert!(before.wants_new_picks(&Taste::of(&lib), false));
     }
 
     #[test]

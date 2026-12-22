@@ -210,8 +210,8 @@ class AppState(val ctx: Context) {
     /** Sheets: Notifications, and New playlist or import. */
     var notices by mutableStateOf(false)
     var adding by mutableStateOf(false)
-    /** The playlist whose options are open */
-    var listMenu by mutableStateOf<String?>(null)
+    /** The playlist (or Favorites) whose options are open */
+    var listMenu by mutableStateOf<View?>(null)
     /** When the songs, stations and radio lists on screen arrived, for their entrance */
     var ytAt = 0L
     var stationsAt = 0L
@@ -654,6 +654,10 @@ class AppState(val ctx: Context) {
     }
 
     private var homeTried = 0L
+    /** A sync brought songs the picks should follow: rebuild Home as soon as it's on screen and not being built already. */
+    private var homeAgain = false
+    /** The next sync was asked for with the refresh button. */
+    private var syncAsked = false
 
     fun refreshHome() {
         if ("home" in busy) return
@@ -1037,12 +1041,15 @@ class AppState(val ctx: Context) {
         // Relay edits can save st while the library write is pending. Keep its previous snapshot until success.
         val next = st.copy()
         val picture = raw.profile.picture
+        val taste = SyncTaste(raw)
         val publish = when (val c = cycle(raw, next, remote, now, confirmed)) {
             is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, answered, c.n); return }
             is Cycle.Done -> c.publish
         }
         changed()
         if (raw.profile.picture != picture) main.launch { showAvatar() }
+        if (taste.wantsNewPicks(SyncTaste(raw), syncAsked)) homeAgain = true
+        syncAsked = false
         // the merge's own changes aren't edits to sync again
         syncPrint = fingerprint(raw)
         printRev = rev
@@ -1133,7 +1140,7 @@ class AppState(val ctx: Context) {
     /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
      *  since it would come back at the next launch. */
     /** The refresh button: a sync now instead of at the next change or check. */
-    fun syncNow() = syncClock.at(SystemClock.elapsedRealtime())
+    fun syncNow() { syncAsked = true; syncClock.at(SystemClock.elapsedRealtime()) }
 
     fun stopSync() {
         if ("sync-key" in busy) return
@@ -1195,7 +1202,7 @@ class AppState(val ctx: Context) {
         if (++saveClock % 15 == 0) saveNow()
         syncTick()
         // Home has no reload button: while the app is on screen it brings new picks itself
-        if (open && home.due() && nowSecs() - homeTried >= 300) refreshHome()
+        if (open && "home" !in busy && (homeAgain || home.due() && nowSecs() - homeTried >= 300)) { homeAgain = false; refreshHome() }
     }
 
     /** Each frame the background draws: the beat level and the aura's colors. */

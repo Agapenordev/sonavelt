@@ -607,6 +607,21 @@ class SyncTest {
         assertTrue(sync(b, sb, now + 50).isEmpty())
     }
 
+    @Test fun aSyncBringsNewPicksWhenItBringsTaste() {
+        fun song(id: String) = Track(id, "", "y:$id")
+        val lib = Library(recent = mutableListOf(song("a")))
+        val before = SyncTaste(lib)
+        assertFalse(before.wantsNewPicks(SyncTaste(lib), true))
+        lib.recent.add(0, song("b"))
+        assertFalse(before.wantsNewPicks(SyncTaste(lib), false))
+        assertTrue(before.wantsNewPicks(SyncTaste(lib), true))
+        lib.recent.addAll(listOf("c", "d", "e", "f").map(::song))
+        assertTrue(before.wantsNewPicks(SyncTaste(lib), false))
+        val then = SyncTaste(lib)
+        lib.favorites.add(song("a"))
+        assertTrue(then.wantsNewPicks(SyncTaste(lib), false))
+    }
+
     @Test fun anOlderVersionCannotWipeTheProfileOrPins() {
         val file = File.createTempFile("library", ".json")
         fun reopen(json: String, st: SyncState): Library {

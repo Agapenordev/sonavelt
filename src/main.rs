@@ -302,6 +302,8 @@ struct App {
     /// Why each station in Our picks is there, for the ones picked for you.
     radio_why: HashMap<String, String>,
     home_checked: Instant,
+    /// A sync brought songs the picks should follow: rebuild Home as soon as it isn't being built already.
+    home_again: bool,
     /// No connection: only downloaded songs and your files play, the rest is greyed out.
     offline: bool,
     net_checked: Instant,
@@ -432,6 +434,8 @@ struct App {
     sync_status: SyncStatus,
     /// When the next sync starts.
     sync_due: Instant,
+    /// The next sync was asked for with the refresh button.
+    sync_asked: bool,
     /// The library's sync fingerprint, and when it was last checked.
     sync_print: (u64, Instant),
     /// The relays' docs and the relays that answered, kept while asking whether to remove this many songs everywhere.
@@ -584,6 +588,8 @@ impl App {
             radio_since: 0.0,
             radio_why: HashMap::new(),
             home_checked: Instant::now(),
+            home_again: false,
+            sync_asked: false,
             offline: false,
             net_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             view_since: 0.0,
@@ -1343,6 +1349,7 @@ impl App {
         let full = sync::full_due(st, now);
         let saved = st.snapshot.clone();
         let picture = self.lib.profile.picture.clone();
+        let taste = sync::Taste::of(&self.lib);
         let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
             sync::Cycle::Confirm(n) => {
                 self.sync_confirm = Some((remote, answered, n));
@@ -1354,6 +1361,7 @@ impl App {
         if self.lib.profile.picture != picture {
             self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
         }
+        self.home_again |= taste.wants_new_picks(&sync::Taste::of(&self.lib), std::mem::take(&mut self.sync_asked));
         // the library first: a snapshot ahead of the file would turn the songs the file lacks into removals
         if let Err(e) = self.lib.try_save() {
             // back to what sync.json holds, so saving the relays later can't put this snapshot beside the old file
@@ -1879,6 +1887,10 @@ impl App {
                 let t = t.clone();
                 self.lib.listened_to(&t);
             }
+        }
+        if self.home_again && !self.busy.contains("home") {
+            self.home_again = false;
+            self.refresh_home();
         }
         if self.view == View::Home && self.home_checked.elapsed() >= Duration::from_secs(900) {
             self.home_checked = Instant::now();
@@ -6674,6 +6686,7 @@ impl App {
         }
         if now {
             self.sync_due = Instant::now();
+            self.sync_asked = true;
         }
         if let Some(show) = pair {
             self.sync_pair = show;

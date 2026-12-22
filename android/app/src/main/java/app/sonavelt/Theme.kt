@@ -18,6 +18,8 @@ val HAIR = white(22)
 val SELECTED = white(26)
 /** A playback mode that is on: shuffle, repeat. */
 val ON = Color(52, 208, 118)
+/** The Favorites cover: a deep version of the heart red. */
+val FAVORITES_TILE = Color(120, 22, 48)
 val HEART_RED = Color(255, 59, 92)
 /** The Favorites quick tile: a deep version of the heart red. */
 val TOAST_BG = Color(30, 30, 34)
