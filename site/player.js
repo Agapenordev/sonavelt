@@ -88,7 +88,7 @@ audio.onvolumechange = () => {
 };
 
 // Muted demos only run on screen. The entire frame is a keyboard-accessible toggle.
-for (const scene of $$(".scene")) {
+for (const scene of $$("button.scene")) {
   const video = scene.querySelector("video");
   const name = scene.closest(".feature").querySelector(".label").textContent;
   let visible = false;
@@ -143,13 +143,11 @@ for (const item of $$(".feature,.extras article,.phones,.plat,.faq")) {
 const ua = navigator.userAgent;
 const os = /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Linux|X11/.test(ua) ? "linux" : null;
 for (const platform of $$(".plat")) {
-  const help = $('details[data-os="' + platform.dataset.os + '"]');
-  help.id = "install-" + platform.dataset.os;
-  platform.querySelector(".more a").href = "#" + help.id;
-  platform.querySelector(".more a").onclick = () => help.open = true;
+  const choice = $('[name="os"][value="' + platform.dataset.os + '"]');
+  platform.querySelector(".more a").onclick = () => choice.checked = true;
   if (platform.dataset.os === os) {
     platform.classList.add("yours");
-    help.open = true;
+    choice.checked = true;
     $("#get").href = platform.querySelector(".btn").href;
     $("#get span").textContent = "Download for " + platform.querySelector("h3").textContent;
   }
@@ -163,7 +161,7 @@ fetch("https://api.github.com/repos/Agapenordev/sonavelt/releases/latest").then(
     if (asset) el.textContent = Math.max(1, Math.round(asset.size / 1048576)) + " MB";
   }
 }).catch(() => {});
-for (const pre of $$("pre:not([data-nocopy])")) {
+for (const pre of $$("pre")) {
   if (!navigator.clipboard) break;
   const button = document.createElement("button");
   button.className = "copy-btn";

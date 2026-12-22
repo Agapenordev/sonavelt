@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sonavelt — All your music. One home</title>
-<meta name="description" content="Play YouTube, live radio and local files with Sonavelt. Import Spotify playlists, discover new songs and listen offline. Free for Windows, Linux and Android.">
+<meta name="description" content="Play YouTube, live radio and local files with Sonavelt. Import Spotify playlists, and keep your music in sync between computer and phone without an account. Free for Windows, Linux and Android.">
 <meta property="og:title" content="Sonavelt">
 <meta property="og:description" content="One music player for YouTube, internet radio and your own files. Windows, Linux and Android. Free, no account, no ads.">
 <meta property="og:image" content="https://sonavelt.org/img/daybreak-wide.webp">
@@ -36,6 +36,8 @@
   <symbol id="i-import" viewBox="0 0 24 24"><path d="M2 12h12m-4-4 4 4-4 4M9 4h11v16H9"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5h12M3 10h10M3 15h6M18 17V8l4 2"/><ellipse cx="15" cy="17" rx="3" ry="2.5"/></symbol>
   <symbol id="i-offline" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v10m-4-4 4 4 4-4"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M4 9a8.5 8.5 0 0 1 15-2l2 2.5M21 4v5.5h-5.5M20 15a8.5 8.5 0 0 1-15 2l-2-2.5M3 20v-5.5h5.5"/></symbol>
+  <symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></symbol>
 </svg>
 <a class="skip" href="#main">Skip to content</a>
 <header class="wrap">
@@ -86,7 +88,28 @@
   <div id="desktop">
     <img class="wrap" src="img/desktop.webp" width="1700" height="1000" loading="lazy" alt="Sonavelt Home with song recommendations, playlists and Daybreak at the top of the queue">
   </div>
-  <section class="wrap tour" id="features" aria-label="Desktop features">
+  <section class="wrap tour" id="features" aria-label="Features">
+    <article class="feature" id="sync">
+      <div>
+        <div class="label"><svg aria-hidden="true"><use href="#i-sync"/></svg>Sync</div>
+        <h2>Start here. <br><em>Continue there.</em></h2>
+        <p>Your favorites, playlists and recently played songs, the same on your computer and phone. Scan a code to pair them. No account, and everything is encrypted before it leaves your device.</p>
+      </div>
+      <div class="scene pair">
+        <img src="img/desktop.webp" width="1700" height="1000" loading="lazy" alt="Sonavelt on a computer, with your playlists in the sidebar">
+        <img src="img/android-home.webp" width="810" height="1800" loading="lazy" alt="Sonavelt on a phone, with your playlists on Home">
+      </div>
+    </article>
+    <article class="feature" id="lyrics">
+      <div>
+        <div class="label"><svg aria-hidden="true"><use href="#i-lyrics"/></svg>Lyrics</div>
+        <h2>Every word, <br><em>right on time.</em></h2>
+        <p>Synced lyrics follow the song you’re playing. Slowed, sped up or with a long intro, Sonavelt compares the upload with the original by its sound and lines the words up.</p>
+      </div>
+      <div class="scene words" role="img" aria-label="Lyrics lighting up line by line">
+        <p>The night is letting go</p><p>A little gold along the sea</p><p>Stay until the sky is ours</p><p>And let the morning carry me</p>
+      </div>
+    </article>
     <article class="feature" id="discover">
       <div>
         <div class="label"><svg aria-hidden="true"><use href="#i-compass"/></svg>Discover</div>
@@ -149,7 +172,7 @@
       <div>
         <div class="label"><svg aria-hidden="true"><use href="#i-phone"/></svg>Android</div>
         <h2>In your <em>pocket.</em></h2>
-        <p>Find a new song in Discover, pick up where you left off on Home, and control playback from your lock screen or headphones.</p>
+        <p>Fresh picks on Home, your playlists as covers in Library, and playback from your lock screen or headphones. Turn on sync and your playlists come along.</p>
       </div>
       <div class="phones">
         <img src="img/android-home.webp" width="810" height="1800" loading="lazy" alt="Android Home with playlists and personalized recommendations">
@@ -168,15 +191,18 @@
           <h3>Windows</h3>
           <p>Windows 10 and 11 · x86_64</p>
           <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe"><svg><use href="#i-down"/></svg>Download<small data-size="sonavelt-x86_64-windows.exe"></small></a>
-          <p class="more">Or with <a href="#help">Scoop</a></p>
+          <p class="more"><a href="#guide">How to install</a></p>
         </div>
         <div class="plat" data-os="linux">
           <span class="yourtag">Your system</span>
           <svg><use href="#i-terminal"/></svg>
           <h3>Linux</h3>
           <p>x86_64, glibc 2.35 or newer</p>
-          <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux"><svg><use href="#i-down"/></svg>Download<small data-size="sonavelt-x86_64-linux"></small></a>
-          <p class="more">Or the <a href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64.AppImage">AppImage</a> · <a href="#help">install commands</a></p>
+          <div class="two">
+            <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64.AppImage"><svg><use href="#i-down"/></svg>AppImage<small data-size="sonavelt-x86_64.AppImage"></small></a>
+            <a class="btn plain" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux"><svg><use href="#i-down"/></svg>x86_64 binary<small data-size="sonavelt-x86_64-linux"></small></a>
+          </div>
+          <p class="more">The same app either way · <a href="#guide">How to install</a></p>
         </div>
         <div class="plat" data-os="android">
           <span class="yourtag">Your system</span>
@@ -184,48 +210,78 @@
           <h3>Android</h3>
           <p>Android 9 or newer</p>
           <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk"><svg><use href="#i-down"/></svg>Download<small data-size="sonavelt-android.apk"></small></a>
-          <p class="more"><a href="#help">How to install</a></p>
+          <p class="more"><a href="#guide">How to install</a></p>
         </div>
       </div>
-      <div class="help" id="help">
-        <details data-os="windows"><summary>Installing on Windows</summary>
-          <div><ol>
-            <li><b>Run the downloaded .exe.</b> It offers to fetch ffmpeg and yt-dlp, the free tools it plays music with.</li>
-            <li><b>Or use <a href="https://scoop.sh">Scoop</a></b>, which installs everything and adds it to the Start menu:
-              <pre><code>scoop bucket add sonavelt https://github.com/Agapenordev/sonavelt
-scoop install sonavelt/sonavelt</code></pre></li>
-            <li>“Windows protected your PC” appears because the .exe isn’t code-signed. Choose More info, then Run anyway. With Scoop it doesn't.</li>
-          </ol></div></details>
-        <details data-os="linux"><summary>Installing on Linux</summary>
-          <div><ol>
-            <li><b>Install the tools</b>
-              <pre data-nocopy><code># Arch
-sudo pacman -S ffmpeg yt-dlp deno
-# Fedora
-sudo dnf install ffmpeg yt-dlp
-# openSUSE
-sudo zypper install ffmpeg yt-dlp</code></pre></li>
-            <li><b>Make it runnable and start it</b>
-              <pre><code>chmod +x sonavelt-x86_64-linux
-./sonavelt-x86_64-linux</code></pre></li>
-            <li>It adds itself to your app launcher on first launch.</li>
-          </ol></div></details>
-        <details data-os="android"><summary>Installing on Android</summary>
-          <div><ol>
-            <li><b>Open the APK</b> once it has downloaded.</li>
-            <li><b>Allow installs</b> from your browser when Android asks.</li>
-            <li><b>Done.</b> New versions install from Settings, inside the app.</li>
-          </ol></div></details>
+      <div class="guide" id="guide">
+        <div class="guide-top">
+          <h3>Up and running in three steps</h3>
+          <fieldset>
+            <legend>Your system</legend>
+            <label><input type="radio" name="os" value="windows" checked>Windows</label>
+            <label><input type="radio" name="os" value="linux">Linux</label>
+            <label><input type="radio" name="os" value="android">Android</label>
+          </fieldset>
+        </div>
+        <div data-guide="windows">
+          <ol class="steps">
+            <li>
+              <div class="mock" aria-hidden="true"><div class="file"><svg><use href="#i-brand"/></svg><span>sonavelt-x86_64-windows.exe<small>Downloads</small></span></div></div>
+              <h4>Open the file</h4><p>Double-click it in your Downloads folder. There’s no installer to click through.</p>
+            </li>
+            <li>
+              <div class="mock" aria-hidden="true"><div class="dialog"><b>Windows protected your PC</b><u>More info</u><span><i class="on">Run anyway</i><i>Don’t run</i></span></div></div>
+              <h4>If Windows warns you</h4><p>Choose More info, then Run anyway. It asks because the file isn’t code-signed.</p>
+            </li>
+            <li>
+              <div class="mock" aria-hidden="true"><div class="dialog"><b>One more step</b><small>ffmpeg, yt-dlp and deno</small><span><i class="on">Install</i><i>Later</i></span></div></div>
+              <h4>Press Install</h4><p>On first start, Sonavelt fetches the free tools it plays music with, about 200 MB. Then search for a song.</p>
+            </li>
+          </ol>
+          <details><summary>Already use Scoop?</summary>
+            <pre><code>scoop bucket add sonavelt https://github.com/Agapenordev/sonavelt
+scoop install sonavelt/sonavelt</code></pre>
+          </details>
+        </div>
+        <ol class="steps" data-guide="linux">
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>Properties</b><small>sonavelt-x86_64.AppImage</small><span class="allow">Allow running as a program<em></em></span></div></div>
+            <h4>Allow it to run</h4><p>Right-click the downloaded file, open Properties and allow it to run as a program. Each desktop words this a little differently.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="file"><svg><use href="#i-brand"/></svg><span>Sonavelt<small>In your app launcher</small></span></div></div>
+            <h4>Open it</h4><p>Double-click the file. Sonavelt adds itself to your app launcher, so next time you’ll find it there.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>One more step</b><small>ffmpeg, yt-dlp and deno</small><span><i class="on">Install</i><i>Later</i></span></div></div>
+            <h4>Press Install</h4><p>On first start, Sonavelt fetches the free tools it plays music with, about 200 MB. If you already have them, it skips this.</p>
+          </li>
+        </ol>
+        <ol class="steps" data-guide="android">
+          <li>
+            <div class="mock" aria-hidden="true"><div class="file"><svg><use href="#i-brand"/></svg><span>sonavelt-android.apk<small>Download complete</small></span></div></div>
+            <h4>Open the download</h4><p>Tap the notification when it’s done, or find the file in your Downloads.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>Install unknown apps</b><small>Your browser</small><span class="allow">Allow from this source<em></em></span></div></div>
+            <h4>Allow your browser</h4><p>Android asks the first time you install an app from outside the Play Store. Turn it on and go back.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>Sonavelt</b><small>Do you want to install this app?</small><span><i class="on">Install</i><i>Cancel</i></span></div></div>
+            <h4>Tap Install</h4><p>That’s all, there’s nothing else to download. New versions install from inside the app.</p>
+          </li>
+        </ol>
       </div>
   </section>
   <section class="wrap faq" id="faq">
     <h2>Common <em>questions.</em></h2>
     <div>
       <details><summary>Is it free?</summary><p>Yes. No paid tier, ads, or account. The desktop app uses the MIT license and the Android app uses GPLv3.</p></details>
-      <details><summary>Can I bring my Spotify playlists?</summary><p>On desktop, choose the plus beside Your library, then Import. Paste a public Spotify playlist or album link. Sonavelt reads up to 100 tracks and looks for them on YouTube. Some versions may differ or be missing. You can also import a Spotify CSV export.</p></details>
+      <details><summary>Can I bring my Spotify playlists?</summary><p>On desktop, choose the plus beside Your library, then Import. On Android, choose the plus in Library. Paste a public Spotify playlist or album link. Sonavelt reads up to 100 tracks and looks for them on YouTube. Some versions may differ or be missing. You can also import a Spotify CSV export.</p></details>
       <details><summary>What can I play offline?</summary><p>Your local files work offline. On desktop, use the download button to save individual YouTube tracks or a whole playlist. Clearing the playback cache leaves those downloads in place. Live radio needs a connection.</p></details>
+      <details><summary>How does sync work without an account?</summary><p>Click your picture on desktop, turn on sync and choose Add a device. On your phone, tap your picture, then Scan code. Your name and picture, favorites, playlists, recently played songs and what you’ve hidden travel encrypted through public Nostr relays, which can’t read them. Your music files and downloads stay on each device. Keep the code private: it opens your synced library.</p></details>
       <details><summary>Can I listen privately?</summary><p>Start a private session on desktop. What you play stays out of your listening history and won’t influence future recommendations.</p></details>
-      <details><summary>Where does my data go?</summary><p>Your library stays on your device. Online features contact services such as YouTube for searches and playback, Radio Browser for stations, and LRCLIB for lyrics. Read the <a href="https://github.com/Agapenordev/sonavelt/blob/main/PRIVACY.md">privacy notes</a>.</p></details>
+      <details><summary>Where does my data go?</summary><p>Your library stays on your device unless you turn on sync, which sends encrypted copies between your devices. Online features contact services such as YouTube for searches and playback, Radio Browser for stations, and LRCLIB for lyrics. Read the <a href="https://github.com/Agapenordev/sonavelt/blob/main/PRIVACY.md">privacy notes</a>.</p></details>
       <details><summary>How do I install it on Android?</summary><p>Download the APK above and open it on Android 9 or newer. Allow installs from your browser if prompted. You can update Sonavelt from Settings.</p></details>
       <details><summary>Can I contribute?</summary><p>Report a bug, suggest a feature, or send a pull request on <a href="https://github.com/Agapenordev/sonavelt">GitHub</a>.</p></details>
     </div>
