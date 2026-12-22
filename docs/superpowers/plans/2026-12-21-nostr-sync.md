@@ -77,6 +77,10 @@ never synced on this device (`at` 0 in the snapshot) gives way to a non-empty on
 that joins takes the profile already there. A profile with nothing in it is not published. When the profile
 can't be read, the snapshot's is kept, so local edits still count as changes later.
 
+**Fields an older Sonavelt drops:** an older build saves `library.json` without the fields it doesn't know. A synced
+field missing from the file (not merely empty) is taken back from the snapshot at launch, or the gap would sync as a
+removal. Any new synced library field needs the same (`restore_dropped`, `restoreDropped`).
+
 **Recently played (`recent`):** `at` is when the song last started. The library only keeps an order (newest
 first), so `diff` walks it from the oldest: a song whose synced `at` is below one under it was played again and
 gets `max(now - rank, last + 1, gone.at)`. History from before it ever synced is stamped by rank (50, 49, …, at

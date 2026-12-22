@@ -289,6 +289,7 @@ class AppState(val ctx: Context) {
     private val listener = Listener()
 
     init {
+        sync?.let { restoreDropped(raw, it.snapshot) }
         YouTube.init()
         ArtCache.init(ctx)
         // saved stations keep the logo they had when saved; curated ones get today's link
@@ -313,8 +314,8 @@ class AppState(val ctx: Context) {
         }
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
         main.launch {
-            // before syncing profiles, the picture was a file of its own
-            if (raw.profile.picture.isEmpty() && !raw.loadFailed) io { BitmapFactory.decodeFile(avatarFile.path)?.let(::pictureText) }.getOrNull()?.let {
+            // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
+            if ((raw.profile.picture.isEmpty() || "profile" in raw.dropped) && !raw.loadFailed) io { BitmapFactory.decodeFile(avatarFile.path)?.let(::pictureText) }.getOrNull()?.let {
                 raw.profile = raw.profile.copy(picture = it)
                 if (saveLibrary() == null) avatarFile.delete()
                 changed()

@@ -496,6 +496,9 @@ impl App {
                 }
             }
         }
+        if let Some(st) = &sync {
+            sync::restore_dropped(&mut lib, &st.snapshot);
+        }
         let mut app = Self {
             sync_print: (sync::fingerprint(&lib), Instant::now()),
             sync,
@@ -635,8 +638,8 @@ impl App {
                 Msg::MissingDownloads(missing)
             });
         }
-        // before syncing profiles, the picture was a file of its own
-        if app.lib.profile.picture.is_empty()
+        // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
+        if (app.lib.profile.picture.is_empty() || app.lib.profile_dropped)
             && !app.lib.load_failed
             && let Ok(picture) = profile_picture(&old_avatar_path())
         {

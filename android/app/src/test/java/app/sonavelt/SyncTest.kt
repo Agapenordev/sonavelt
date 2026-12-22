@@ -3,6 +3,8 @@ package app.sonavelt
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -16,6 +18,7 @@ import org.junit.Test
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.TreeMap
 
 class SyncTest {
     private fun t(id: String, at: Long) = TrackEntry(id, at, "Song ${id.removePrefix("y:")}", "Band")
@@ -602,6 +605,33 @@ class SyncTest {
         sync(b, sb, now + 30); sync(a, sa, now + 40)
         assertEquals(Profile("Sam B"), a.profile)
         assertTrue(sync(b, sb, now + 50).isEmpty())
+    }
+
+    @Test fun anOlderVersionCannotWipeTheProfileOrPins() {
+        val file = File.createTempFile("library", ".json")
+        fun reopen(json: String, st: SyncState): Library {
+            file.writeText(json)
+            return Library.load(file).also { restoreDropped(it, st.snapshot) }
+        }
+        val sam = Profile("Sam", "cGlj")
+        val lib = Library(playlists = TreeMap(mapOf("Gym" to mutableListOf(Track("One", "Band", "y:1")))), pinned = mutableSetOf("Gym"), profile = sam)
+        val st = SyncState(lastFull = 10)
+        val names = (cycle(lib, st, emptyMap(), 10, false) as Cycle.Done).publish
+        val relay = names.associateWith { st.snapshot.docJson(it, 10)!! }
+
+        // 0.7.0 saves the library without the fields
+        val saved = Json.parseToJsonElement(Library.json.encodeToString(lib)).jsonObject
+        val old = reopen(JsonObject(saved - setOf("profile", "pinned", "playlistIds")).toString(), st)
+        assertEquals(emptyList<String>(), (cycle(old, st, relay, 20, false) as Cycle.Done).publish)
+        assertEquals(sam, old.profile)
+        assertEquals(setOf("Gym"), old.pinned)
+
+        // one you emptied yourself is in the file, and still goes everywhere
+        old.profile = Profile()
+        val cleared = reopen(Library.json.encodeToString(old), st)
+        assertEquals(listOf("profile"), (cycle(cleared, st, relay, 30, false) as Cycle.Done).publish)
+        assertEquals(Profile(), cleared.profile)
+        file.delete()
     }
 
     @Test fun historyFollowsTheNewestPlay() {

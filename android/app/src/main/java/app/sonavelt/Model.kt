@@ -4,6 +4,8 @@ package app.sonavelt
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.io.IOException
 import java.util.TreeMap
@@ -105,6 +107,8 @@ class Library(
 ) {
     /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
     @Volatile @Transient var loadFailed = false
+    /** Synced fields `library.json` doesn't have at all, not even empty: a Sonavelt from before them saved it. */
+    @Transient var dropped = emptySet<String>()
 
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
     fun playlistCovers(name: String): List<Track> =
@@ -194,7 +198,10 @@ class Library(
 
         fun load(file: File): Library {
             val lib = if (!file.exists()) Library()
-            else runCatching { json.decodeFromString<Library>(file.readText()) }.getOrElse { Library().apply { loadFailed = true } }
+            else runCatching {
+                val saved = json.parseToJsonElement(file.readText()).jsonObject
+                json.decodeFromJsonElement<Library>(saved).apply { dropped = setOf("pinned", "profile") - saved.keys }
+            }.getOrElse { Library().apply { loadFailed = true } }
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib
         }

@@ -695,6 +695,13 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     return Cycle.Done(publish)
 }
 
+/** Takes back from the last sync what an older Sonavelt left out when it saved the library: without this the gap would
+ *  read as your profile removed and your playlists unpinned, here and then on every device. */
+fun restoreDropped(lib: Library, snapshot: Docs) {
+    if ("profile" in lib.dropped) lib.profile = Profile(snapshot.profile.name.value, snapshot.profile.picture.value)
+    if ("pinned" in lib.dropped) lib.pinned = snapshot.index.items.filter { it.pinned && it.name in lib.playlists }.map { it.name }.toMutableSet()
+}
+
 private fun <E : Entry<E>> unremove(local: SyncSet<E>, snap: SyncSet<E>): SyncSet<E> {
     val had = snap.items.map { it.id }.toSet()
     return local.copy(gone = local.gone.filter { it.id !in had })

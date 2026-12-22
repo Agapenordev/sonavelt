@@ -490,6 +490,9 @@ pub struct Library {
     /// `library.json` existed but didn't parse: saving over it would destroy what's there.
     #[serde(skip)]
     pub load_failed: bool,
+    /// `library.json` has no profile at all, not even an empty one: a Sonavelt from before profiles saved it.
+    #[serde(skip)]
+    pub profile_dropped: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
@@ -563,6 +566,7 @@ impl Default for Library {
             playlist_ids: BTreeMap::new(),
             profile: Profile::default(),
             load_failed: false,
+            profile_dropped: false,
         }
     }
 }
@@ -589,14 +593,20 @@ impl Library {
         Self::load_from(&path())
     }
 
-    fn load_from(file: &std::path::Path) -> Self {
+    pub(crate) fn load_from(file: &std::path::Path) -> Self {
         if matches!(file.try_exists(), Ok(false)) {
             return Self { setup_pending: true, ..Self::default() };
         }
-        let parsed: Option<Self> = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok());
+        #[derive(serde::Deserialize)]
+        struct Has {
+            profile: Option<serde::de::IgnoredAny>,
+        }
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let parsed: Option<Self> = serde_json::from_str(&text).ok();
         let load_failed = parsed.is_none();
         let mut lib = parsed.unwrap_or_default();
         lib.load_failed = load_failed;
+        lib.profile_dropped = !load_failed && serde_json::from_str::<Has>(&text).is_ok_and(|h| h.profile.is_none());
         let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
         for t in lists.flatten() {
             t.title = plain_text(&t.title);

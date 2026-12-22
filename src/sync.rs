@@ -745,6 +745,14 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     Cycle::Done { publish }
 }
 
+/// Takes back from the last sync what an older Sonavelt left out when it saved the library: without this the gap would
+/// read as your profile removed, here and then on every device.
+pub fn restore_dropped(lib: &mut Library, snapshot: &Docs) {
+    if lib.profile_dropped {
+        lib.profile = Profile { name: snapshot.profile.name.value.clone(), picture: snapshot.profile.picture.value.clone() };
+    }
+}
+
 fn unremove<E: Entry>(local: &mut Set<E>, snap: &Set<E>) {
     let had: HashSet<&str> = snap.items.iter().map(|e| e.id()).collect();
     local.gone.retain(|g| !had.contains(g.id.as_str()));
@@ -1319,6 +1327,39 @@ mod tests {
         assert_eq!(a.profile, b.profile);
         assert_eq!(a.profile.name, "Sam B");
         assert_eq!(through(&mut b, &mut sb, &relay, 60), relay);
+    }
+
+    #[test]
+    fn an_older_version_cannot_wipe_the_profile() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-dropped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("library.json");
+        let reopen = |json: &serde_json::Value, st: &SyncState| {
+            std::fs::write(&file, json.to_string()).unwrap();
+            let mut lib = Library::load_from(&file);
+            restore_dropped(&mut lib, &st.snapshot);
+            lib
+        };
+        let sam = Profile { name: "Sam".into(), picture: "cGlj".into() };
+        let mut lib = Library { profile: sam.clone(), ..Default::default() };
+        let mut st = SyncState { last_full: 10, ..Default::default() };
+        cycle(&mut lib, &mut st, &BTreeMap::new(), 10, false);
+        let relay = BTreeMap::from([("profile".to_string(), st.snapshot.doc_json("profile", 10).unwrap())]);
+
+        // 0.7.0 saves the library without the field
+        let mut old = serde_json::to_value(&lib).unwrap();
+        old.as_object_mut().unwrap().remove("profile");
+        let mut lib = reopen(&old, &st);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &relay, 20, false) else { panic!("asked to confirm") };
+        assert_eq!(lib.profile, sam);
+        assert!(!publish.contains(&"profile".to_string()));
+
+        // one you emptied yourself is in the file, and still goes everywhere
+        lib.profile = Profile::default();
+        let mut lib = reopen(&serde_json::to_value(&lib).unwrap(), &st);
+        let Cycle::Done { publish } = cycle(&mut lib, &mut st, &relay, 30, false) else { panic!("asked to confirm") };
+        assert_eq!((&lib.profile, publish.contains(&"profile".to_string())), (&Profile::default(), true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
