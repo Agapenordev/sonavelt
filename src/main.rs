@@ -4729,7 +4729,8 @@ fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
 /// Wayland takes window icons from a desktop entry, not from the app: install one (and the
 /// icon) the first time, which also puts Sonavelt in the app launcher.
 fn install_desktop_entry() {
-    let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else { return };
+    let Some(data) = dirs::data_dir() else { return };
+    let exe = updater::current_exe();
     let icon = data.join("icons/hicolor/256x256/apps/sonavelt.png");
     if !icon.exists() {
         let _ = std::fs::create_dir_all(icon.parent().unwrap());

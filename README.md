@@ -25,6 +25,7 @@
 | --- | --- |
 | [**Windows** · EXE](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe) | On 64-bit Windows, save the file in a folder you own and run it. |
 | [**Linux** · x86_64](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux) | Make the file executable, then run it. Requires glibc 2.35 or newer. |
+| [**Linux** · AppImage](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64.AppImage) | The same app as an AppImage, for AppImage managers. Make it executable, then run it. Requires glibc 2.35 or newer. |
 | [**Android** · APK](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk) | On Android 9 or newer, open the APK and allow installs from your browser if prompted. |
 
 On desktop, Sonavelt offers to install **FFmpeg**, **yt-dlp** and **Deno** if they're missing.
