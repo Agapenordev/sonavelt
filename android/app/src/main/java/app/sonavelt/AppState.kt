@@ -653,7 +653,12 @@ class AppState(val ctx: Context) {
             lyrics[t.key] = l
             // then line them up with this upload by its sound, when there's a recording to compare it with
             if (l == null || !t.isYouTube || l.length <= 0 || l.raw.isEmpty()) return@task
-            val fit = io { lyricFit(ctx.cacheDir, t, l) }.getOrNull() ?: return@task
+            val fit = io { lyricFit(ctx.cacheDir, t, l) }.getOrNull()
+            if (fit == null) {
+                // the words alone rather than a line lit seconds too early or late
+                if (speedEdit(t.title) && lyrics[t.key] === l) lyrics[t.key] = Lyrics(false, l.lines)
+                return@task
+            }
             if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit)
         }
     }

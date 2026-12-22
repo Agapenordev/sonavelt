@@ -71,6 +71,19 @@ class PortTest {
 
     @Test fun titleCleaning() = assertEquals("Daft Punk" to "One More Time", cleanTitle(yt("Daft Punk - One More Time (Official Video)", "x")))
 
+    @Test fun speedEditTitlesLoseTheirTags() {
+        for ((title, song) in listOf(
+            "lana del rey - summertime sadness | slowed & reverb (lyrics)" to ("lana del rey" to "summertime sadness"),
+            "tame impala ~ the less i know the better ﾉ slowed + reverb ﾉ" to ("tame impala" to "the less i know the better"),
+            "Glass Animals - Heat Waves ( s l o w e d + r e v e r b )" to ("Glass Animals" to "Heat Waves"),
+            "b a d  r o m a n c e : ( slowed + reverb )" to ("x" to "bad romance"),
+            "Lady Gaga-Judas (S L O W E D):" to ("Lady Gaga" to "Judas"),
+            "Avicii - Wake Me Up ultra slowed" to ("Avicii" to "Wake Me Up"),
+            "Nightcore - Rockefeller Street" to ("x" to "Rockefeller Street"),
+            "Avicii - Wake Me Up" to ("Avicii" to "Wake Me Up"),
+        )) assertEquals(song, cleanTitle(yt(title, "x")))
+    }
+
     @Test fun talkAndUntaggedStationsAreNotMusic() {
         fun tagged(t: String) = JSONObject().put("tags", t)
         assertTrue(musicStation(tagged("club dance electronic house trance")))
@@ -95,6 +108,11 @@ class PortTest {
         assertNull(bestLyrics(hits, "Marvel83'", true, "Dirty Dog", 183.0))
         val versions = listOf(hit("Band", 186.0, true), hit("Band", 181.0, true))
         assertEquals(181.0, bestLyrics(versions, "Band", true, "Dirty Dog", 180.0)!!.getDouble("duration"), 0.0)
+        // a slowed upload: the recording most were timed to, not the one nearest in length
+        fun timed(length: Double, at: String) = JSONObject("""{"artistName":"Band","trackName":"Song","duration":$length,"syncedLyrics":"[00:$at]a"}""")
+        assertEquals(237.0, usualLength(listOf(timed(241.0, "01.00"), timed(237.0, "01.00"), timed(214.0, "01.00"), timed(237.5, "01.00")), "Band", "Song")!!, 0.5)
+        // three timings of one recording: the middle one
+        assertEquals("[00:07.48]a", bestLyrics(listOf(timed(200.0, "10.78"), timed(200.0, "07.38"), timed(200.0, "07.48")), "Band", true, "Song", 200.0)!!.getString("syncedLyrics"))
     }
 
     @Test fun pageIconsBestFirst() {

@@ -33,6 +33,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/main.rs` | `App` state, every view, the dock, widgets, styling, and the window loop in `main()` |
 | `src/audio.rs` | `Engine`: ffmpeg reader thread, buffer, cpal callback, position, levels |
 | `src/sources.rs` | Local scan and tags, YouTube search/stream/download, radio directory and on-air song, lyrics, albums for you and artist photos (Deezer; an album's songs from YouTube Music when opened) |
+| `src/align.rs` | Lyrics lined up with the upload by sound: the recording and the upload compared by when they get louder, for slowed edits and videos with intros (kept in `~/.cache/sonavelt/lyric-fit.json`) |
 | `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General |
 | `src/empty.rs` | Empty places: the small scene, words and next-step buttons a page shows before there is anything on it |

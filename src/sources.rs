@@ -3,7 +3,7 @@
 
 use crate::library::{Source, Track};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
@@ -607,9 +607,22 @@ impl Stream {
     }
 }
 
-const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+pub const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 static PLAYER: std::sync::LazyLock<ureq::Agent> =
-    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).build());
+    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).resolver(resolve).build());
+
+/// Remembers addresses: where a DNS server is down each lookup takes many seconds, longer than a request may.
+fn resolve(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    static FOUND: std::sync::Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>> = std::sync::Mutex::new(BTreeMap::new());
+    if let Some(found) = FOUND.lock().ok().and_then(|f| f.get(host).cloned()) {
+        return Ok(found);
+    }
+    let found: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(host)?.collect();
+    if let Ok(mut f) = FOUND.lock() {
+        f.insert(host.to_owned(), found.clone());
+    }
+    Ok(found)
+}
 
 // Share a short-lived anonymous YouTube session in memory. Never read browser cookies.
 fn visitor() -> Option<String> {
@@ -622,7 +635,7 @@ fn visitor() -> Option<String> {
     {
         return value.clone();
     }
-    let value = PLAYER.get("https://www.youtube.com/").call().ok().and_then(|response| {
+    let value = PLAYER.get("https://www.youtube.com/").timeout(std::time::Duration::from_secs(12)).call().ok().and_then(|response| {
         let mut head = Vec::new();
         response.into_reader().take(256 * 1024).read_to_end(&mut head).ok()?;
         let html = String::from_utf8_lossy(&head);
@@ -654,6 +667,52 @@ fn player_urls(data: &Value, id: &str) -> Vec<String> {
 }
 
 fn player(id: &str) -> Option<Vec<String>> {
+    Some(player_urls(&player_answer(id)?, id))
+}
+
+/// The audio address of a video, looked up now.
+pub fn audio_url(id: &str) -> Option<String> {
+    player(id)?.pop()
+}
+
+/// The album recording of a song on YouTube Music: its id and audio address, by being as long as `length`. `Err` when
+/// YouTube can't be reached.
+pub fn recording(artist: &str, title: &str, length: f64) -> Result<Option<(String, String)>, ()> {
+    let q: String = format!("{artist} {title}").split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("+");
+    let mut search = youtube_command().map_err(|_| ())?;
+    let out = search.args(["--flat-playlist", "-j", "--no-warnings", "-I", "1:6"]).arg(format!("https://music.youtube.com/search?q={q}#songs")).output();
+    let ids: Vec<String> = String::from_utf8_lossy(&out.map_err(|_| ())?.stdout)
+        .lines()
+        .filter_map(|l| Some(serde_json::from_str::<Value>(l).ok()?["id"].as_str()?.to_string()))
+        .collect();
+    if ids.is_empty() {
+        return Err(());
+    }
+    let mut unsure = false;
+    for id in ids {
+        let answer = player_answer(&id).ok_or(())?;
+        match answer["videoDetails"]["lengthSeconds"].as_str().and_then(|s| s.parse::<f64>().ok()) {
+            Some(secs) if (secs - length).abs() > 2.0 => {}
+            // refused or without an address: this may have been the one, so "no recording" isn't certain
+            _ => match player_urls(&answer, &id).pop() {
+                Some(url) => return Ok(Some((id, url))),
+                None => unsure = true,
+            },
+        }
+    }
+    // not every album version is on YouTube Music everywhere: any upload as long that isn't an edit itself
+    let mut search = youtube_command().map_err(|_| ())?;
+    let out = search.args(["--flat-playlist", "-j", "--no-warnings"]).arg(format!("ytsearch10:{artist} {title} audio")).output().map_err(|_| ())?;
+    let same = |v: &Value| v["duration"].as_f64().is_some_and(|d| (d - length).abs() <= 2.0) && !speed_edit(v["title"].as_str().unwrap_or_default());
+    let found = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(same);
+    match found.as_ref().and_then(|v| v["id"].as_str()) {
+        Some(id) => audio_url(id).map(|url| Some((id.to_owned(), url))).ok_or(()),
+        None if unsure => Err(()),
+        None => Ok(None),
+    }
+}
+
+fn player_answer(id: &str) -> Option<Value> {
     let visitor = visitor()?;
     let body = serde_json::json!({
         "videoId": id,
@@ -671,7 +730,7 @@ fn player(id: &str) -> Option<Vec<String>> {
         .set("X-Goog-Visitor-Id", &visitor)
         .send_json(body)
         .ok()?;
-    Some(player_urls(&response.into_json().ok()?, id))
+    response.into_json().ok()
 }
 
 pub fn youtube_urls<'a>(id: &str, address: &'a Address) -> &'a [String] {
@@ -1016,9 +1075,16 @@ pub fn station_moved(name: &str, dead: &str) -> Option<Track> {
     list.iter().filter_map(station).filter(|t| t.source != Source::Radio(dead.to_string())).find(|t| stream_alive(&t.source) == Some(true))
 }
 
+/// A song's words. Synced ones also keep LRCLIB's own timings (`raw`, for the album recording of `length` seconds), so
+/// they can be fitted to the upload by its sound.
+#[derive(Default)]
 pub struct Lyrics {
     pub synced: bool,
     pub lines: Vec<(f64, String)>,
+    pub raw: Vec<(f64, String)>,
+    pub length: f64,
+    pub artist: String,
+    pub title: String,
 }
 
 pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
@@ -1026,7 +1092,7 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     if plain(&t.title).to_lowercase().contains("instrumental") {
         return Err("No lyrics: instrumental".into());
     }
-    let (artist, title) = clean_title(t);
+    let (mut artist, mut title) = clean_title(t);
     let search = |query: &[(&str, &str)]| -> Result<Vec<Value>, String> {
         let mut req = ureq::get("https://lrclib.net/api/search").set("User-Agent", UA);
         for (k, v) in query {
@@ -1034,22 +1100,40 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
         }
         req.call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())
     };
-    let mut hits = if artist.is_empty() { vec![] } else { search(&[("track_name", &title), ("artist_name", &artist)])? };
-    if hits.is_empty() && !artist.is_empty() {
-        hits = search(&[("q", &format!("{artist} {title}"))])?;
+    let channel = t.artist.trim_end_matches(" - Topic");
+    let sure = artist != channel || t.title.contains(" - ") && !speed_edit(&t.title);
+    let pick = |hits: &[Value], artist: &str, title: &str| {
+        let length = if speed_edit(&t.title) { usual_length(hits, artist, title) } else { t.duration };
+        best_lyrics(hits, artist, sure, title, length).cloned()
+    };
+    let mut hits = if artist.is_empty() { vec![] } else { search(&[("track_name", &title), ("artist_name", lead(&artist))])? };
+    // "poker face - lady gaga": when few know it this way round, the other way may be the song
+    if hits.len() < 10 && artist != channel {
+        let swapped = search(&[("track_name", &artist), ("artist_name", lead(&title))])?;
+        if swapped.len() > hits.len() {
+            hits = swapped;
+            (artist, title) = (lead(&title).to_owned(), artist);
+        }
     }
+    let mut hit = pick(&hits, &artist, &title);
     // the channel isn't always the artist (lyrics channels, re-uploads)
-    if hits.is_empty() {
-        hits = search(&[("q", &title)])?;
+    for q in [format!("{artist} {title}"), title.clone()] {
+        if hit.is_none() {
+            hit = pick(&search(&[("q", &q)])?, &artist, &title);
+        }
     }
-    let sure = t.title.contains(" - ") || artist != t.artist.trim_end_matches(" - Topic");
-    let hit = best_lyrics(&hits, &artist, sure, &title, t.duration).ok_or("No lyrics found")?;
-    lyrics_from_hit(t, hit)
+    lyrics_from_hit(t, &hit.ok_or("No lyrics found")?)
 }
 
-/// Styled letters (𝘴𝘭𝘰𝘸𝘦𝘥, ｓｌｏｗｅｄ) as plain ones: uploaders write tags in them to stand out.
+/// The singer without the guests: lyrics are listed under the one or with them all.
+fn lead(artist: &str) -> &str {
+    [" ft.", " ft ", " feat"].iter().filter_map(|w| artist.find(w)).min().map_or(artist, |i| artist[..i].trim())
+}
+
+/// Styled letters (𝘴𝘭𝘰𝘸𝘦𝘥, ｓｌｏｗｅｄ, "s l o w e d") as plain ones: uploaders write tags in them to stand out.
 fn plain(s: &str) -> String {
-    s.chars()
+    let s: String = s
+        .chars()
         .map(|c| match c as u32 {
             n @ 0x1D400..=0x1D6A3 => {
                 let i = ((n - 0x1D400) % 52) as u8;
@@ -1059,17 +1143,23 @@ fn plain(s: &str) -> String {
             n @ 0xFF01..=0xFF5E => char::from_u32(n - 0xFEE0).unwrap_or(c),
             _ => c,
         })
-        .collect()
+        .collect();
+    // three letters or more with a space between each are one word; two spaces part words
+    let tokens: Vec<&str> = s.split(' ').collect();
+    let letter = |t: &&str| t.chars().count() <= 3 && t.chars().filter(|c| c.is_alphanumeric()).count() == 1; // "(s" too
+    let words: Vec<String> = tokens.chunk_by(|a, b| letter(a) && letter(b)).map(|run| run.join(if run.len() > 2 { "" } else { " " })).collect();
+    words.join(" ")
 }
 
-fn speed_edit(title: &str) -> bool {
+pub fn speed_edit(title: &str) -> bool {
     let lower = plain(title).to_lowercase().replace('-', " ");
     ["slowed", "slower", "sped up", "speed up", "nightcore"].iter().any(|s| lower.contains(s))
 }
 
 fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
     if let Some(synced) = hit["syncedLyrics"].as_str() {
-        let mut lines = parse_lrc(synced);
+        let raw = parse_lrc(synced);
+        let mut lines = raw.clone();
         // Only a speed edit stretches the entire recording. A video intro or outro doesn't.
         let mut reliable = true;
         if let (Some(actual), Some(original)) = (t.duration, hit["duration"].as_f64())
@@ -1089,18 +1179,44 @@ fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
             }
         }
         if !lines.is_empty() {
-            return Ok(Lyrics { synced: reliable, lines });
+            let name = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
+            let length = hit["duration"].as_f64().unwrap_or(0.0);
+            return Ok(Lyrics { synced: reliable, lines, raw, length, artist: name("artistName"), title: name("trackName") });
         }
     }
     let plain = hit["plainLyrics"].as_str().filter(|s| !s.trim().is_empty()).ok_or("No lyrics found")?;
-    Ok(Lyrics { synced: false, lines: plain.lines().map(|l| (0.0, l.to_string())).collect() })
+    Ok(Lyrics { lines: plain.lines().map(|l| (0.0, l.to_string())).collect(), ..Default::default() })
+}
+
+/// Whether a hit is a song of this name, or has it in its own ("Lady Gaga - Poker Face").
+fn names(hit: &Value, title: &str) -> bool {
+    let key = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let want = key(title);
+    !want.is_empty() && key(hit["trackName"].as_str().unwrap_or_default()).contains(&want)
+}
+
+/// How long the recording is that most of an artist's synced hits were timed to. A slowed upload's own length says
+/// nothing here: the nearest hit in length is then the oddest one, a video's or one timed to another edit.
+fn usual_length(hits: &[Value], artist: &str, title: &str) -> Option<f64> {
+    let want = crate::library::artist_key(artist);
+    let of = |h: &Value| crate::library::artist_key(h["artistName"].as_str().unwrap_or_default());
+    let timed = |any: bool| -> Vec<f64> {
+        hits.iter()
+            .filter(|h| h["syncedLyrics"].is_string() && if any { names(h, title) } else { of(h).contains(&want) })
+            .filter_map(|h| h["duration"].as_f64())
+            .collect()
+    };
+    // the channel isn't the artist: the best known song of that name, then
+    let lengths = Some(timed(false)).filter(|l| !l.is_empty()).unwrap_or_else(|| timed(true));
+    lengths.iter().copied().rev().max_by_key(|a| lengths.iter().filter(|b| (*a - **b).abs() <= 1.0).count())
 }
 
 /// The search hit that is this song: by the same artist (or, when the artist is only a guess, of the
 /// same length), synced if possible. A title-only search otherwise returns another artist's song with the same name.
 fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, title: &str, duration: Option<f64>) -> Option<&'a Value> {
     let want = crate::library::artist_key(artist);
-    hits.iter()
+    let ranked: Vec<_> = hits
+        .iter()
         .enumerate()
         .filter(|(_, h)| h["syncedLyrics"].is_string() || h["plainLyrics"].is_string())
         .map(|(i, h)| {
@@ -1114,8 +1230,32 @@ fn best_lyrics<'a>(hits: &'a [Value], artist: &str, artist_sure: bool, title: &s
             ((same_artist, delta < 8.0, exact, synced, distance, std::cmp::Reverse(i)), h)
         })
         .filter(|((same_artist, same_length, ..), _)| *same_artist || (!artist_sure && *same_length))
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, h)| h)
+        .filter(|(rank, h)| rank.0 || names(h, title))
+        .collect();
+    let (best, chosen) = ranked.iter().max_by_key(|(rank, _)| *rank)?;
+    // people time the same recording a little apart, a few far off: take the one in the middle
+    let first = |h: &Value| h["syncedLyrics"].as_str().and_then(|s| parse_lrc(s).first().map(|l| l.0));
+    let same = |h: &Value| chosen["duration"].as_f64().zip(h["duration"].as_f64()).is_some_and(|(a, b)| (a - b).abs() <= 1.0);
+    let mut peers: Vec<(f64, &Value)> =
+        ranked.iter().filter(|(r, h)| (r.0, r.1, r.3) == (best.0, best.1, best.3) && same(h)).filter_map(|(_, h)| Some((first(h)?, *h))).collect();
+    peers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(peers.get(peers.len() / 2).map_or(*chosen, |p| p.1))
+}
+
+/// A speed edit's title without what the uploader added: "band ~ song | slowed & reverb" -> "band - song".
+fn untagged(title: &str) -> String {
+    let cut = title.split(['|', 'ﾉ']).next().unwrap_or(title).split("//").next().unwrap_or(title);
+    let s = if cut.contains(" - ") { cut.to_owned() } else { cut.replacen(" ~ ", " - ", 1) };
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(w));
+    let tag =
+        |i: usize| ["slowed", "slower", "reverb", "reverbed", "nightcore"].iter().any(|w| is(i, w)) || (is(i, "sped") || is(i, "speed")) && is(i + 1, "up");
+    let from = if tag(0) { words.iter().position(|w| *w == "-").map_or(0, |i| i + 1) } else { 0 };
+    let mut to = (from..words.len()).find(|&i| i > from && tag(i)).unwrap_or(words.len());
+    while to > from + 1 && (["ultra", "super", "and", "n"].iter().any(|w| is(to - 1, w)) || !words[to - 1].contains(char::is_alphanumeric)) {
+        to -= 1;
+    }
+    words[from..to].join(" ")
 }
 
 /// "Artist - Song (Official Video) [4K]" -> ("Artist", "Song")
@@ -1132,6 +1272,7 @@ pub fn clean_title(t: &Track) -> (String, String) {
     }
     let s = s.replace("Official Video", "").replace("Lyrics", "");
     let s = s.replace(['–', '—'], " - ");
+    let s = if speed_edit(&t.title) { untagged(&s) } else { s };
     let pair = s.split_once(" - ").or_else(|| s.split_once('-').filter(|(a, b)| speed_edit(&t.title) && a.contains(' ') && !b.trim().is_empty()));
     match pair {
         Some((a, b)) => (a.trim().into(), b.trim().into()),
@@ -1415,6 +1556,18 @@ mod tests {
         assert_eq!(clean_title(&t), ("Daft Punk".into(), "One More Time".into()));
         let t = Track { title: "Runaway".into(), artist: "AURORA - Topic".into(), ..t };
         assert_eq!(clean_title(&t), ("AURORA".into(), "Runaway".into()));
+        for (title, artist, song) in [
+            ("lana del rey - summertime sadness | slowed & reverb (lyrics)", "lana del rey", "summertime sadness"),
+            ("tame impala ~ the less i know the better ﾉ slowed + reverb ﾉ", "tame impala", "the less i know the better"),
+            ("Glass Animals - Heat Waves ( s l o w e d + r e v e r b )", "Glass Animals", "Heat Waves"),
+            ("b a d  r o m a n c e : ( slowed + reverb )", "AURORA", "bad romance"),
+            ("Lady Gaga-Judas (S L O W E D):", "Lady Gaga", "Judas"),
+            ("Avicii - Wake Me Up ultra slowed", "Avicii", "Wake Me Up"),
+            ("Nightcore - Rockefeller Street", "AURORA", "Rockefeller Street"),
+            ("Avicii - Wake Me Up", "Avicii", "Wake Me Up"),
+        ] {
+            assert_eq!(clean_title(&Track { title: title.into(), ..t.clone() }), (artist.into(), song.into()));
+        }
     }
 
     #[test]
@@ -1579,6 +1732,13 @@ mod tests {
         };
         let versions = [hit("Band", 186.0, true), hit("Band", 181.0, true)];
         assert_eq!(best_lyrics(&versions, "Band", true, "Dirty Dog", Some(180.0)).unwrap()["duration"], 181.0);
+        // a slowed upload: the recording most were timed to, not the one nearest in length
+        let versions = [hit("Band", 241.0, true), hit("Band", 237.0, true), hit("Other", 300.0, true), hit("Band", 214.0, true), hit("Band", 237.5, true)];
+        assert!(usual_length(&versions, "Band", "Dirty Dog").is_some_and(|l| (237.0..=237.5).contains(&l)));
+        // three timings of one recording: the middle one
+        let timed = |at: &str| serde_json::json!({"artistName": "Band", "trackName": "Song", "duration": 200.0, "syncedLyrics": format!("[00:{at}]a")});
+        let timings = [timed("10.78"), timed("07.38"), timed("07.48")];
+        assert_eq!(best_lyrics(&timings, "Band", true, "Song", Some(200.0)).unwrap()["syncedLyrics"], "[00:07.48]a");
         let hits = [hit("JMSN", 262.0, true), hit("David Kushner", 181.0, false), hit("David Kushner", 181.0, true)];
         let artist = |h: Option<&Value>| h.map(|h| (h["artistName"].as_str().unwrap().to_string(), h["syncedLyrics"].is_string()));
         assert_eq!(artist(best_lyrics(&hits, "David Kushner", false, "Dirty Dog", Some(183.0))), Some(("David Kushner".into(), true)));
@@ -1586,6 +1746,8 @@ mod tests {
         assert_eq!(artist(best_lyrics(&hits, "7clouds", false, "Dirty Dog", Some(183.0))), Some(("David Kushner".into(), true)));
         assert_eq!(artist(best_lyrics(&hits, "7clouds", false, "Dirty Dog", Some(400.0))), None);
         assert_eq!(artist(best_lyrics(&hits, "", false, "Dirty Dog", None)), Some(("JMSN".into(), true)));
+        // a search's loose match: another song, however well its length fits
+        assert_eq!(artist(best_lyrics(&hits, "7clouds", false, "Dirty Cat", Some(183.0))), None);
         // "Marvel83' - Dirty Dog", an instrumental: another artist's song of the same length is not it
         assert_eq!(artist(best_lyrics(&hits, "Marvel83'", true, "Dirty Dog", Some(183.0))), None);
     }

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window behind the app
 
+mod align;
 mod art;
 mod audio;
 mod discord;
@@ -143,7 +144,9 @@ enum Msg {
     Removed(Track, Result<(), String>),
     MissingDownloads(Vec<String>),
     Cache(Result<u64, String>),
-    Lyrics(String, Result<Lyrics, String>),
+    Lyrics(Track, Result<Lyrics, String>),
+    /// Where the lyrics fall in this upload, by its sound.
+    LyricFit(String, Option<align::Fit>),
     ArtistTracks(String, Result<Vec<Track>, String>),
     Albums(Vec<sources::AlbumPick>),
     AlbumTracks(String, Vec<Track>),
@@ -745,7 +748,10 @@ impl App {
             return;
         }
         self.lyrics.insert(t.key(), Err("Looking for lyrics".into()));
-        self.spawn("lyrics", move || Msg::Lyrics(t.key(), sources::lyrics(&t)));
+        self.spawn("lyrics", move || {
+            let l = sources::lyrics(&t);
+            Msg::Lyrics(t, l)
+        });
     }
 
     // ---------- playback ----------
@@ -1616,9 +1622,28 @@ impl App {
                     self.busy.remove("offtopic");
                     self.offtopic.insert(id, parts);
                 }
-                Msg::Lyrics(k, r) => {
+                Msg::Lyrics(t, r) => {
                     self.busy.remove("lyrics");
-                    self.lyrics.insert(k, r);
+                    // shown at once by length alone, then lined up by sound
+                    if let Some(l) = r.as_ref().ok().filter(|l| align::needed(&t, l)) {
+                        let l = Lyrics { length: l.length, artist: l.artist.clone(), title: l.title.clone(), ..Default::default() };
+                        let t = t.clone();
+                        self.spawn("lyric-fit", move || Msg::LyricFit(t.key(), align::lyric_fit(&t, &l)));
+                    }
+                    self.lyrics.insert(t.key(), r);
+                }
+                Msg::LyricFit(k, fit) => {
+                    self.busy.remove("lyric-fit");
+                    let edit = self.current.as_ref().is_some_and(|t| t.key() == k && sources::speed_edit(&t.title));
+                    match (fit, self.lyrics.get_mut(&k)) {
+                        (Some(fit), Some(Ok(l))) => {
+                            l.lines = l.raw.iter().map(|(at, s)| ((at * fit.ratio + fit.offset).max(0.0), s.clone())).collect();
+                            l.synced = true;
+                        }
+                        // the words alone rather than a line lit seconds too early or late
+                        (None, Some(Ok(l))) if edit => l.synced = false,
+                        _ => {}
+                    }
                 }
                 Msg::UpdateChecked(quiet, r) => {
                     self.busy.remove("update");
@@ -6527,10 +6552,8 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if stacked { 152.0 } else { 104.0 }), Sense::hover());
             let top = Rect::from_min_size(r.min + vec2(0.0, 16.0), vec2(r.width(), 72.0));
             paint_avatar(ui, self.avatar.as_ref(), top.left_center() + vec2(36.0, 0.0), 36.0, accent);
-            let field = Rect::from_min_size(top.min + vec2(92.0, 4.0), vec2((r.width() - 92.0).min(260.0), 40.0));
+            let field = Rect::from_min_size(top.min + vec2(92.0, 16.0), vec2((r.width() - 92.0).min(260.0), 40.0));
             named = ui.put(field, input(&mut self.lib.profile.name, "Your name", field.width(), 16.0).char_limit(40)).lost_focus();
-            let caption = if self.sync.is_some() { "The same on all your synced devices" } else { "Only on this device until you turn on sync" };
-            text(ui.painter(), field.left_bottom() + vec2(0.0, 8.0), caption, 13.0, TEXT2, r.right() - field.left(), FontFamily::Proportional);
             let (buttons, layout) = if stacked {
                 (Rect::from_min_size(top.left_bottom() + vec2(0.0, 12.0), vec2(r.width(), 36.0)), egui::Layout::left_to_right(Align::Center))
             } else {

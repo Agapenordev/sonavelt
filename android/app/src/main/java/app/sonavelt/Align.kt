@@ -37,9 +37,11 @@ data class Fit(val ratio: Double, val offset: Double, val until: Double)
 fun lyricFit(cache: File, t: Track, l: Lyrics): Fit? {
     val file = File(cache, "lyric-fit-2.json") // the first one kept coarser fits, and gave up on songs this one can match
     val saved = runCatching { Library.json.decodeFromString<Map<String, Fit?>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
-    if (t.ref in saved) return saved[t.ref]
+    // the same upload, matched to a recording of another length, is another match
+    val key = "${t.ref}@${l.length.toInt()}"
+    if (key in saved) return saved[key]
     val fit = runCatching { measureFit(t, l) }.getOrElse { return null } // a network failure is tried again next time
-    saved[t.ref] = fit
+    saved[key] = fit
     runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(saved)) }
     return fit
 }
@@ -47,10 +49,12 @@ fun lyricFit(cache: File, t: Track, l: Lyrics): Fit? {
 private fun measureFit(t: Track, l: Lyrics): Fit? {
     if (l.length <= 0) return null
     // the recording: the song on YouTube Music whose length is the lyrics' length
-    val rec = YouTube.songSearch("${l.artist} ${l.title}", 6).filter { it.duration != null && abs(it.duration - l.length) <= 2 }.minByOrNull { abs(it.duration!! - l.length) } ?: return null
+    fun List<Track>.recording() = filter { it.duration != null && abs(it.duration - l.length) <= 2 && !speedEdit(it.title) }.minByOrNull { abs(it.duration!! - l.length) }
+    // not every album version is on YouTube Music everywhere: any upload as long that isn't an edit itself, then
+    val rec = YouTube.songSearch("${l.artist} ${l.title}", 6).recording() ?: YouTube.search("${l.artist} ${l.title} audio", 10).recording() ?: return null
     if (rec.ref == t.ref) return Fit(1.0, 0.0, 0.0)
     // a speed edit's length says roughly how fast it runs; reverb ringing on at the end makes it a little less
-    val guess = t.duration?.takeIf { speedEdit(t.title) }?.let { (it / l.length).coerceIn(0.65, 1.5) }
+    val guess = t.duration?.takeIf { speedEdit(t.title) }?.let { (it / l.length).coerceIn(0.65, 1.8) }
     val recUrl = YouTube.audioUrl(rec.ref)
     val upUrl = YouTube.audioUrl(t.ref)
     val ref = onsets(recUrl, YouTube.headersFor(recUrl), WINDOW) ?: return null

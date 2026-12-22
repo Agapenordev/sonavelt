@@ -397,19 +397,36 @@ class Lyrics(
 fun lyrics(t: Track): Lyrics {
     // the search drops "(Instrumental)" with the other brackets, and would find the sung version's words
     if ("instrumental" in plainText(t.title).lowercase()) throw java.io.IOException("No lyrics: instrumental")
-    val (artist, title) = cleanTitle(t)
+    var (artist, title) = cleanTitle(t)
     fun search(vararg q: Pair<String, String>): List<JSONObject> {
         val a = JSONArray(getText(query("https://lrclib.net/api/search", *q)))
         return (0 until a.length()).map { a.getJSONObject(it) }
     }
-    var hits = if (artist.isEmpty()) emptyList() else search("track_name" to title, "artist_name" to artist)
-    if (hits.isEmpty() && artist.isNotEmpty()) hits = search("q" to "$artist $title")
+    val channel = t.artist.removeSuffix(" - Topic")
+    val sure = artist != channel || " - " in t.title && !speedEdit(t.title)
+    fun pick(hits: List<JSONObject>) = bestLyrics(hits, artist, sure, title, if (speedEdit(t.title)) usualLength(hits, artist, title) else t.duration)
+    var hits = if (artist.isEmpty()) emptyList() else search("track_name" to title, "artist_name" to lead(artist))
+    // "poker face - lady gaga": when few know it this way round, the other way may be the song
+    if (hits.size < 10 && artist != channel) {
+        val swapped = search("track_name" to artist, "artist_name" to lead(title))
+        if (swapped.size > hits.size) { hits = swapped; artist = lead(title).also { title = artist } }
+    }
     // the channel isn't always the artist (lyrics channels, re-uploads)
-    if (hits.isEmpty()) hits = search("q" to title)
-    // "Artist - Song" names the artist for sure; a bare song title only has the channel
-    val sure = " - " in t.title || artist != t.artist.removeSuffix(" - Topic")
-    val hit = bestLyrics(hits, artist, sure, title, t.duration) ?: throw java.io.IOException("No lyrics found")
+    val hit = pick(hits) ?: pick(search("q" to "$artist $title")) ?: pick(search("q" to title)) ?: throw java.io.IOException("No lyrics found")
     return lyricsFrom(t, hit)
+}
+
+/** The singer without the guests: lyrics are listed under the one or with them all. */
+private fun lead(artist: String) = artist.split(" ft.", " ft ", " feat").first().trim()
+
+/** Plain letters, also for a word written with a space between each ("s l o w e d"); two spaces part words. */
+private fun unstyled(s: String): String {
+    val out = mutableListOf<String>()
+    var run = mutableListOf<String>()
+    fun flush() { if (run.size > 2) out += run.joinToString("") else out += run; run = mutableListOf() }
+    for (w in plainText(s).split(' ')) if (w.length <= 3 && w.count { it.isLetterOrDigit() } == 1) run += w else { flush(); out += w }
+    flush()
+    return out.joinToString(" ")
 }
 
 /** Where a lyric line at `ts` falls in the upload: after the parts without music that come before it (a music
@@ -422,7 +439,7 @@ fun lyricTime(ts: Double, offtopic: List<Pair<Double, Double>>): Double {
 
 /** A slowed, sped-up or nightcore upload: the whole recording runs at another speed. */
 fun speedEdit(title: String): Boolean {
-    val lower = plainText(title).lowercase().replace('-', ' ')
+    val lower = unstyled(title).lowercase().replace('-', ' ')
     return listOf("slowed", "slower", "sped up", "speed up", "nightcore").any { it in lower }
 }
 
@@ -435,7 +452,7 @@ fun lyricsFrom(t: Track, hit: JSONObject): Lyrics {
         val original = hit.optDouble("duration", 0.0)
         if (actual > 0 && original > 0 && kotlin.math.abs(actual - original) > 2) {
             // reverb rings on for a few seconds after the music ends: not part of the stretch
-            val tail = if ("reverb" in plainText(t.title).lowercase()) 2.5 else 0.0
+            val tail = if ("reverb" in unstyled(t.title).lowercase()) 2.5 else 0.0
             val ratio = (actual - tail) / original
             // only a speed edit stretches the whole recording; a video's intro or outro doesn't
             if (speedEdit(t.title) && ratio in 0.65..1.5) lines = lines.map { (ts, l) -> ts * ratio to l }
@@ -449,12 +466,28 @@ fun lyricsFrom(t: Track, hit: JSONObject): Lyrics {
 
 private fun JSONObject.str(k: String): String? = if (isNull(k)) null else optString(k)
 
+/** Whether a hit is a song of this name, or has it in its own ("Lady Gaga - Poker Face"). */
+private fun names(hit: JSONObject, title: String): Boolean {
+    fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+    return key(title).let { it.isNotEmpty() && it in key(hit.optString("trackName")) }
+}
+
+/** How long the recording is that most of an artist's synced hits were timed to. A slowed upload's own length says
+ *  nothing here: the nearest hit in length is then the oddest one, a video's or one timed to another edit. */
+fun usualLength(hits: List<JSONObject>, artist: String, title: String): Double? {
+    val want = artistKey(artist)
+    fun timed(any: Boolean) = hits.filter { it.str("syncedLyrics") != null && (if (any) names(it, title) else want in artistKey(it.optString("artistName"))) }.map { it.optDouble("duration", Double.NaN) }.filter { !it.isNaN() }
+    // the channel isn't the artist: the best known song of that name, then
+    val lengths = timed(false).ifEmpty { timed(true) }
+    return lengths.maxByOrNull { a -> lengths.count { kotlin.math.abs(a - it) <= 1.0 } }
+}
+
 /** The hit that is this song: same artist (or, when the artist is a guess, same length), then the same
  *  title, synced, and closest in length. A title-only search otherwise finds another artist's song. */
 fun bestLyrics(hits: List<JSONObject>, artist: String, artistSure: Boolean, title: String, duration: Double?): JSONObject? {
     val want = artistKey(artist)
     data class Rank(val sameArtist: Boolean, val sameLength: Boolean, val exact: Boolean, val synced: Boolean, val delta: Double, val i: Int)
-    return hits.withIndex()
+    val ranked = hits.withIndex()
         .filter { (_, h) -> h.str("syncedLyrics") != null || h.str("plainLyrics") != null }
         .map { (i, h) ->
             val theirs = artistKey(h.optString("artistName"))
@@ -465,20 +498,37 @@ fun bestLyrics(hits: List<JSONObject>, artist: String, artistSure: Boolean, titl
             val exact = h.optString("trackName").equals(title, ignoreCase = true)
             Rank(sameArtist, delta < 8.0, exact, h.str("syncedLyrics")?.isNotBlank() == true, delta, i) to h
         }
-        .filter { (r, _) -> r.sameArtist || (!artistSure && r.sameLength) }
-        .maxWithOrNull(compareBy<Pair<Rank, JSONObject>>({ it.first.sameArtist }, { it.first.sameLength }, { it.first.exact }, { it.first.synced }, { -it.first.delta }, { -it.first.i }))?.second
+        .filter { (r, h) -> r.sameArtist || (!artistSure && r.sameLength && names(h, title)) }
+    val (best, chosen) = ranked.maxWithOrNull(compareBy<Pair<Rank, JSONObject>>({ it.first.sameArtist }, { it.first.sameLength }, { it.first.exact }, { it.first.synced }, { -it.first.delta }, { -it.first.i })) ?: return null
+    // people time the same recording a little apart, a few far off: take the one in the middle
+    val length = chosen.optDouble("duration", Double.NaN)
+    val peers = ranked.filter { (r, h) -> r.sameArtist == best.sameArtist && r.sameLength == best.sameLength && r.synced == best.synced && kotlin.math.abs(h.optDouble("duration", Double.NaN) - length) <= 1.0 }
+        .mapNotNull { (_, h) -> h.str("syncedLyrics")?.let { parseLrc(it).firstOrNull()?.first }?.let { it to h } }.sortedBy { it.first }
+    return peers.getOrNull(peers.size / 2)?.second ?: chosen
+}
+
+/** A speed edit's title without what the uploader added: "band ~ song | slowed & reverb" -> "band - song". */
+private fun untagged(title: String): String {
+    val cut = title.split('|', 'ﾉ').first().substringBefore("//")
+    val words = (if (" - " in cut) cut else cut.replaceFirst(" ~ ", " - ")).split(Regex("\\s+")).filter { it.isNotEmpty() }
+    fun at(i: Int, vararg names: String) = words.getOrNull(i)?.trim { !it.isLetterOrDigit() }?.lowercase() in names
+    fun tag(i: Int) = at(i, "slowed", "slower", "reverb", "reverbed", "nightcore") || at(i, "sped", "speed") && at(i + 1, "up")
+    val from = if (tag(0)) words.indexOf("-") + 1 else 0
+    var to = (from + 1 until words.size).firstOrNull(::tag) ?: words.size
+    while (to > from + 1 && (at(to - 1, "ultra", "super", "and", "n") || words[to - 1].none { it.isLetterOrDigit() })) to--
+    return words.subList(from.coerceAtMost(to), to).joinToString(" ")
 }
 
 /** "Artist - Song (Official Video) [4K]" -> ("Artist", "Song") */
 fun cleanTitle(t: Track): Pair<String, String> {
     val s = StringBuilder()
     var depth = 0
-    for (c in plainText(t.title)) when (c) {
+    for (c in unstyled(t.title)) when (c) {
         '(', '[' -> depth++
         ')', ']' -> depth--
         else -> if (depth == 0) s.append(c)
     }
-    val clean = s.toString().replace("Official Video", "").replace("Lyrics", "").replace("–", " - ").replace("—", " - ")
+    val clean = s.toString().replace("Official Video", "").replace("Lyrics", "").replace("–", " - ").replace("—", " - ").let { if (speedEdit(t.title)) untagged(it) else it }
     // "lady gaga-applause slowed": a bare dash splits only a speed edit's title, after a name of more than one word
     val i = clean.indexOf(" - ").takeIf { it >= 0 }
     val pair = i?.let { clean.substring(0, it) to clean.substring(it + 3) }
