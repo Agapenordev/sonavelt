@@ -1,6 +1,6 @@
 //! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
 
-use crate::library::{Library, Profile, Source, Track, new_playlist_id};
+use crate::library::{Library, Profile, RECENT, Source, Track, new_playlist_id};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -94,6 +94,8 @@ pub struct Docs {
     /// `playlist:<id>` documents by playlist id
     pub lists: BTreeMap<String, ListDoc>,
     pub profile: ProfileDoc,
+    /// Recently played; `at` is when a song last started
+    pub recent: Set<TrackEntry>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -115,6 +117,7 @@ impl Docs {
             }
             "playlists" => wire(InSet { set: pruned(&self.index, now) }),
             "profile" => wire(self.profile.clone()),
+            "recent" => wire(InSet { set: sorted(self.recent.clone()) }),
             _ => {
                 let l = self.lists.get(name.strip_prefix("playlist:")?)?;
                 wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
@@ -138,6 +141,7 @@ impl Docs {
             "feedback" => self.feedback = parse(doc)?,
             "playlists" => self.index = parse::<InSet<_>>(doc)?.set,
             "profile" => self.profile = parse(doc)?,
+            "recent" => self.recent = parse::<InSet<_>>(doc)?.set,
             _ => {
                 let id = name.strip_prefix("playlist:").filter(|id| !id.is_empty()).ok_or(DocError::Malformed)?;
                 self.lists.insert(id.to_owned(), parse(doc)?);
@@ -306,7 +310,7 @@ pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
     };
     let unstamped = |value: &String| Stamped { value: value.clone(), at: 0 };
     let profile = ProfileDoc { name: unstamped(&lib.profile.name), picture: unstamped(&lib.profile.picture) };
-    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, profile, ..Default::default() };
+    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, profile, recent: track_set(&lib.recent), ..Default::default() };
     for (name, tracks) in &lib.playlists {
         let pid = lib.playlist_ids[name].clone();
         docs.index.items.push(ListEntry {
@@ -368,6 +372,44 @@ fn latest(a: &Stamped, b: &Stamped) -> Stamped {
     if (a.at, &a.value) >= (b.at, &b.value) { a.clone() } else { b.clone() }
 }
 
+/// The newest first, in time and then by id.
+fn newest_first(a: (u64, &str), b: (u64, &str)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then(a.1.cmp(b.1))
+}
+
+/// The newest plays and the newest removals, as many as the history keeps.
+fn capped(mut s: Set<TrackEntry>) -> Set<TrackEntry> {
+    s.items.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
+    s.items.truncate(RECENT);
+    s.gone.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
+    s.gone.truncate(RECENT);
+    sorted(s)
+}
+
+/// The history with times. It is a list, newest first, without times of its own: a song above one played later than
+/// it was itself was played again. A removal takes back only the plays seen here, so a later one elsewhere stays.
+fn diff_recent(view: &Set<TrackEntry>, snap: &Set<TrackEntry>, now: u64) -> Set<TrackEntry> {
+    let old: HashMap<&str, u64> = snap.items.iter().map(|e| (e.id.as_str(), e.at)).collect();
+    let was_gone: HashMap<&str, u64> = snap.gone.iter().map(|g| (g.id.as_str(), g.at)).collect();
+    // from before history synced: when is unknown, so by rank, under every play since and between another device's
+    let first = old.is_empty() && was_gone.is_empty();
+    let mut last = 0;
+    let mut items = Vec::new();
+    for (i, e) in view.items.iter().enumerate().rev() {
+        let at = match old.get(e.id.as_str()) {
+            _ if first => RECENT.saturating_sub(i).max(1) as u64,
+            Some(&at) if at >= last => at,
+            _ => now.saturating_sub(i as u64).max(last.saturating_add(1)).max(was_gone.get(e.id.as_str()).copied().unwrap_or(0)),
+        };
+        last = last.max(at);
+        items.push(TrackEntry { at, ..e.clone() });
+    }
+    let here: HashSet<&str> = view.items.iter().map(|e| e.id.as_str()).collect();
+    let removed = snap.items.iter().map(|e| Gone { id: e.id.clone(), at: e.at.saturating_add(1) });
+    let gone = removed.chain(snap.gone.iter().filter(|g| !old.contains_key(g.id.as_str())).cloned()).filter(|g| !here.contains(g.id.as_str())).collect();
+    capped(Set { items, gone })
+}
+
 /// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
 pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
     fn same<E>(_: &E, _: &E) -> bool {
@@ -406,6 +448,7 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
             name: stamp(&view.profile.name, &snapshot.profile.name, now),
             picture: stamp(&view.profile.picture, &snapshot.profile.picture, now),
         },
+        recent: diff_recent(&view.recent, &snapshot.recent, now),
     }
 }
 
@@ -490,6 +533,7 @@ pub fn merge(a: &Docs, b: &Docs) -> Docs {
         index,
         lists,
         profile: ProfileDoc { name: latest(&a.profile.name, &b.profile.name), picture: latest(&a.profile.picture, &b.profile.picture) },
+        recent: capped(merge_set(&a.recent, &b.recent, Entry::at)),
     }
 }
 
@@ -539,6 +583,14 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     fb.hidden = rebuild(&fb.hidden, String::clone, &m.hidden.items, plain, false, is_local);
     fb.hidden_artists = rebuild(&fb.hidden_artists, String::clone, &m.artists.items, plain, false, never);
     fb.hidden_genres = rebuild(&fb.hidden_genres, String::clone, &m.genres.items, plain, false, never);
+
+    let mut plays: Vec<&TrackEntry> = merged.recent.items.iter().collect();
+    plays.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
+    let mut recent: Vec<Track> = plays.into_iter().filter_map(whole).collect();
+    for (i, t) in lib.recent.iter().enumerate().filter(|(_, t)| matches!(t.source, Source::Local(_))) {
+        recent.insert(i.min(recent.len()), t.clone());
+    }
+    lib.recent = recent;
 
     lib.profile = Profile { name: merged.profile.name.value.clone(), picture: merged.profile.picture.value.clone() };
 
@@ -605,6 +657,7 @@ pub fn fingerprint(lib: &Library) -> u64 {
         }
     };
     tracks(&mut h, &lib.favorites);
+    tracks(&mut h, &lib.recent);
     lib.playlists.len().hash(&mut h);
     for (name, list) in &lib.playlists {
         name.hash(&mut h);
@@ -677,8 +730,13 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     }
     let full = full_due(st, now);
     let profile = (merged.profile != ProfileDoc::default()).then(|| "profile".to_string());
-    let names =
-        ["favorites", "feedback", "playlists"].map(String::from).into_iter().chain(profile).chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
+    let recent = (merged.recent != Set::default()).then(|| "recent".to_string());
+    let names = ["favorites", "feedback", "playlists"]
+        .map(String::from)
+        .into_iter()
+        .chain(profile)
+        .chain(recent)
+        .chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
     let publish = names.filter(|name| !held.contains(name.as_str()) && !(lists_held && name.starts_with("playlist:")) && stale(name)).collect();
@@ -1261,6 +1319,50 @@ mod tests {
         assert_eq!(a.profile, b.profile);
         assert_eq!(a.profile.name, "Sam B");
         assert_eq!(through(&mut b, &mut sb, &relay, 60), relay);
+    }
+
+    #[test]
+    fn history_follows_the_newest_play() {
+        let song = |id: &str| Track { source: Source::YouTube(id.into()), title: id.into(), artist: String::new(), duration: None, art: None, album: None };
+        let file = Track { source: Source::Local("/f".into()), ..song("f") };
+        let ids = |l: &Library| l.recent.iter().map(Track::key).collect::<Vec<_>>().join(" ");
+        let (mut a, mut b) = (Library::default(), Library::default());
+        let (mut sa, mut sb) = (SyncState { last_full: 10, ..Default::default() }, SyncState { last_full: 10, ..Default::default() });
+        let through = |lib: &mut Library, st: &mut SyncState, relay: &BTreeMap<String, String>, now: u64| {
+            let Cycle::Done { publish } = cycle(lib, st, relay, now, false) else { panic!("asked to confirm") };
+            let mut relay = relay.clone();
+            relay.extend(publish.iter().map(|n| (n.clone(), st.snapshot.doc_json(n, now).unwrap())));
+            relay
+        };
+        // histories from before they synced interleave; a file stays where it was
+        a.recent = vec![song("a1"), file.clone(), song("a2")];
+        b.recent = vec![song("b1"), song("b2")];
+        let relay = through(&mut a, &mut sa, &BTreeMap::new(), 1000);
+        let relay = through(&mut b, &mut sb, &relay, 1010);
+        let relay = through(&mut a, &mut sa, &relay, 1020);
+        assert_eq!((ids(&a), ids(&b)), ("y:a1 l:/f y:b1 y:a2 y:b2".into(), "y:a1 y:b1 y:a2 y:b2".into()));
+        // two plays between syncs keep their order, one of them a replay
+        b.recent = [song("b2"), song("new")].into_iter().chain(b.recent.into_iter().filter(|t| t.title != "b2")).collect();
+        let relay = through(&mut b, &mut sb, &relay, 2000);
+        let relay = through(&mut a, &mut sa, &relay, 2010);
+        assert_eq!(ids(&b), "y:b2 y:new y:a1 y:b1 y:a2");
+        assert_eq!(ids(&a), "y:b2 l:/f y:new y:a1 y:b1 y:a2");
+        // removed on one device, played again on the other since: the play stays, the other removal goes everywhere
+        a.recent.retain(|t| t.title != "new" && t.title != "a1");
+        b.recent.retain(|t| t.title != "new");
+        b.recent.insert(0, song("new"));
+        let relay = through(&mut b, &mut sb, &relay, 3000);
+        let relay = through(&mut a, &mut sa, &relay, 3010);
+        let relay = through(&mut b, &mut sb, &relay, 3020);
+        assert_eq!(ids(&b), "y:new y:b2 y:b1 y:a2");
+        assert_eq!(through(&mut a, &mut sa, &relay, 3030), relay, "settled");
+        // the oldest fall off everywhere, without a trace that grows
+        b.recent = (0..60).map(|i| song(&format!("n{i:02}"))).chain(b.recent).take(RECENT).collect();
+        let relay = through(&mut b, &mut sb, &relay, 4000);
+        let relay = through(&mut a, &mut sa, &relay, 4010);
+        assert_eq!((a.recent.len(), &a.recent[0].title), (RECENT + 1, &"n00".to_string()));
+        assert_eq!(through(&mut b, &mut sb, &relay, 4020), relay);
+        assert!(sa.snapshot.recent.gone.len() <= RECENT);
     }
 
     #[test]

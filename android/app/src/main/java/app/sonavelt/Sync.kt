@@ -160,6 +160,8 @@ data class Docs(
     /** `playlist:<id>` documents by playlist id */
     var lists: Map<String, ListDoc> = emptyMap(),
     var profile: ProfileDoc = ProfileDoc(),
+    /** Recently played; `at` is when a song last started */
+    var recent: SyncSet<TrackEntry> = SyncSet(),
 ) {
     /** One document as it goes on the wire, without tombstones older than 90 days at `now`; null for an unknown name. */
     fun docJson(name: String, now: Long): String? = when (name) {
@@ -167,6 +169,7 @@ data class Docs(
         "feedback" -> feedback.let { f -> wire(FeedbackDoc(pruned(f.unliked, now), pruned(f.hidden, now), pruned(f.artists, now), pruned(f.genres, now))) }
         "playlists" -> wire(InSet(pruned(index, now)))
         "profile" -> wire(profile)
+        "recent" -> wire(InSet(sorted(recent)))
         else -> {
             val l = if (name.startsWith("playlist:")) lists[name.removePrefix("playlist:")] else null
             l?.let { wire(ListDoc(it.orderAt, it.order, pruned(it.set, now))) }
@@ -186,6 +189,7 @@ data class Docs(
                 }
                 "playlists" -> index = wireJson.decodeFromJsonElement<InSet<SyncSet<ListEntry>>>(doc).set.also { require(it.valid()) }
                 "profile" -> profile = wireJson.decodeFromJsonElement<ProfileDoc>(doc).also { require(it.name.at >= 0 && it.picture.at >= 0) }
+                "recent" -> recent = wireJson.decodeFromJsonElement<InSet<SyncSet<TrackEntry>>>(doc).set.also { require(it.valid()) }
                 else -> {
                     val id = name.removePrefix("playlist:")
                     require(name.startsWith("playlist:") && id.isNotEmpty())
@@ -268,7 +272,7 @@ fun view(lib: Library, snapshot: Docs): Docs {
         }
         lists[pid] = ListDoc(0, order, SyncSet(items))
     }
-    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists, ProfileDoc(Stamped(lib.profile.name), Stamped(lib.profile.picture)))
+    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists, ProfileDoc(Stamped(lib.profile.name), Stamped(lib.profile.picture)), trackSet(lib.recent))
 }
 
 private fun <E : Entry<E>> diffSet(view: SyncSet<E>, snap: SyncSet<E>, now: Long, changed: (E, E) -> Boolean = { _, _ -> false }, eff: (E) -> Long = { it.at }): SyncSet<E> {
@@ -299,6 +303,35 @@ private fun stamp(view: Stamped, snap: Stamped, now: Long) = if (view.value == s
 
 private fun latest(a: Stamped, b: Stamped) = if (firstNonZero(a.at.compareTo(b.at), cmpCodePoints(a.value, b.value)) >= 0) a else b
 
+private val NEWEST_FIRST = Comparator<Pair<Long, String>> { a, b -> firstNonZero(b.first.compareTo(a.first), cmpCodePoints(a.second, b.second)) }
+
+/** The newest plays and the newest removals, as many as the history keeps. */
+private fun capped(s: SyncSet<TrackEntry>) =
+    sorted(SyncSet(s.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(RECENT), s.gone.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(RECENT)))
+
+/** The history with times. It is a list, newest first, without times of its own: a song above one played later than
+ *  it was itself was played again. A removal takes back only the plays seen here, so a later one elsewhere stays. */
+private fun diffRecent(view: SyncSet<TrackEntry>, snap: SyncSet<TrackEntry>, now: Long): SyncSet<TrackEntry> {
+    val old = snap.items.associate { it.id to it.at }
+    val wasGone = snap.gone.associate { it.id to it.at }
+    // from before history synced: when is unknown, so by rank, under every play since and between another device's
+    val first = old.isEmpty() && wasGone.isEmpty()
+    var last = 0L
+    val items = view.items.withIndex().reversed().map { (i, e) ->
+        val was = old[e.id]
+        val at = when {
+            first -> maxOf(RECENT - i, 1).toLong()
+            was != null && was >= last -> was
+            else -> maxOf(maxOf(now - i, 0), satAdd(last, 1), wasGone[e.id] ?: 0)
+        }
+        last = maxOf(last, at)
+        e.withAt(at)
+    }
+    val here = view.items.map { it.id }.toSet()
+    val gone = snap.items.map { Gone(it.id, satAdd(it.at, 1)) } + snap.gone.filter { it.id !in old }
+    return capped(SyncSet(items, gone.filter { it.id !in here }))
+}
+
 /** The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`. */
 fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
     val index = diffSet(view.index, snapshot.index, now, { v, s -> v.name != s.name || v.pinned != s.pinned || v.cover != s.cover }) { effective(it, snapshot.lists) }
@@ -321,6 +354,7 @@ fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
         index,
         lists,
         ProfileDoc(stamp(view.profile.name, snapshot.profile.name, now), stamp(view.profile.picture, snapshot.profile.picture, now)),
+        diffRecent(view.recent, snapshot.recent, now),
     )
 }
 
@@ -385,6 +419,7 @@ fun merge(a: Docs, b: Docs): Docs {
         index,
         lists,
         ProfileDoc(latest(a.profile.name, b.profile.name), latest(a.profile.picture, b.profile.picture)),
+        capped(mergeSet(a.recent, b.recent)),
     )
 }
 
@@ -419,6 +454,12 @@ fun apply(merged: Docs, lib: Library) {
     fb.hidden.setAll(rebuild(fb.hidden, name, m.hidden.items, plain, false, ::isLocal))
     fb.hiddenArtists.setAll(rebuild(fb.hiddenArtists, name, m.artists.items, plain, false, never))
     fb.hiddenGenres.setAll(rebuild(fb.hiddenGenres, name, m.genres.items, plain, false, never))
+
+    val recent = merged.recent.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).mapNotNull(whole).toMutableList()
+    for ((i, t) in lib.recent.withIndex()) if (isLocal(t.key)) recent.add(minOf(i, recent.size), t)
+    // the saved place belongs to the last song played here
+    if (recent.firstOrNull()?.key != lib.recent.firstOrNull()?.key) lib.resume = 0.0
+    lib.recent.setAll(recent)
 
     lib.profile = Profile(merged.profile.name.value, merged.profile.picture.value)
 
@@ -496,6 +537,7 @@ fun fingerprint(lib: Library): Long {
         }
     }
     tracks(lib.favorites)
+    tracks(lib.recent)
     out.writeInt(lib.playlists.size)
     for ((name, list) in lib.playlists) {
         str(name)
@@ -643,7 +685,8 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     // not agreed with anyone yet: still this device's change once the profile can be read
     if ("profile" in held) merged.profile = was
     val full = fullDue(st, now)
-    val names = listOf("favorites", "feedback", "playlists") + listOf("profile").filter { merged.profile != ProfileDoc() } + merged.lists.keys.map { "playlist:$it" }
+    val names = listOf("favorites", "feedback", "playlists") + listOf("profile").filter { merged.profile != ProfileDoc() } +
+        listOf("recent").filter { merged.recent != SyncSet<TrackEntry>() } + merged.lists.keys.map { "playlist:$it" }
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     fun stale(name: String) = full || merged.docJson(name, now) != (if (name in remote) theirs.docJson(name, now) else null)
     val publish = names.filter { it !in held && !(listsHeld && it.startsWith("playlist:")) && stale(it) }
@@ -668,6 +711,7 @@ fun keepRemoved(lib: Library, snapshot: Docs, now: Long) {
         unremove(local.index, snapshot.index),
         local.lists.mapValuesTo(byId<ListDoc>()) { (pid, l) -> snapshot.lists[pid]?.let { l.copy(set = unremove(l.set, it.set)) } ?: l },
         local.profile,
+        local.recent,
     )
     apply(merge(kept, snapshot), lib)
 }

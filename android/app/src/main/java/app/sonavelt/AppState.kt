@@ -75,7 +75,7 @@ val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Libra
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
-enum class Category { Profile, Appearance, Playback, Recommendations, App }
+enum class Category { Profile, Appearance, Music, General }
 
 /** How sync is going, for Settings. */
 data class SyncStatus(
@@ -210,6 +210,12 @@ class AppState(val ctx: Context) {
     /** Sheets: Notifications, and New playlist or import. */
     var notices by mutableStateOf(false)
     var adding by mutableStateOf(false)
+    /** The playlist whose options are open */
+    var listMenu by mutableStateOf<String?>(null)
+    /** When the songs, stations and radio lists on screen arrived, for their entrance */
+    var ytAt = 0L
+    var stationsAt = 0L
+    var radiosAt = 0L
     private var bellSeen by mutableStateOf(false)
     /** The tour's step while it runs, and where the places it lights up are on screen. */
     var tour by mutableStateOf<Int?>(null)
@@ -223,7 +229,6 @@ class AppState(val ctx: Context) {
     var ytQuery by mutableStateOf("")
     var radioQuery by mutableStateOf("")
     var filter by mutableStateOf("")
-    var sort by mutableStateOf<Pair<Sort, Boolean>?>(null)
     var stations by mutableStateOf(emptyList<Track>())
     var found by mutableStateOf(emptyList<Track>())
     var searchTab by mutableStateOf(SearchTab.Songs)
@@ -373,7 +378,6 @@ class AppState(val ctx: Context) {
         navs++
         firstOpen = opened.add(view::class.simpleName.orEmpty())
         filter = ""
-        sort = null
         when (val v = view) {
             View.Discover -> discover(discoverTab)
             is View.Artist -> {
@@ -535,7 +539,7 @@ class AppState(val ctx: Context) {
         val q = ytQuery.trim()
         if (q.isEmpty()) return
         task("yt") {
-            io { YouTube.search(q, 24) }.onSuccess { yt = it; warmUp(it.take(6)) }.onFailure { toast("YouTube: ${it.message ?: "search failed"}") }
+            io { YouTube.search(q, 24) }.onSuccess { yt = it; ytAt = System.nanoTime(); warmUp(it.take(6)) }.onFailure { toast("YouTube: ${it.message ?: "search failed"}") }
         }
     }
 
@@ -548,7 +552,7 @@ class AppState(val ctx: Context) {
         searchYouTube()
         found = findIn(sequenceOf<List<Track>>(raw.favorites, raw.recent, local) + raw.playlists.values.asSequence(), query)
         stations = emptyList()
-        if (!query.startsWith("http")) task("stations") { io { radioSearch(ctx.cacheDir, query, false) }.onSuccess { if (ytQuery == query) stations = it } }
+        if (!query.startsWith("http")) task("stations") { io { radioSearch(ctx.cacheDir, query, false) }.onSuccess { if (ytQuery == query) { stations = it; stationsAt = System.nanoTime() } } }
         if (!private && raw.searched(query)) changed()
     }
 
@@ -621,14 +625,19 @@ class AppState(val ctx: Context) {
     fun searchRadio(q: String, byTag: Boolean, label: String) {
         radioLabel = label
         task("radio") {
-            io { radioCached(ctx.cacheDir, q, byTag) }.getOrNull()?.let { if (radioLabel == label) radios = it }
+            io { radioCached(ctx.cacheDir, q, byTag) }.getOrNull()?.let { if (radioLabel == label) arrived(it) }
             io { radioSearch(ctx.cacheDir, q, byTag) }
-                .onSuccess { if (radioLabel == label) radios = it }
+                .onSuccess { if (radioLabel == label) arrived(it) }
                 .onFailure { toast("Radio directory unreachable: ${it.message}") }
         }
     }
 
-    fun curated() { radios = curatedRadios(); radioLabel = "Our picks" }
+    private fun arrived(list: List<Track>) {
+        if (list.map { it.src } != radios.map { it.src }) radiosAt = System.nanoTime()
+        radios = list
+    }
+
+    fun curated() { arrived(curatedRadios()); radioLabel = "Our picks" }
 
     private fun fetchLyrics() {
         val t = current ?: return
@@ -867,9 +876,17 @@ class AppState(val ctx: Context) {
     }
 
     fun deletePlaylist(name: String) {
+        if (view == View.Playlist(name)) back()
         raw.deletePlaylist(name)
         changed()
-        back()
+    }
+
+    /** False when the name is empty or taken. */
+    fun renamePlaylist(from: String, to: String): Boolean {
+        val name = raw.renamePlaylist(from, to) ?: return false
+        stack.replaceAll { if (it == View.Playlist(from)) View.Playlist(name) else it }
+        changed()
+        return true
     }
 
     fun updateSettings(f: (Settings) -> Settings) {
@@ -1114,6 +1131,9 @@ class AppState(val ctx: Context) {
 
     /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
      *  since it would come back at the next launch. */
+    /** The refresh button: a sync now instead of at the next change or check. */
+    fun syncNow() = syncClock.at(SystemClock.elapsedRealtime())
+
     fun stopSync() {
         if ("sync-key" in busy) return
         val st = sync ?: return

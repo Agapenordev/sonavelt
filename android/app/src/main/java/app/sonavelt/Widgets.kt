@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -46,11 +47,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
@@ -75,6 +78,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 fun fmtTime(s: Double): String { val t = s.coerceAtLeast(0.0).toLong(); return "%d:%02d".format(t / 60, t % 60) }
 
@@ -171,7 +175,7 @@ fun PlayBtn(playing: Boolean, loading: Boolean, size: Dp = 56.dp, onClick: () ->
                 drawArc(INK, t * 290f, 250f, false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
             }
         } else {
-            Icon(if (playing) Ic.PAUSE else Ic.PLAY, (size.value * 0.42f).toInt(), INK, Modifier.offset(x = if (playing) 0.dp else 1.dp))
+            PlayMark(playing, size * 0.38f, INK)
         }
     }
 }
@@ -255,7 +259,7 @@ fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Mod
 @Composable
 fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom = 20.dp)) {
     T(title, 34, TEXT, SemiBold)
-    meta?.let { T(it, 12, TEXT2, Mono, lines = 2) }
+    meta?.takeIf { it.isNotEmpty() }?.let { T(it, 14, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp)) }
 }
 
 @Composable
@@ -342,7 +346,7 @@ fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String,
                 val size = when { title.length <= 10 -> 34; title.length <= 22 -> 28; else -> 24 }
                 T(title, size, TEXT, SemiBold, lines = 3)
                 Spacer(Modifier.height(4.dp))
-                T(meta, 12, TEXT2, Mono, lines = 2)
+                T(meta, 14, TEXT2, lines = 2)
             }
         }
     }
@@ -354,7 +358,7 @@ fun RoundPlay(app: AppState, size: Dp = 52.dp, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(app.accent).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(Ic.PLAY, (size.value * 0.4f).toInt(), INK, Modifier.offset(x = 1.dp))
+        PlayMark(false, size * 0.38f, INK)
     }
 }
 
@@ -389,34 +393,34 @@ fun EqMark(app: AppState, modifier: Modifier = Modifier) {
     Canvas(modifier.size(20.dp)) { eqBars(center, t, app.level, app.playing, app.accent) }
 }
 
-const val ROW_H = 56
+const val ROW_H = 64
 
-/** One song in a list: number (or the playing bars), cover, title and artist, length, heart, menu. */
+/** One song in a list: its cover from the page's margin (the playing bars over it), title and artist, heart and length.
+ *  Holding it opens its menu. */
 @Composable
 fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Boolean, removable: Boolean, suggested: Boolean = false, longMenu: Boolean = true) {
     val t = list[i]
     val (title, artist) = shown(t)
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
-    val fav = app.lib.isFav(t)
     val openMenu = { app.menu = TrackMenu(list, i, view, removable, suggested, null) }
     Row(
-        Modifier.fillMaxWidth().height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
-            .tap(src, onLong = openMenu.takeIf { longMenu }) { app.apply(RowAct.Play(i), list, view) },
+        Modifier.bleed(8.dp).height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
+            // in the queue a hold picks the song up; let go without moving it, and this tap still arrives
+            .tap(src, onLong = openMenu.takeIf { longMenu }) { if (app.queueDrag != null) openMenu() else app.apply(RowAct.Play(i), list, view) }.padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterEnd) {
-            if (current) EqMark(app) else T("${i + 1}", 12, MUTED, Mono)
+        Box(Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+            ArtImage(t, 8, Modifier.fillMaxSize())
+            if (current) Box(Modifier.fillMaxSize().background(black(150)), contentAlignment = Alignment.Center) { EqMark(app) }
         }
-        Spacer(Modifier.width(10.dp))
-        ArtImage(t, 8, Modifier.size(40.dp))
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            T(title, 15, if (current) app.accent else TEXT, SemiBold)
-            T(artist, 13, TEXT2)
+        Column(Modifier.weight(1f).padding(start = 14.dp, end = 12.dp)) {
+            T(title, 16, if (current) app.accent else TEXT, SemiBold)
+            T(artist, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
         }
-        t.duration?.let { T(fmtTime(it), 12, MUTED, Mono) }
-        if (fav) Box(Modifier.size(36.dp).tap { app.apply(RowAct.Fav(i), list, view) }, contentAlignment = Alignment.Center) { Heart(true, 17) }
-        Box(Modifier.size(36.dp).tap(onClick = openMenu), contentAlignment = Alignment.Center) { Icon(Ic.DOTS_THREE_VERTICAL, 18, TEXT2) }
+        if (app.lib.isFav(t)) Box(Modifier.size(36.dp).tap { app.apply(RowAct.Fav(i), list, view) }, contentAlignment = Alignment.Center) { Heart(true, 16) }
+        // one width for most lengths, so the hearts line up
+        t.duration?.let { Box(Modifier.widthIn(min = 32.dp), contentAlignment = Alignment.CenterEnd) { T(fmtTime(it), 13, MUTED) } }
     }
 }
 
@@ -452,16 +456,28 @@ fun TrackCard(app: AppState, list: List<Track>, i: Int, view: View, wide: Boolea
     }
 }
 
-/** A sheet that rises from the bottom over a dimmed page; tapping outside closes it. */
+/** A sheet that slides up over a dimmed page; tapping outside or pulling it down closes it, unless `onDismiss` is null. */
 @Composable
-fun Sheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    val shown by produceState(0f) { value = 1f }
-    val a by animateFloatAsState(shown, tween(200), label = "sheet")
-    Box(Modifier.fillMaxSize().background(black((140 * a).toInt())).tap(onClick = onDismiss), contentAlignment = Alignment.BottomCenter) {
+fun Sheet(onDismiss: (() -> Unit)?, content: @Composable () -> Unit) {
+    // how much of it is still below the edge: 1 before it opens
+    val away = remember { Animatable(1f) }
+    val pull = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { away.animateTo(0f, tween(320, easing = EaseOut)) }
+    fun close() { onDismiss?.let { done -> scope.launch { away.animateTo(1f, tween(180)); done() } } }
+    Box(Modifier.fillMaxSize().drawBehind { drawRect(black((140 * (1 - away.value)).toInt())) }.tap { close() }, contentAlignment = Alignment.BottomCenter) {
         Column(
-            Modifier.fillMaxWidth().widthIn(max = 640.dp).offset(y = (40 * (1 - a)).dp).clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(MENU)
-                .border(1.dp, HAIR, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).tap {}.padding(horizontal = 20.dp, vertical = 16.dp)
-                .navigationBarsPadding().imePadding(),
+            Modifier.fillMaxWidth().widthIn(max = 640.dp).graphicsLayer { translationY = away.value * size.height + pull.value }
+                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(MENU)
+                .border(1.dp, HAIR, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).tap {}
+                .pointerInput(onDismiss == null) {
+                    if (onDismiss == null) return@pointerInput
+                    val back = { scope.launch { pull.animateTo(0f, tween(220, easing = EaseOut)) } }
+                    detectVerticalDragGestures(onDragEnd = { if (pull.value > 80.dp.toPx()) close() else back() }, onDragCancel = { back() }) { _, dy ->
+                        scope.launch { pull.snapTo((pull.value + dy).coerceAtLeast(0f)) }
+                    }
+                }
+                .padding(horizontal = 20.dp, vertical = 16.dp).navigationBarsPadding().imePadding(),
         ) {
             Box(Modifier.align(Alignment.CenterHorizontally).size(36.dp, 4.dp).clip(CircleShape).background(white(40)))
             Spacer(Modifier.height(12.dp))

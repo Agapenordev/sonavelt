@@ -213,20 +213,16 @@ enum Tab {
 enum Category {
     Profile,
     Appearance,
-    Playback,
-    Library,
-    Recommendations,
-    App,
+    Music,
+    General,
     Shortcuts,
 }
 
-const CATEGORIES: [(Category, &str, &str); 7] = [
+const CATEGORIES: [(Category, &str, &str); 5] = [
     (Category::Profile, icon::USER, "Profile and sync"),
     (Category::Appearance, icon::PALETTE, "Appearance"),
-    (Category::Playback, icon::WAVEFORM, "Playback"),
-    (Category::Library, icon::HARD_DRIVE, "Library"),
-    (Category::Recommendations, icon::SPARKLE, "Recommendations"),
-    (Category::App, icon::MONITOR, "App"),
+    (Category::Music, icon::WAVEFORM, "Music"),
+    (Category::General, icon::SLIDERS_HORIZONTAL, "General"),
     (Category::Shortcuts, icon::KEYBOARD, "Shortcuts"),
 ];
 
@@ -661,7 +657,7 @@ impl App {
             app.qpos = app.lib.qpos.min(app.queue.len() - 1);
             let t = app.queue[app.qpos].clone();
             app.current = Some(t.clone());
-            app.resume = (app.lib.resume > 0.0 && app.lib.recent.first().is_some_and(|r| r.source == t.source)).then_some(app.lib.resume);
+            app.resume = (app.lib.resume > 0.0 && app.lib.recent.iter().any(|r| r.source == t.source)).then_some(app.lib.resume);
             app.fetch_lyrics();
             app.warm_up(&[t]);
         } else if let Some(t) = app.lib.recent.first().cloned() {
@@ -956,7 +952,7 @@ impl App {
     /// On quit: remember how far into the last song you were, so the next launch picks up there.
     fn save_position(&mut self) {
         let Ok(e) = &self.engine else { return };
-        let last = self.current.as_ref().filter(|c| !c.is_radio() && self.lib.recent.first().is_some_and(|r| r.source == c.source));
+        let last = self.current.as_ref().filter(|c| !c.is_radio() && self.lib.recent.iter().any(|r| r.source == c.source));
         let at = match last {
             None => 0.0,
             Some(_) if e.active() => e.position(),
@@ -3506,14 +3502,6 @@ impl App {
                 p.vline(x, r.center().y - 9.0..=r.center().y + 9.0, Stroke::new(1.5, accent.gamma_multiply(0.65 + 0.35 * (t as f32 * 5.0).cos())));
                 ui.ctx().request_repaint_after(Duration::from_millis(32));
             }
-            let search_key = self.lib.settings.shortcuts.label(Action::Search);
-            if !focused && !search_key.is_empty() && r.width() >= 340.0 {
-                let text = ui.painter().layout_no_wrap(search_key, FontId::monospace(12.0), TEXT2);
-                let w = (text.size().x + 16.0).max(32.0);
-                let key = Rect::from_center_size(r.right_center() - vec2(16.0 + w / 2.0, 0.0), vec2(w, 26.0));
-                ui.painter().rect_filled(key, 7, white(16));
-                ui.painter().galley(key.center() - text.size() / 2.0, text, TEXT2);
-            }
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.run_search();
@@ -3870,7 +3858,7 @@ impl App {
             self.marks.insert("settings", gear.rect);
             if gear.on_hover_text("Settings").clicked() {
                 if update {
-                    self.category = Category::App;
+                    self.category = Category::General;
                 }
                 self.set_view(View::Settings);
             }
@@ -6139,7 +6127,7 @@ impl App {
                                     });
                                 });
                             }
-                            Category::Playback => {
+                            Category::Music => {
                                 let s = &mut self.lib.settings;
                                 group(ui, "Sound", |ui| {
                                     row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
@@ -6191,8 +6179,61 @@ impl App {
                                     );
                                     row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
                                 });
+                                group(ui, "Recommendations", |ui| {
+                                    let s = &mut self.lib.settings;
+                                    row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
+                                        segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
+                                    });
+                                    let fb = &self.lib.feedback;
+                                    let desc = format!(
+                                        "{} and {} hidden from Home, {} un-hearted",
+                                        count(fb.hidden.len(), "song"),
+                                        count(fb.hidden_artists.len(), "artist"),
+                                        count(fb.unliked.len(), "song")
+                                    );
+                                    let mut reset = false;
+                                    row(ui, "What you've hidden", &desc, |ui| {
+                                        reset = ui.button("Reset").clicked();
+                                    });
+                                    if reset {
+                                        // keep blocked genres: that's a setting, not something the picks learned
+                                        let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
+                                        self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
+                                        self.lib.save();
+                                        self.refresh_home();
+                                        self.toast("Recommendations reset");
+                                    }
+                                    let mut genres_changed = false;
+                                    row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mut remove = None;
+                                            for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
+                                                if chip(ui, &format!("{g}  {}", icon::X), false) {
+                                                    remove = Some(i);
+                                                }
+                                            }
+                                            if let Some(i) = remove {
+                                                self.lib.feedback.hidden_genres.remove(i);
+                                                genres_changed = true;
+                                            }
+                                            let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
+                                            let g = self.genre_input.trim().to_lowercase();
+                                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
+                                                if !self.lib.feedback.hidden_genres.contains(&g) {
+                                                    self.lib.feedback.hidden_genres.push(g);
+                                                    genres_changed = true;
+                                                }
+                                                self.genre_input.clear();
+                                            }
+                                        });
+                                    });
+                                    if genres_changed {
+                                        self.lib.save();
+                                        self.refresh_home();
+                                    }
+                                });
                             }
-                            Category::Library => {
+                            Category::General => {
                                 group(ui, "Files", |ui| {
                                     let mut rescan = false;
                                     row(ui, "Music folder", "Where Your files looks for songs", |ui| {
@@ -6249,61 +6290,7 @@ impl App {
                                         });
                                     });
                                 });
-                            }
-                            Category::Recommendations => group(ui, "", |ui| {
-                                let s = &mut self.lib.settings;
-                                row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
-                                    segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
-                                });
-                                let fb = &self.lib.feedback;
-                                let desc = format!(
-                                    "{} songs and {} artists hidden from Home, {} songs un-hearted",
-                                    fb.hidden.len(),
-                                    fb.hidden_artists.len(),
-                                    fb.unliked.len()
-                                );
-                                let mut reset = false;
-                                row(ui, "What you've hidden", &desc, |ui| {
-                                    reset = ui.button("Reset").clicked();
-                                });
-                                if reset {
-                                    // keep blocked genres: that's a setting, not something the picks learned
-                                    let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
-                                    self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
-                                    self.lib.save();
-                                    self.refresh_home();
-                                    self.toast("Recommendations reset");
-                                }
-                                let mut genres_changed = false;
-                                row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let mut remove = None;
-                                        for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
-                                            if chip(ui, &format!("{g}  {}", icon::X), false) {
-                                                remove = Some(i);
-                                            }
-                                        }
-                                        if let Some(i) = remove {
-                                            self.lib.feedback.hidden_genres.remove(i);
-                                            genres_changed = true;
-                                        }
-                                        let r = ui.add(input(&mut self.genre_input, &format!("{}  Block a genre", icon::PROHIBIT), 180.0, 13.0));
-                                        let g = self.genre_input.trim().to_lowercase();
-                                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && g.len() >= 2 {
-                                            if !self.lib.feedback.hidden_genres.contains(&g) {
-                                                self.lib.feedback.hidden_genres.push(g);
-                                                genres_changed = true;
-                                            }
-                                            self.genre_input.clear();
-                                        }
-                                    });
-                                });
-                                if genres_changed {
-                                    self.lib.save();
-                                    self.refresh_home();
-                                }
-                            }),
-                            Category::App => {
+
                                 let tray = self.tray.is_some();
                                 let s = &mut self.lib.settings;
                                 let desc = if tray {
@@ -6597,7 +6584,7 @@ impl App {
 
     /// Turn sync on or join; once on, how it's going, pairing another device, the relays, turning it off.
     fn sync_settings(&mut self, ui: &mut Ui, accent: Color32) {
-        const ABOUT: &str = "Keep your profile, liked songs and playlists the same on all your devices. Encrypted, no account";
+        const ABOUT: &str = "Keep your profile, liked songs, playlists and history the same on all your devices. Encrypted, no account";
         let settling = self.busy.contains("sync");
         let Some(st) = &self.sync else {
             let mut on = false;
@@ -6621,11 +6608,13 @@ impl App {
         let uri = self.sync_pair.then(|| st.pair_uri());
         let saved = st.relays.join("\n");
         let running = self.sync_status.running;
-        let (mut off, mut pair, mut copied, mut edit, mut save, mut cancel) = (false, None, false, false, false, false);
+        let (mut now, mut off, mut pair, mut copied, mut edit, mut save, mut cancel) = (false, false, None, false, false, false, false);
         row(ui, "Sync is on", &line, |ui| {
             ui.horizontal(|ui| {
                 if running {
-                    ui.spinner();
+                    ui.add_sized([36.0, 36.0], egui::Spinner::new().size(18.0));
+                } else {
+                    now = icon_btn(ui, icon::ARROWS_CLOCKWISE, None, 36.0).on_hover_text("Sync now").clicked();
                 }
                 off = ui.button("Turn off").clicked();
             });
@@ -6679,6 +6668,9 @@ impl App {
         if cancel {
             self.sync_relays = None;
             self.sync_relays_note = None;
+        }
+        if now {
+            self.sync_due = Instant::now();
         }
         if let Some(show) = pair {
             self.sync_pair = show;

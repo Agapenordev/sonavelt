@@ -194,12 +194,9 @@ class PortTest {
         assertEquals("q10", lib.searches.first())
     }
 
-    @Test fun searchAndSort() {
+    @Test fun searchMatches() {
         val list = listOf(yt("b", "Zed", 300.0), yt("a", "Amy", 100.0), radio("Groove Salad", "ambient"))
         assertEquals(listOf("a"), findIn(sequenceOf(list, list), "amy").map { it.title })
-        assertEquals(listOf(1, 0), sortIdx(list, listOf(0, 1), Sort.Title to false))
-        assertEquals(listOf(0, 1), sortIdx(list, listOf(0, 1), Sort.Time to true))
-        assertEquals(listOf(0, 1), sortIdx(list, listOf(0, 1), null))
     }
 
     @Test fun lyricTimingMatchesTheRecording() {

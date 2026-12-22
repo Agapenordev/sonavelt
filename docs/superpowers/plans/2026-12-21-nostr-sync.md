@@ -44,7 +44,7 @@ has `d` tag of the name `X` when `i == 0`, else `X#i`. A doc is usable only when
 present with the same `gen`. Otherwise it counts as **absent**, never as empty. Per `d` tag a reader keeps the
 event with the newest `created_at`; on a tie, the lowest event id (as NIP-01 relays do).
 
-Doc names: `favorites`, `feedback`, `playlists`, `profile`, `playlist:<id>`.
+Doc names: `favorites`, `feedback`, `playlists`, `profile`, `recent`, `playlist:<id>`.
 
 Adding a track source prefix requires a higher `v` so older clients cannot drop unfamiliar tracks.
 When the playlist index cannot be read, hold all `playlist:<id>` documents too.
@@ -58,6 +58,7 @@ favorites   : {"v":1,"set":Set<Track entry>}
 feedback    : {"v":1,"unliked":Set<Track entry>,"hidden":Set<Plain>,"artists":Set<Plain>,"genres":Set<Plain>}
 playlists   : {"v":1,"set":Set<{"id":"<pid>","at":t,"name":"Gym","pinned":false,"cover":null}>}
 profile     : {"v":1,"name":{"value":"Sam","at":t},"picture":{"value":"<base64 of a 256 px square JPEG>","at":t}}
+recent      : {"v":1,"set":Set<Track entry>}
 playlist:<p>: {"v":1,"order_at":t,"order":["y:abc","y:def","y:abc #2"],"set":Set<Track entry>}
 ```
 
@@ -75,6 +76,13 @@ then append the other side's present ids that are missing, in that side's order.
 never synced on this device (`at` 0 in the snapshot) gives way to a non-empty one on the relays, so a device
 that joins takes the profile already there. A profile with nothing in it is not published. When the profile
 can't be read, the snapshot's is kept, so local edits still count as changes later.
+
+**Recently played (`recent`):** `at` is when the song last started. The library only keeps an order (newest
+first), so `diff` walks it from the oldest: a song whose synced `at` is below one under it was played again and
+gets `max(now - rank, last + 1, gone.at)`. History from before it ever synced is stamped by rank (50, 49, …, at
+least 1), so two old histories interleave under every real play. A removal is stamped `at + 1` of the play it
+removes, so a later play elsewhere survives. After a merge the 50 newest items and 50 newest tombstones stay, by
+`at` descending then id; age doesn't drop these tombstones. Not published while empty.
 
 **Index rules applied after merging `playlists`:** (1) an id's effective add time is the higher of its
 entry's `at` and the newest `at` in its `playlist:<id>` set, so songs added after a delete bring the playlist

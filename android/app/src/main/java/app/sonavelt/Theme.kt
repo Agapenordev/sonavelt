@@ -20,7 +20,6 @@ val SELECTED = white(26)
 val ON = Color(52, 208, 118)
 val HEART_RED = Color(255, 59, 92)
 /** The Favorites quick tile: a deep version of the heart red. */
-val FAVORITES_TILE = Color(120, 22, 48)
 val TOAST_BG = Color(30, 30, 34)
 
 val Sans = FontFamily(Font(R.font.bricolage))
@@ -57,6 +56,7 @@ object Ic {
     const val EYE_SLASH = "\uE224"
     const val FILE_TEXT = "\uE23A"
     const val FOLDER_SIMPLE = "\uE25A"
+    const val ARROWS_CLOCKWISE = "\uE094"
     const val GEAR_SIX = "\uE272"
     const val GLOBE_HEMISPHERE_EAST = "\uE28A"
     const val GUITAR = "\uEA8A"
@@ -74,6 +74,7 @@ object Ic {
     const val MUSIC_NOTES = "\uE340"
     const val PALETTE = "\uE6C8"
     const val PAUSE = "\uE39E"
+    const val PENCIL_SIMPLE = "\uE3B4"
     const val PIANO_KEYS = "\uE9C8"
     const val PLAY = "\uE3D0"
     const val PLAYLIST = "\uE6AA"

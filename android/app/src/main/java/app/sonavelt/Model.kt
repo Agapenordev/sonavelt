@@ -9,6 +9,9 @@ import java.io.IOException
 import java.util.TreeMap
 import kotlin.math.roundToLong
 
+/** How many songs Recently played keeps, and as many of your files. */
+const val RECENT = 50
+
 /** `src` is the track's key and its source in one: "y:<video id>", "r:<stream url>" or "l:<content uri>". */
 @Serializable
 data class Track(
@@ -124,6 +127,17 @@ class Library(
     }
 
     /** Gone with everything kept by its name, so a new playlist with that name starts afresh. */
+    /** The new name, or null when it's empty or taken. */
+    fun renamePlaylist(from: String, to: String): String? {
+        val name = to.trim()
+        if (name.isEmpty() || name in playlists) return null
+        playlists[name] = playlists.remove(from) ?: return null
+        covers.remove(from)?.let { covers[name] = it }
+        if (pinned.remove(from)) pinned.add(name)
+        playlistIds.remove(from)?.let { playlistIds[name] = it }
+        return name
+    }
+
     fun deletePlaylist(name: String) {
         playlists.remove(name)
         covers.remove(name)
@@ -146,7 +160,9 @@ class Library(
     fun played(t: Track) {
         recent.removeAll { it.src == t.src }
         recent.add(0, t)
-        while (recent.size > 50) recent.removeAt(recent.lastIndex)
+        // your files count apart: they don't sync, and shouldn't push out what does
+        val kept = HashMap<Boolean, Int>()
+        recent.removeAll { kept.merge(it.key.startsWith("l:"), 1, Int::plus)!! > RECENT }
     }
 
     /** Remove a song from your history and everything it taught the recommendations. */
@@ -385,17 +401,4 @@ fun findIn(lists: Sequence<List<Track>>, q: String): List<Track> {
     val needle = q.lowercase()
     val seen = HashSet<String>()
     return lists.flatten().filter { !it.isRadio && "${it.title} ${it.artist}".lowercase().contains(needle) && seen.add(it.key) }.take(50).toList()
-}
-
-enum class Sort { Title, Artist, Time }
-
-/** Indices of `list` in the order a sort asks for; null keeps the list's own order. */
-fun sortIdx(list: List<Track>, idx: List<Int>, sort: Pair<Sort, Boolean>?): List<Int> {
-    val (by, desc) = sort ?: return idx
-    val sorted = when (by) {
-        Sort.Title -> idx.sortedBy { shown(list[it]).first.lowercase() }
-        Sort.Artist -> idx.sortedBy { shown(list[it]).second.lowercase() }
-        Sort.Time -> idx.sortedBy { list[it].duration ?: 0.0 }
-    }
-    return if (desc) sorted.reversed() else sorted
 }

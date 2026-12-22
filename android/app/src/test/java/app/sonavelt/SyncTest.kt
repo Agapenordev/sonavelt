@@ -604,6 +604,52 @@ class SyncTest {
         assertTrue(sync(b, sb, now + 50).isEmpty())
     }
 
+    @Test fun historyFollowsTheNewestPlay() {
+        fun song(id: String) = Track(id, "", "y:$id")
+        val file = Track("f", "", "l:/f")
+        fun ids(l: Library) = l.recent.joinToString(" ") { it.key }
+        fun Library.set(tracks: List<Track>) { recent.clear(); recent.addAll(tracks) }
+        val a = Library()
+        val b = Library()
+        val sa = SyncState(lastFull = 10)
+        val sb = SyncState(lastFull = 10)
+        fun through(lib: Library, st: SyncState, relay: Map<String, String>, now: Long) =
+            relay + (cycle(lib, st, relay, now, false) as Cycle.Done).publish.associateWith { st.snapshot.docJson(it, now)!! }
+        // histories from before they synced interleave; a file stays where it was
+        a.set(listOf(song("a1"), file, song("a2")))
+        b.set(listOf(song("b1"), song("b2")))
+        b.resume = 30.0
+        var relay = through(a, sa, emptyMap(), 1000)
+        relay = through(b, sb, relay, 1010)
+        relay = through(a, sa, relay, 1020)
+        assertEquals("y:a1 l:/f y:b1 y:a2 y:b2", ids(a))
+        assertEquals("y:a1 y:b1 y:a2 y:b2", ids(b))
+        assertEquals("the saved place was in another song", 0.0, b.resume, 0.0)
+        // two plays between syncs keep their order, one of them a replay
+        b.played(song("new"))
+        b.played(song("b2"))
+        relay = through(b, sb, relay, 2000)
+        relay = through(a, sa, relay, 2010)
+        assertEquals("y:b2 y:new y:a1 y:b1 y:a2", ids(b))
+        assertEquals("y:b2 l:/f y:new y:a1 y:b1 y:a2", ids(a))
+        // removed on one device, played again on the other since: the play stays, the other removal goes everywhere
+        a.recent.removeAll { it.title == "new" || it.title == "a1" }
+        b.played(song("new"))
+        relay = through(b, sb, relay, 3000)
+        relay = through(a, sa, relay, 3010)
+        relay = through(b, sb, relay, 3020)
+        assertEquals("y:new y:b2 y:b1 y:a2", ids(b))
+        assertEquals("settled", relay, through(a, sa, relay, 3030))
+        // the oldest fall off everywhere, without a trace that grows
+        for (i in 59 downTo 0) b.played(song("n%02d".format(i)))
+        relay = through(b, sb, relay, 4000)
+        relay = through(a, sa, relay, 4010)
+        assertEquals(RECENT + 1, a.recent.size)
+        assertEquals("n00", a.recent[0].title)
+        assertEquals(relay, through(b, sb, relay, 4020))
+        assertTrue(sa.snapshot.recent.gone.size <= RECENT)
+    }
+
     @Test fun newerProfileIsLeftAlone() {
         val lib = Library().apply { profile = Profile("Sam") }
         val st = SyncState(lastFull = now)

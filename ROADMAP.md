@@ -95,7 +95,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 ## In the development build
 
 - **Sync between your devices.** Pair desktop and Android by QR code or private link to sync your profile, favorites,
-  playlists and recommendation feedback through encrypted Nostr messages. Sync is off by default.
+  playlists, recently played songs and recommendation feedback through encrypted Nostr messages. Sync is off by default.
 
 ## Next
 

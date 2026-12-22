@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
@@ -123,7 +123,7 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
         }
     }
     let mut docs = BTreeMap::new();
-    for name in ["favorites", "feedback", "playlists", "profile"] {
+    for name in ["favorites", "feedback", "playlists", "profile", "recent"] {
         if let Some(json) = open_doc(id, &newest, name) {
             docs.insert(name.to_string(), json);
         }
@@ -231,20 +231,42 @@ fn left(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())
 }
 
-/// The first addresses of a host, looked up on a thread we may abandon: the resolver has no timeout of its own.
-fn resolve(host: String, port: u16, deadline: Instant) -> Option<Vec<std::net::SocketAddr>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send((host.as_str(), port).to_socket_addrs().map(|a| a.take(4).collect::<Vec<_>>()));
-    });
-    rx.recv_timeout(left(deadline)?).ok()?.ok()
+type Addrs = Vec<std::net::SocketAddr>;
+
+/// Where each relay was last found, so a slow resolver costs one wait and not one for every fetch and publish.
+static FOUND: Mutex<BTreeMap<(String, u16), Addrs>> = Mutex::new(BTreeMap::new());
+
+fn found() -> std::sync::MutexGuard<'static, BTreeMap<(String, u16), Addrs>> {
+    FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Connects and handshakes. A watchdog closes the socket at the deadline, so no read or write, however slow the relay
-/// trickles bytes, outlives it.
-fn dial(url: &str, deadline: Instant) -> Option<(Socket, Watchdog)> {
-    let (host, port) = parse_url(url)?;
-    let tcp = resolve(host, port, deadline)?.into_iter().find_map(|addr| TcpStream::connect_timeout(&addr, left(deadline)?).ok())?;
+/// The first addresses of a host, looked up on a thread we may abandon: the resolver has no timeout of its own.
+fn resolve(at: &(String, u16), timeout: Duration) -> Option<Addrs> {
+    if let Some(addrs) = found().get(at) {
+        return Some(addrs.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let to = at.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send((to.0.as_str(), to.1).to_socket_addrs().map(|a| a.take(4).collect::<Addrs>()));
+    });
+    let addrs = rx.recv_timeout(timeout).ok()?.ok()?;
+    found().insert(at.clone(), addrs.clone());
+    Some(addrs)
+}
+
+/// Connects and handshakes; the time for the relay itself, which ends at the returned deadline, starts once its address
+/// is known. A watchdog closes the socket then, so no read or write, however slow the relay trickles bytes, outlives it.
+fn dial(url: &str, timeout: Duration) -> Option<(Socket, Watchdog, Instant)> {
+    let at = parse_url(url)?;
+    // twice as long: a system with a DNS server that is down takes many seconds to ask the next one
+    let addrs = resolve(&at, 2 * timeout)?;
+    let deadline = Instant::now() + timeout;
+    let Some(tcp) = addrs.into_iter().find_map(|addr| TcpStream::connect_timeout(&addr, left(deadline)?).ok()) else {
+        // it may have moved: look again next time
+        found().remove(&at);
+        return None;
+    };
     let handle = tcp.try_clone().ok()?;
     let (stop, rx) = std::sync::mpsc::channel::<()>();
     let dog = Watchdog(stop);
@@ -259,10 +281,13 @@ fn dial(url: &str, deadline: Instant) -> Option<(Socket, Watchdog)> {
     tcp.set_write_timeout(left(deadline)).ok()?;
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
     let connector = url.starts_with("wss://").then(|| tungstenite::Connector::Rustls(tls_config()));
-    let (ws, _) = tungstenite::client_tls_with_config(url, tcp, Some(config), connector).ok()?;
+    let Ok((ws, _)) = tungstenite::client_tls_with_config(url, tcp, Some(config), connector) else {
+        found().remove(&at);
+        return None;
+    };
     // short reads from here on, so the loops below notice the deadline between frames
     handle.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    Some((ws, dog))
+    Some((ws, dog, deadline))
 }
 
 /// The next text frame, or None at the deadline or when the relay hangs up.
@@ -284,9 +309,8 @@ fn send(ws: &mut Socket, text: String) -> Option<()> {
 }
 
 fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) {
-    let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
-    let Some((mut ws, _dog)) = dial(url, deadline) else { return (events, false) };
+    let Some((mut ws, _dog, deadline)) = dial(url, timeout) else { return (events, false) };
     let sub = "sonavelt";
     if send(&mut ws, req_msg(sub, id)).is_none() {
         return (events, false);
@@ -327,8 +351,7 @@ fn fetch_within(relays: &[String], id: &Identity, timeout: Duration) -> (Vec<Eve
 }
 
 fn publish_one(url: &str, events: &[Event], timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let Some((mut ws, _dog)) = dial(url, deadline) else { return false };
+    let Some((mut ws, _dog, deadline)) = dial(url, timeout) else { return false };
     let mut pending: HashSet<String> = events.iter().map(|e| e.id.to_hex()).collect();
     for e in events {
         if send(&mut ws, event_msg(e)).is_none() {
@@ -628,7 +651,7 @@ mod tests {
         let relays = vec!["wss://nonexistent.invalid".to_string(), "ws://127.0.0.1:1".to_string(), "wss://".to_string()];
         let t = Instant::now();
         assert!(fetch_within(&relays, &id, Duration::from_secs(1)).1.is_empty());
-        assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(3000), "{:?}", t.elapsed());
     }
 
     #[test]
@@ -722,5 +745,13 @@ mod tests {
         println!("fetched {} events, {again:?} reached EOSE in {:?}", got.len(), t.elapsed());
         assert_eq!((answered, accepted, &again), (relays.clone(), relays.clone(), &relays));
         assert_eq!(open(&id, &got)["favorites"], doc);
+    }
+
+    #[test]
+    fn an_address_that_stopped_answering_is_looked_up_again() {
+        let at = ("localhost".to_string(), 9);
+        found().insert(at.clone(), vec!["127.0.0.1:9".parse().unwrap()]);
+        assert!(dial("ws://localhost:9", Duration::from_secs(1)).is_none());
+        assert!(!found().contains_key(&at));
     }
 }

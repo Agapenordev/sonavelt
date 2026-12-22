@@ -57,13 +57,13 @@ private fun LazyListScope.artists(app: AppState, width: Dp) {
     val ideas = app.artistIdeas.map { (a, because) -> Group(a.name, "Like $because", emptyList(), a.photoTrack()) }
     item { SectionTitle("Your artists", "The artists you play most") }
     when {
-        yours.isEmpty() && "photos" in app.busy -> item { Loading() }
+        yours.isEmpty() && "photos" in app.busy -> item { Loading(round = true) }
         yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists yet", "Play a few songs and the people behind them show up here", listOf(Go.Search, Go.Import)) }
         else -> groupGrid(app, yours, true, width)
     }
     if (ideas.isNotEmpty() || "ideas" in app.busy) {
         item { SectionTitle("Artists for you", "Like the ones you play") }
-        if (ideas.isEmpty()) item { Loading() } else groupGrid(app, ideas, true, width)
+        if (ideas.isEmpty()) item { Loading(1, round = true) } else groupGrid(app, ideas, true, width)
     }
 }
 
@@ -134,9 +134,6 @@ fun SectionTitle(title: String, sub: String? = null) = Column(Modifier.padding(t
 }
 
 @Composable
-fun Loading() = Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) { Spinner(24.dp) }
-
-@Composable
 fun ArtistPage(app: AppState, name: String) {
     val key = artistKey(name)
     val known = app.knownSingers()
@@ -152,7 +149,7 @@ fun ArtistPage(app: AppState, name: String) {
             CoverHeader(app, listOfNotNull(photo?.photoTrack()) + all.take(if (photo == null) 4 else 0), "Artist", photo?.name ?: name, meta, round = photo != null)
             if (all.isNotEmpty()) PlayButtons(app, { all })
         }
-        if (all.isEmpty()) item { if (finding) Loading() else Empty("No songs found for this artist") }
+        if (all.isEmpty()) item { if (finding) LoadingRows() else Empty("No songs found for this artist") }
         trackRows(app, all, View.Artist(name))
     }
 }
@@ -167,10 +164,10 @@ fun AlbumPage(app: AppState, name: String) {
         item {
             CoverHeader(app, covers, release?.kind ?: "Album", name, if (songs.isEmpty()) artist else "$artist · ${count(songs.size, "song")}")
             if (songs.isNotEmpty()) PlayButtons(app, { songs }) {
-                if (release != null && name !in app.lib.playlists) Pill("Save to your playlists", white(26), TEXT, Ic.PLUS) { app.savePlaylistOf(name, songs) }
+                if (release != null && name !in app.lib.playlists) IconBtn(Ic.PLUS, null, 44.dp, 22) { app.savePlaylistOf(name, songs) }
             }
         }
-        if (songs.isEmpty() && release != null) item { if ("album" in app.busy) Loading() else Empty("Couldn't find this one on YouTube Music") }
+        if (songs.isEmpty() && release != null) item { if ("album" in app.busy) LoadingRows() else Empty("Couldn't find this one on YouTube Music") }
         trackRows(app, songs, View.Album(name))
     }
 }

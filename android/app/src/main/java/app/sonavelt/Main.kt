@@ -103,8 +103,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val EaseOut = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
-
 @Composable
 fun Root(app: AppState) {
     val d = LocalDensity.current
@@ -120,7 +118,7 @@ fun Root(app: AppState) {
                     key(view, app.navs) {
                         val a = remember { Animatable(0f) }
                         val first = remember { app.firstOpen }
-                        LaunchedEffect(Unit) { a.animateTo(1f, tween(if (first) 200 else 120, easing = EaseOut)) }
+                        LaunchedEffect(Unit) { a.animateTo(1f, tween(if (first) 340 else 260, easing = EaseOut)) }
                         val dir = app.pageDir
                         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationX = dir * (1 - a.value) * 24.dp.toPx() }) { Screen(app, view) }
                     }
@@ -134,6 +132,7 @@ fun Root(app: AppState) {
             Toast(app)
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
+            app.listMenu?.let { name -> BackHandler { app.listMenu = null }; PlaylistSheet(app, name) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
             if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
             app.syncAsk?.let { SyncAskSheet(app, it.n) }
@@ -301,6 +300,62 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
     }
 }
 
+/** The options of a playlist, from holding it: play it, change it, save it as a file, delete it. */
+@Composable
+private fun PlaylistSheet(app: AppState, name: String) {
+    val list = app.lib.playlists[name]?.toList().orEmpty()
+    var naming by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    var to by remember { mutableStateOf(name) }
+    val ctx = LocalContext.current
+    fun close() { app.listMenu = null }
+    // the sheet stays up while the file picker is open, or its answer would have nowhere to go
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
+        if (uri != null) runCatching { ctx.contentResolver.openOutputStream(uri)!!.use { it.write(toM3u(list).toByteArray()) } }
+            .onSuccess { app.toast("Exported $name") }.onFailure { app.toast("Couldn't export: ${it.message}") }
+        close()
+    }
+    fun rename() {
+        if (to.trim() == name || app.renamePlaylist(name, to)) close() else app.toast("That name is empty or already in use")
+    }
+    Sheet(::close) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+            val covers = app.lib.playlistCovers(name)
+            Box(Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) {
+                covers.firstOrNull()?.let { ArtImage(it, 8, Modifier.fillMaxSize()) } ?: Icon(Ic.PLAYLIST, 20, MUTED)
+            }
+            Column(Modifier.padding(start = 14.dp)) {
+                T(name, 16, TEXT, SemiBold)
+                T(count(list.size, "song"), 13, TEXT2)
+            }
+        }
+        when {
+            naming -> Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Input(to, "Name it", { to = it }, Modifier.weight(1f), 16, null, ImeAction.Done) { rename() }
+                Box(Modifier.padding(start = 8.dp)) { Pill("Rename", app.accent, INK) { rename() } }
+            }
+            deleting -> {
+                T(if (app.sync == null) "Delete this playlist?" else "Delete this playlist on all your devices?", 15, TEXT, lines = 2, modifier = Modifier.padding(vertical = 8.dp))
+                Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("Delete", white(26), TEXT) { close(); app.deletePlaylist(name) }
+                    Pill("Keep it", TEXT, INK) { close() }
+                }
+            }
+            else -> {
+                if (list.isNotEmpty()) {
+                    MenuItem(Ic.PLAY, "Play") { close(); app.playList(list, 0) }
+                    MenuItem(Ic.SHUFFLE, "Shuffle") { close(); app.shufflePlay(list) }
+                }
+                MenuItem(Ic.PLUS, "Add songs") { close(); app.picker = name }
+                MenuItem(Ic.PENCIL_SIMPLE, "Rename") { naming = true }
+                // characters file systems don't allow in names, not only path separators
+                if (list.isNotEmpty()) MenuItem(Ic.EXPORT, "Export as a file") { export.launch(name.replace(Regex("[/\\\\:*?\"<>|]"), "-") + ".m3u") }
+                MenuItem(Ic.TRASH, "Delete") { deleting = true }
+            }
+        }
+    }
+}
+
 /** Notifications: a new version with what changed in it, and what's new in this one. */
 @Composable
 private fun NoticesSheet(app: AppState) = Sheet({ app.notices = false }) {
@@ -346,7 +401,7 @@ private fun Notice(glyph: String, color: androidx.compose.ui.graphics.Color, tit
 
 /** Asks before a sync removes many songs from every device; syncs wait for the answer, so it stays until one is given. */
 @Composable
-private fun SyncAskSheet(app: AppState, n: Int) = Sheet({}) {
+private fun SyncAskSheet(app: AppState, n: Int) = Sheet(null) {
     T("Remove $n songs from all your devices?", 22, TEXT, SemiBold, lines = 3)
     Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Remove", white(26), TEXT) { app.answerSync(remove = true) }
@@ -406,11 +461,11 @@ private fun PickerSheet(app: AppState, name: String) {
             Input(q, "Filter, or search YouTube", { q = it }, Modifier.weight(1f), 15) {
                 if (q.isNotBlank()) { app.ytQuery = q; app.searchYouTube(); q = "" }
             }
-            if ("yt" in app.busy) Box(Modifier.padding(start = 12.dp)) { Spinner() }
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.heightIn(max = 420.dp)) {
-            if (pool.isEmpty()) item { T("Nothing matches. Press search to look on YouTube", 14, MUTED, lines = 2, modifier = Modifier.padding(8.dp)) }
+            if ("yt" in app.busy) item { Searching(app.accent) }
+            if (pool.isEmpty() && "yt" !in app.busy) item { T("Nothing matches. Press search to look on YouTube", 14, MUTED, lines = 2, modifier = Modifier.padding(8.dp)) }
             items(pool, key = { it.key }) { t ->
                 val added = t.key in inList
                 Row(Modifier.fillMaxWidth().height(52.dp).tap { if (!added) app.addToPlaylist(name, t) }, verticalAlignment = Alignment.CenterVertically) {

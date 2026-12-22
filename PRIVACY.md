@@ -1,9 +1,9 @@
 # Privacy
 
 Sonavelt has no accounts, no telemetry and no server of its own. Your library stays on your device by default.
-If you turn on sync, your devices send encrypted copies of your profile (name and picture), favorites, playlists and recommendation
-feedback to your chosen Nostr relays. Local files, downloads, listening history and settings stay on
-each device. Keep the pairing code and link private. Either gives access to your synced library.
+If you turn on sync, your devices send encrypted copies of your profile (name and picture), favorites, playlists, recently played
+songs and recommendation feedback to your chosen Nostr relays. Songs played in a private session aren't recorded, so they aren't
+sent. Local files, downloads, play counts and settings stay on each device. Keep the pairing code and link private. Either gives access to your synced library.
 Turning sync off removes the key from that device. Relays may keep encrypted copies.
 
 Sonavelt connects to these services:

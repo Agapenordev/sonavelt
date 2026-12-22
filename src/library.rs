@@ -11,6 +11,9 @@ pub enum Source {
     Radio(String),
 }
 
+/// How many songs Recently played keeps, and as many of your files.
+pub const RECENT: usize = 50;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Track {
     pub title: String,
@@ -782,7 +785,13 @@ impl Library {
     pub fn played(&mut self, t: &Track) {
         self.recent.retain(|r| r.source != t.source);
         self.recent.insert(0, t.clone());
-        self.recent.truncate(50);
+        // your files count apart: they don't sync, and shouldn't push out what does
+        let mut kept = [0, 0];
+        self.recent.retain(|r| {
+            let n = &mut kept[matches!(r.source, Source::Local(_)) as usize];
+            *n += 1;
+            *n <= RECENT
+        });
         self.save();
     }
 
