@@ -92,10 +92,12 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - Our picks on Radio differ for each person and day, with stations like yours first. Station logos
   fill their cards.
 
-## In the development build
+## Shipped in 0.8
 
 - **Sync between your devices.** Pair desktop and Android by QR code or private link to sync your profile, favorites,
   playlists, recently played songs and recommendation feedback through encrypted Nostr messages. Sync is off by default.
+- **Lyrics by sound.** Slowed and sped up uploads are compared with the recording, and their lyrics moved to match.
+- **AppImage** for Linux, with in-app updates.
 
 ## Next
 
