@@ -38,6 +38,14 @@ import java.util.zip.GZIPOutputStream
 import kotlin.concurrent.thread
 
 class NostrTest {
+    @Test fun aClockThatIsBehindStillGetsItsChangesKept() {
+        val id = Nostr.Identity.generate()
+        val events = Nostr.seal(id, "favorites", "{}", 2000) + Nostr.seal(id, "feedback", "{}", 1500)
+        val others = Nostr.seal(Nostr.Identity.generate(), "favorites", "{}", 5000)
+        val newest = Nostr.newest(id, events + events[0].copy(createdAt = 9_999_999) + others)
+        assertEquals(listOf(2001L, 2001L, 3000L), listOf(1700L, 2000L, 3000L).map { Nostr.Fetched(emptyMap(), emptyList(), newest).stamp(it) })
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
 
     // Gradle runs unit tests in android/app; the fixture is the desktop's
@@ -243,7 +251,7 @@ class NostrTest {
         assertEquals(RelayMsg.Eose, Nostr.parseRelayMsg("""["EOSE","s1"]"""))
         assertEquals(RelayMsg.Ok("ab", false, "blocked: no"), Nostr.parseRelayMsg("""["OK","ab",false,"blocked: no"]"""))
         assertEquals(RelayMsg.Ok("ab", true, ""), Nostr.parseRelayMsg("""["OK","ab",true,""]"""))
-        assertEquals(RelayMsg.Notice, Nostr.parseRelayMsg("""["NOTICE","slow down"]"""))
+        assertEquals(RelayMsg.Other, Nostr.parseRelayMsg("""["NOTICE","slow down"]"""))
         for (junk in listOf("", "nope", "[]", "{}", """["EVENT"]""", """["EVENT","s",{"id":1}]""", """["OK",1,2]""", """["OK","ab","true"]""", "[1,2,3]")) {
             assertEquals(junk, RelayMsg.Other, Nostr.parseRelayMsg(junk))
         }

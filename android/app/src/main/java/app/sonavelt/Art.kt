@@ -323,9 +323,6 @@ fun rememberArtLoad(t: Track, hi: Boolean = false): ArtLoad {
     return load
 }
 
-@Composable
-fun rememberArt(t: Track, hi: Boolean = false): Art? = rememberArtLoad(t, hi).art
-
 // ---------- station logos made to fill their tile (pure, so the tests run it) ----------
 
 /** ARGB pixels, not premultiplied. */

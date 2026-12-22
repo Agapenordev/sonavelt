@@ -359,12 +359,27 @@ object Nostr {
         return docs
     }
 
+    /** What the relays hold for this key: json by doc name, and the relays that sent all they have. */
+    class Fetched(val docs: Map<String, String>, val answered: List<String>, private val newest: Long) {
+        /** The time for events sent now. A relay keeps only the newest event of a tag, so one stamped by a clock that is
+         *  behind the device that wrote last would be refused. */
+        fun stamp(now: Long) = maxOf(now, newest + 1)
+    }
+
+    /** When the last event we signed was made; one a relay made up doesn't count. */
+    internal fun newest(id: Identity, events: List<Event>): Long =
+        events.filter { it.pubkey == id.pubkeyHex }.sortedByDescending { it.createdAt }.firstOrNull(::verify)?.createdAt ?: 0
+
+    fun read(relays: List<String>, id: Identity): Fetched {
+        val (events, answered) = fetch(relays, id)
+        return Fetched(open(id, events), answered, newest(id, events))
+    }
+
     sealed class RelayMsg {
         data class Ev(val event: Event) : RelayMsg()
         data object Eose : RelayMsg()
         /** `message` is the relay's reason ("rate-limited: ..."), for reading in a debugger and tests. */
         data class Ok(val id: String, val accepted: Boolean, val message: String) : RelayMsg()
-        data object Notice : RelayMsg()
         data object Other : RelayMsg()
     }
 
@@ -397,7 +412,6 @@ object Nostr {
                 val accepted = (v.getOrNull(2) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
                 RelayMsg.Ok(str(1) ?: return RelayMsg.Other, accepted ?: return RelayMsg.Other, str(3).orEmpty())
             }
-            "NOTICE" -> RelayMsg.Notice
             else -> RelayMsg.Other
         }
     }.getOrDefault(RelayMsg.Other)

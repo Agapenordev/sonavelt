@@ -140,7 +140,7 @@ suspend fun saveInOrder(library: suspend () -> Throwable?, state: suspend () -> 
 fun why(e: Throwable) = e.message ?: e.javaClass.simpleName
 
 /** A sync that would remove `n` songs from every device, held with what it fetched until you answer. */
-class SyncAsk(val st: SyncState, val remote: Map<String, String>, val answered: List<String>, val n: Int)
+class SyncAsk(val st: SyncState, val remote: Nostr.Fetched, val n: Int)
 
 /** An import on its way into Your library: its name once known, how many songs and how many are looked up. */
 class Importing(val name: String, val total: Int, val cover: String? = null) {
@@ -1019,22 +1019,18 @@ class AppState(val ctx: Context) {
         syncClock.started(SystemClock.elapsedRealtime(), open)
         syncStatus = syncStatus.copy(running = true, relays = relays.size)
         task("sync") {
-            val fetched = io {
-                val id = identity(st)
-                val (events, answered) = Nostr.fetch(relays, id)
-                Nostr.open(id, events) to answered
-            }
+            val fetched = io { Nostr.read(relays, identity(st)) }
             syncStatus = syncStatus.copy(running = false)
             if (sync !== st) return@task
-            val (remote, answered) = fetched.getOrElse { syncStatus = syncStatus.copy(error = why(it)); return@task }
-            syncStatus = syncStatus.copy(answered = answered.size)
-            if (answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, answered, false)
+            val remote = fetched.getOrElse { syncStatus = syncStatus.copy(error = why(it)); return@task }
+            syncStatus = syncStatus.copy(answered = remote.answered.size)
+            if (remote.answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, false)
         }
     }
 
     /** Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
      *  answered: one that didn't may hold a doc from a newer Sonavelt. */
-    private suspend fun syncRun(st: SyncState, remote: Map<String, String>, answered: List<String>, confirmed: Boolean) {
+    private suspend fun syncRun(st: SyncState, remote: Nostr.Fetched, confirmed: Boolean) {
         if (raw.loadFailed) return
         val now = unixNow()
         val full = fullDue(st, now)
@@ -1042,8 +1038,8 @@ class AppState(val ctx: Context) {
         val next = st.copy()
         val picture = raw.profile.picture
         val taste = SyncTaste(raw)
-        val publish = when (val c = cycle(raw, next, remote, now, confirmed)) {
-            is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, answered, c.n); return }
+        val publish = when (val c = cycle(raw, next, remote.docs, now, confirmed)) {
+            is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, c.n); return }
             is Cycle.Done -> c.publish
         }
         changed()
@@ -1069,7 +1065,7 @@ class AppState(val ctx: Context) {
         syncStatus = syncStatus.copy(running = true)
         val accepted = io {
             val id = identity(st)
-            Nostr.publish(answered, docs.flatMap { (name, json) -> Nostr.seal(id, name, json, now) })
+            Nostr.publish(remote.answered, docs.flatMap { (name, json) -> Nostr.seal(id, name, json, remote.stamp(now)) })
         }.getOrDefault(emptyList())
         syncStatus = syncStatus.copy(running = false)
         if (sync !== st) return
@@ -1101,7 +1097,7 @@ class AppState(val ctx: Context) {
             keepRemoved(raw, st.snapshot, unixNow())
             changed()
         }
-        task("sync") { syncRun(st, ask.remote, ask.answered, remove) }
+        task("sync") { syncRun(st, ask.remote, remove) }
     }
 
     /** Turns sync on with this key and these relays, from nothing on this device, and syncs right away. Null when it
@@ -1137,11 +1133,11 @@ class AppState(val ctx: Context) {
         }
     }
 
-    /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
-     *  since it would come back at the next launch. */
     /** The refresh button: a sync now instead of at the next change or check. */
     fun syncNow() { syncAsked = true; syncClock.at(SystemClock.elapsedRealtime()) }
 
+    /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
+     *  since it would come back at the next launch. */
     fun stopSync() {
         if ("sync-key" in busy) return
         val st = sync ?: return

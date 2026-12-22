@@ -42,7 +42,8 @@ Each part's NIP-44 plaintext is `S1|<gen>|<i>|<n>|<slice>`, where `gen` is the f
 SHA-256 of the full base64 text, `i` counts from 0, and `n` is the number of parts. Part `i` of a doc named `X`
 has `d` tag of the name `X` when `i == 0`, else `X#i`. A doc is usable only when parts `0..n` are all
 present with the same `gen`. Otherwise it counts as **absent**, never as empty. Per `d` tag a reader keeps the
-event with the newest `created_at`; on a tie, the lowest event id (as NIP-01 relays do).
+event with the newest `created_at`; on a tie, the lowest event id (as NIP-01 relays do). A writer stamps its events
+`max(now, newest of ours it fetched + 1)`, or relays refuse a device whose clock is behind the last writer's.
 
 Doc names: `favorites`, `feedback`, `playlists`, `profile`, `recent`, `playlist:<id>`.
 

@@ -110,7 +110,7 @@ fn gunzip(gz: &[u8], limit: u64) -> Option<String> {
     (json.len() as u64 <= limit).then_some(json)
 }
 
-pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
+fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
     let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
     for e in events {
         if e.kind != Kind::from(KIND) || e.pubkey != id.keys.public_key() || e.verify().is_err() {
@@ -141,6 +141,35 @@ pub fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
     docs
 }
 
+/// What the relays hold for this key.
+pub struct Fetched {
+    /// Json by doc name
+    pub docs: BTreeMap<String, String>,
+    /// The relays that sent all they have
+    pub answered: Vec<String>,
+    pub newest: u64,
+}
+
+impl Fetched {
+    /// The time for events sent now. A relay keeps only the newest event of a tag, so one stamped by a clock that is
+    /// behind the device that wrote last would be refused.
+    pub fn stamp(&self, now: u64) -> u64 {
+        now.max(self.newest.saturating_add(1))
+    }
+}
+
+/// When the last event we signed was made; one a relay made up doesn't count.
+fn newest(id: &Identity, events: &[Event]) -> u64 {
+    let mut ours: Vec<&Event> = events.iter().filter(|e| e.pubkey == id.keys.public_key()).collect();
+    ours.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    ours.into_iter().find(|e| e.verify().is_ok()).map_or(0, |e| e.created_at.as_secs())
+}
+
+pub fn read(relays: &[String], id: &Identity) -> Fetched {
+    let (events, answered) = fetch(relays, id);
+    Fetched { docs: open(id, &events), answered, newest: newest(id, &events) }
+}
+
 pub const DEFAULT_RELAYS: [&str; 3] = ["wss://nostr.mom", "wss://nos.lol", "wss://relay.primal.net"];
 
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -156,7 +185,6 @@ pub enum RelayMsg {
         #[allow(dead_code)] // the relay's reason ("rate-limited: ..."), for reading in a debugger and tests
         message: String,
     },
-    Notice,
     Other,
 }
 
@@ -185,7 +213,6 @@ fn parse_relay_msg(text: &str) -> RelayMsg {
             }
             _ => RelayMsg::Other,
         },
-        Some("NOTICE") => RelayMsg::Notice,
         _ => RelayMsg::Other,
     }
 }
@@ -337,7 +364,7 @@ fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) 
 }
 
 /// Every relay in parallel; the events of all of them, and the relays that reached the end of their list.
-pub fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, Vec<String>) {
+fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, Vec<String>) {
     fetch_within(relays, id, RELAY_TIMEOUT)
 }
 
@@ -577,7 +604,7 @@ mod tests {
         let ok = parse_relay_msg(r#"["OK","ab",false,"blocked: no"]"#);
         assert!(matches!(ok, RelayMsg::Ok { ref id, accepted: false, ref message } if id == "ab" && message == "blocked: no"));
         assert!(matches!(parse_relay_msg(r#"["OK","ab",true,""]"#), RelayMsg::Ok { accepted: true, .. }));
-        assert!(matches!(parse_relay_msg(r#"["NOTICE","slow down"]"#), RelayMsg::Notice));
+        assert!(matches!(parse_relay_msg(r#"["NOTICE","slow down"]"#), RelayMsg::Other));
         for junk in ["", "nope", "[]", "{}", r#"["EVENT"]"#, r#"["EVENT","s",{"id":1}]"#, r#"["OK",1,2]"#, r#"[1,2,3]"#] {
             assert!(matches!(parse_relay_msg(junk), RelayMsg::Other), "{junk}");
         }
@@ -745,6 +772,19 @@ mod tests {
         println!("fetched {} events, {again:?} reached EOSE in {:?}", got.len(), t.elapsed());
         assert_eq!((answered, accepted, &again), (relays.clone(), relays.clone(), &relays));
         assert_eq!(open(&id, &got)["favorites"], doc);
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_still_gets_its_changes_kept() {
+        let id = Identity::generate();
+        let mut events = seal(&id, "favorites", &favorites(2), 2000);
+        events.extend(seal(&id, "feedback", "{}", 1500));
+        let mut forged = events[0].clone();
+        forged.created_at = Timestamp::from_secs(9_999_999);
+        events.push(forged);
+        events.extend(seal(&Identity::generate(), "favorites", "{}", 5000));
+        let got = Fetched { docs: BTreeMap::new(), answered: vec![], newest: newest(&id, &events) };
+        assert_eq!((got.stamp(1700), got.stamp(2000), got.stamp(3000)), (2001, 2001, 3000));
     }
 
     #[test]

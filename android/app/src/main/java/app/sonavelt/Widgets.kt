@@ -504,6 +504,3 @@ fun MenuItem(glyph: String, label: String, color: Color = TEXT, onClick: () -> U
         T(label, 15, color)
     }
 }
-
-@Composable
-fun BoxScope.Hairline() = Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(1.dp).background(HAIR))

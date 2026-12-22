@@ -27,7 +27,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, 
 use egui_phosphor::regular as icon;
 use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -172,7 +172,7 @@ enum Msg {
     UpdateChecked(bool, Result<Option<updater::Release>, String>),
     UpdateInstalled(Result<String, String>),
     /// The synced docs the relays hold (json by doc name), and the relays that answered.
-    SyncFetched(Result<(BTreeMap<String, String>, Vec<String>), String>),
+    SyncFetched(Result<relay::Fetched, String>),
     /// The relays that took every doc sent.
     SyncPublished(Vec<String>),
 }
@@ -439,7 +439,7 @@ struct App {
     /// The library's sync fingerprint, and when it was last checked.
     sync_print: (u64, Instant),
     /// The relays' docs and the relays that answered, kept while asking whether to remove this many songs everywhere.
-    sync_confirm: Option<(BTreeMap<String, String>, Vec<String>, usize)>,
+    sync_confirm: Option<(relay::Fetched, usize)>,
     /// The docs on their way to the relays are the weekly full set.
     sync_full: bool,
     /// The pairing code is showing in Settings > Profile and sync.
@@ -1333,26 +1333,21 @@ impl App {
         self.sync_due = Instant::now() + Duration::from_secs(300);
         self.sync_status.running = true;
         self.sync_status.relays = relays.len();
-        self.spawn("sync", move || {
-            Msg::SyncFetched(relay::Identity::from_nsec(&nsec).map(|id| {
-                let (events, answered) = relay::fetch(&relays, &id);
-                (relay::open(&id, &events), answered)
-            }))
-        });
+        self.spawn("sync", move || Msg::SyncFetched(relay::Identity::from_nsec(&nsec).map(|id| relay::read(&relays, &id))));
     }
 
     /// Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
     /// answered: one that didn't may hold a doc from a newer Sonavelt.
-    fn sync_run(&mut self, remote: BTreeMap<String, String>, answered: Vec<String>, confirmed: bool) {
+    fn sync_run(&mut self, remote: relay::Fetched, confirmed: bool) {
         let Some(st) = self.sync.as_mut().filter(|_| !self.lib.load_failed) else { return };
         let now = unix_now();
         let full = sync::full_due(st, now);
         let saved = st.snapshot.clone();
         let picture = self.lib.profile.picture.clone();
         let taste = sync::Taste::of(&self.lib);
-        let publish = match sync::cycle(&mut self.lib, st, &remote, now, confirmed) {
+        let publish = match sync::cycle(&mut self.lib, st, &remote.docs, now, confirmed) {
             sync::Cycle::Confirm(n) => {
-                self.sync_confirm = Some((remote, answered, n));
+                self.sync_confirm = Some((remote, n));
                 self.ctx.request_repaint();
                 return;
             }
@@ -1388,12 +1383,12 @@ impl App {
                 Some((name, json))
             })
             .collect();
-        let (nsec, relays) = (st.nsec.clone(), answered);
+        let (nsec, at, relays) = (st.nsec.clone(), remote.stamp(now), remote.answered);
         self.sync_full = full;
         self.sync_status.running = true;
         self.spawn("sync", move || {
             let Ok(id) = relay::Identity::from_nsec(&nsec) else { return Msg::SyncPublished(Vec::new()) };
-            let events: Vec<_> = docs.iter().flat_map(|(name, json)| relay::seal(&id, name, json, now)).collect();
+            let events: Vec<_> = docs.iter().flat_map(|(name, json)| relay::seal(&id, name, json, at)).collect();
             Msg::SyncPublished(relay::publish(&relays, &events))
         });
     }
@@ -1431,7 +1426,7 @@ impl App {
 
     /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
     fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
-        let Some((remote, answered, n)) = self.sync_confirm.take() else { return };
+        let Some((remote, n)) = self.sync_confirm.take() else { return };
         let mut remove = None;
         egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
             ui.set_width(400.0);
@@ -1447,14 +1442,14 @@ impl App {
             });
         });
         match remove {
-            Some(true) => self.sync_run(remote, answered, true),
+            Some(true) => self.sync_run(remote, true),
             Some(false) => {
                 if let Some(st) = &self.sync {
                     sync::keep_removed(&mut self.lib, &st.snapshot, unix_now());
                 }
-                self.sync_run(remote, answered, false);
+                self.sync_run(remote, false);
             }
-            None => self.sync_confirm = Some((remote, answered, n)),
+            None => self.sync_confirm = Some((remote, n)),
         }
     }
 
@@ -1828,12 +1823,12 @@ impl App {
                     self.busy.remove("sync");
                     self.sync_status.running = false;
                     match r {
-                        Ok((remote, answered)) => {
-                            self.sync_status.answered = answered.len();
-                            if answered.is_empty() {
+                        Ok(remote) => {
+                            self.sync_status.answered = remote.answered.len();
+                            if remote.answered.is_empty() {
                                 self.sync_status.error = Some("Waiting for a connection".into());
                             } else {
-                                self.sync_run(remote, answered, false);
+                                self.sync_run(remote, false);
                             }
                         }
                         Err(e) => self.sync_status.error = Some(e),
@@ -6827,7 +6822,9 @@ fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     let body = ui.painter().layout(desc.to_owned(), FontId::proportional(13.0), TEXT2, label_w);
     let label_h = head.size().y + 2.0 + body.size().y;
     let height = (label_h.max(size.y) + 28.0).round();
-    let (r, _) = ui.allocate_exact_size(vec2(full, height), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(full, height), Sense::hover());
+    // painted below, so a screen reader is told here
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{title}. {desc}")));
     if !first {
         ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, HAIR));
     }
