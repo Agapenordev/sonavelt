@@ -5,11 +5,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const REPO: &str = "Agapenordev/sonavelt";
-/// Release asset holding the bare executable for this system.
-#[cfg(windows)]
-pub const ASSET: &str = "sonavelt-x86_64-windows.exe";
-#[cfg(not(windows))]
-pub const ASSET: &str = "sonavelt-x86_64-linux";
+/// Release asset holding the build for this system, in the form this copy runs from.
+fn asset() -> &'static str {
+    if cfg!(windows) {
+        "sonavelt-x86_64-windows.exe"
+    } else if appimage().is_some() {
+        "sonavelt-x86_64.AppImage"
+    } else {
+        "sonavelt-x86_64-linux"
+    }
+}
 /// How a valid executable for this system starts.
 const MAGIC: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,7 +66,7 @@ pub fn check() -> Result<Option<Release>, String> {
     }
     let url = json["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"] == ASSET))
+        .and_then(|a| a.iter().find(|x| x["name"] == asset()))
         .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("The new release has no build for your system yet")?;
     Ok(Some(Release { version, url: url.to_string(), notes: notes(json["body"].as_str().unwrap_or_default()) }))
@@ -112,8 +117,21 @@ fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
     })
 }
 
+/// The file to update, restart and launch: this executable, or the AppImage it runs from.
 pub fn current_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sonavelt"))
+    appimage().or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("sonavelt"))
+}
+
+/// The AppImage this copy runs from, if any.
+fn appimage() -> Option<PathBuf> {
+    let mount = std::env::var_os("APPDIR").and_then(|d| std::fs::canonicalize(d).ok());
+    appimage_of(&std::env::current_exe().ok()?, std::env::var_os("APPIMAGE").map(PathBuf::from), mount)
+}
+
+/// An AppImage runs from a temporary read-only mount and names its own file in `APPIMAGE`. Programs it
+/// starts inherit that, so it only counts when `exe` is inside the mount.
+fn appimage_of(exe: &Path, file: Option<PathBuf>, mount: Option<PathBuf>) -> Option<PathBuf> {
+    file.filter(|_| mount.is_some_and(|m| exe.starts_with(m)))
 }
 
 /// Numeric dotted-version comparison: is `a` newer than `b`?
@@ -126,6 +144,19 @@ fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{changes, newer, notes};
+
+    #[test]
+    fn an_appimage_is_its_own_file_not_the_mount() {
+        use super::appimage_of;
+        use std::path::Path;
+        let exe = Path::new("/tmp/.mount_sonaveAbC/usr/bin/sonavelt");
+        let (file, dir) = (Some("/home/me/sonavelt.AppImage".into()), Some("/tmp/.mount_sonaveAbC".into()));
+        assert_eq!(appimage_of(exe, file.clone(), dir.clone()).as_deref(), Some(Path::new("/home/me/sonavelt.AppImage")));
+        // started from another AppImage, such as a terminal: its variables are inherited, its file isn't ours to replace
+        assert_eq!(appimage_of(Path::new("/home/me/sonavelt"), file.clone(), dir), None);
+        assert_eq!(appimage_of(exe, file, None), None);
+        assert_eq!(appimage_of(exe, None, None), None);
+    }
 
     #[test]
     fn whats_new_is_the_section_of_this_version() {
@@ -155,7 +186,7 @@ mod tests {
     fn updater_live_release() {
         assert!(super::check().unwrap().is_none(), "this build should be the latest release");
         // install the published binary over a scratch file, through the real download and checks
-        let url = format!("https://github.com/{}/releases/latest/download/{}", super::REPO, super::ASSET);
+        let url = format!("https://github.com/{}/releases/latest/download/{}", super::REPO, super::asset());
         let dir = std::env::temp_dir().join(format!("sonavelt-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("sonavelt");

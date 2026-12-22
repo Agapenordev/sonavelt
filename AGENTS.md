@@ -51,6 +51,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/discord.rs` | Discord Rich Presence over Discord's local IPC socket (any client: Discord, Vesktop, Flatpak/Snap), off unless enabled in Settings |
 | `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request |
 | `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
+| `packaging/appimage.sh` | Packs the release build into the AppImage; the Release workflow runs it |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
 | `bucket/sonavelt.json` | The Scoop manifest (Windows installs). The Release workflow updates its version, URL and hash |
 | `winget/` | The first winget manifests, for the one-time submission to `microsoft/winget-pkgs`; later versions are submitted by the Release workflow's `winget` job |

@@ -76,7 +76,9 @@ jobs:
           tar -C dist -czf dist/$dir.tar.gz $dir
           # the in-app updater downloads exactly this file name
           cp target/release/sonavelt dist/sonavelt-x86_64-linux
-          cd dist && sha256sum $dir.tar.gz sonavelt-x86_64-linux > SHA256SUMS && cat SHA256SUMS
+          # and this one, when it runs as an AppImage
+          packaging/appimage.sh
+          cd dist && sha256sum $dir.tar.gz sonavelt-x86_64-linux sonavelt-x86_64.AppImage > SHA256SUMS && cat SHA256SUMS
 
       - name: Keep build as artifact (dry run)
         if: inputs.dry_run
@@ -86,6 +88,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/sonavelt-x86_64-linux
+            dist/sonavelt-x86_64.AppImage
             dist/SHA256SUMS
 
       - name: Publish release
@@ -96,7 +99,7 @@ jobs:
           awk -v v="$v" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
           if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
           gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" "${notes[@]}" \
-            dist/sonavelt-$v-x86_64-linux.tar.gz dist/sonavelt-x86_64-linux dist/SHA256SUMS
+            dist/sonavelt-$v-x86_64-linux.tar.gz dist/sonavelt-x86_64-linux dist/sonavelt-x86_64.AppImage dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
 
