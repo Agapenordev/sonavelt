@@ -291,6 +291,7 @@ class AppState(val ctx: Context) {
     init {
         sync?.let { restoreDropped(raw, it.snapshot) }
         YouTube.init()
+        main.launch(Dispatchers.IO) { runCatching { YouTube.visitorId() } }
         ArtCache.init(ctx)
         // saved stations keep the logo they had when saved; curated ones get today's link
         val curated = curatedRadios().associateBy { it.src }
@@ -387,6 +388,10 @@ class AppState(val ctx: Context) {
                 if (key !in artistTracks) task("artist") { io { YouTube.search("${v.name} official audio", 24) }.onSuccess { artistTracks[key] = it } }
             }
             is View.Album -> findAlbumSongs(v.name)
+            is View.Playlist -> warmUp(raw.playlists[v.name].orEmpty().take(6))
+            View.Favorites -> warmUp(raw.favorites.take(6))
+            View.Recent -> warmUp(raw.recent.take(6))
+            is View.Mix -> warmUp(home.mixes.getOrNull(v.i)?.tracks.orEmpty().take(6))
             else -> {}
         }
     }
@@ -679,13 +684,14 @@ class AppState(val ctx: Context) {
     }
 
     /** Look up the audio addresses of YouTube songs likely to play next, so they start at once. */
-    fun warmUp(tracks: List<Track>) {
+    fun warmUp(tracks: List<Track>, heads: Int = 3) {
         val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(6)
         // a few lookups at a time is plenty, and keeps YouTube from seeing a flood
         if (ids.isEmpty() || warming.size >= 12) return
         warming += ids
         main.launch(Dispatchers.IO) {
-            ids.map { id -> async { runCatching { YouTube.audioUrl(id) } } }.awaitAll()
+            // every address, and the first seconds of the likeliest: enough to start on, without spending much data
+            ids.mapIndexed { i, id -> async { runCatching { YouTube.audioUrl(id) }.onSuccess { if (i < heads) playback.precache(id) } } }.awaitAll()
             withContext(Dispatchers.Main) { warming -= ids.toSet() }
         }
     }

@@ -22,8 +22,10 @@ const val FPS = 50
 
 /** How much of the recording is compared, in seconds: enough for its opening and first verse. */
 private const val WINDOW = 90.0
-private const val MIN_SCORE = 0.3
-private const val MIN_MARGIN = 0.06
+/** Real matches score 0.35 and up, other songs under 0.1. */
+private const val MIN_SCORE = 0.2
+/** How many of the recording's four parts must line up on their own. */
+private const val MIN_PARTS = 3
 
 /** Lyric time in the upload = time in the recording × `ratio` + `offset`; the upload's own parts without music
  *  after `until` seconds still count separately. */
@@ -33,7 +35,7 @@ data class Fit(val ratio: Double, val offset: Double, val until: Double)
 /** Where the lyrics fall in this upload, worked out once per video and kept in the cache folder; null when no
  *  recording of the right length turns up or the two don't line up clearly. */
 fun lyricFit(cache: File, t: Track, l: Lyrics): Fit? {
-    val file = File(cache, "lyric-fit.json")
+    val file = File(cache, "lyric-fit-2.json") // the first one kept coarser fits, and gave up on songs this one can match
     val saved = runCatching { Library.json.decodeFromString<Map<String, Fit?>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
     if (t.ref in saved) return saved[t.ref]
     val fit = runCatching { measureFit(t, l) }.getOrElse { return null } // a network failure is tried again next time
@@ -47,44 +49,64 @@ private fun measureFit(t: Track, l: Lyrics): Fit? {
     // the recording: the song on YouTube Music whose length is the lyrics' length
     val rec = YouTube.songSearch("${l.artist} ${l.title}", 6).filter { it.duration != null && abs(it.duration - l.length) <= 2 }.minByOrNull { abs(it.duration!! - l.length) } ?: return null
     if (rec.ref == t.ref) return Fit(1.0, 0.0, 0.0)
-    val guess = t.duration?.takeIf { speedEdit(t.title) }?.let { d -> ((d - if ("reverb" in plainText(t.title).lowercase()) 2.5 else 0.0) / l.length).coerceIn(0.65, 1.5) } ?: 1.0
+    // a speed edit's length says roughly how fast it runs; reverb ringing on at the end makes it a little less
+    val guess = t.duration?.takeIf { speedEdit(t.title) }?.let { (it / l.length).coerceIn(0.65, 1.5) }
     val recUrl = YouTube.audioUrl(rec.ref)
     val upUrl = YouTube.audioUrl(t.ref)
     val ref = onsets(recUrl, YouTube.headersFor(recUrl), WINDOW) ?: return null
-    // the upload may open with up to a minute of something else
-    val up = onsets(upUrl, YouTube.headersFor(upUrl), WINDOW * guess + 60) ?: return null
-    val ratios = if (guess == 1.0) listOf(1.0) else (-6..6).map { guess * (1 + it * 0.004) }
-    return bestFit(ref, up, ratios)?.let { (ratio, lag) -> Fit(ratio, lag.toDouble() / FPS, lag.toDouble() / FPS + WINDOW * ratio) }
+    // a video may open with up to a minute of something else; an edit starts about when the song does
+    val up = onsets(upUrl, YouTube.headersFor(upUrl), if (guess == null) WINDOW + 60 else WINDOW * guess * 1.05 + 20) ?: return null
+    return bestFit(ref, up, guess)?.let { (ratio, lag) -> Fit(ratio, lag.toDouble() / FPS, lag.toDouble() / FPS + WINDOW * ratio) }
 }
 
-/** The stretch and shift (in frames) at which the upload's onsets match the recording's best, if clearly. */
-fun bestFit(ref: FloatArray, up: FloatArray, ratios: List<Double>): Pair<Double, Int>? {
-    val (r, found) = ratios.mapNotNull { r -> bestLag(stretch(ref, r), up, -10 * FPS, 60 * FPS)?.let { r to it } }.maxByOrNull { it.second.second } ?: return null
-    val (lag, score, away) = found
-    // a real match stands well above every other shift; music that repeats every bar gives several near-equal peaks
-    return if (score >= MIN_SCORE && score - away >= MIN_MARGIN) r to lag else null
+/** The stretch and shift (in frames) at which the upload's onsets match the recording's, if they clearly do. Without a
+ *  `guess` at the speed only the shift is looked for; with one, every speed around it: half a percent off is a second
+ *  by the end of a song. */
+fun bestFit(ref: FloatArray, up: FloatArray, guess: Double?): Pair<Double, Int>? {
+    val r = sharpen(ref)
+    val u = sharpen(up)
+    fun best(ratios: List<Double>, from: Int, to: Int) = ratios.mapNotNull { x -> bestLag(stretch(r, x), u, from, to)?.let { (lag, score) -> Triple(x, lag, score) } }.maxByOrNull { it.third }
+    val (ratio, lag, score) = if (guess == null) best(listOf(1.0), -10 * FPS, 60 * FPS) ?: return null else {
+        val near = best((0..40).map { guess * 0.93 + it * 0.0025 }, -10 * FPS, 20 * FPS) ?: return null
+        best((-5..5).map { near.first + it * 0.0005 }, near.second - FPS, near.second + FPS) ?: return null
+    }
+    if (score < MIN_SCORE) return null
+    // music that repeats every bar can match one bar off; then its parts don't agree on where they are
+    val whole = stretch(r, ratio)
+    val part = whole.size / 4
+    val agree = (0 until 4).count { k ->
+        val seg = whole.copyOfRange(k * part, (k + 1) * part)
+        val at = k * part + lag
+        bestLag(seg, u, at - 3 * FPS / 2, at + 3 * FPS / 2, part * 3 / 4)?.let { abs(it.first - at) <= FPS / 10 } == true
+    }
+    return if (agree >= MIN_PARTS) ratio to lag else null
 }
 
-/** The shift (in frames, positive: the upload starts later) where the two correlate best, its correlation and the
- *  best correlation more than half a second away from it. */
-fun bestLag(ref: FloatArray, up: FloatArray, minLag: Int, maxLag: Int): Triple<Int, Double, Double>? {
-    val scores = DoubleArray(maxLag - minLag + 1) { Double.NaN }
+/** Onsets against their own half second: a loud passage or reverb's long tails no longer outweigh the beats. */
+private fun sharpen(env: FloatArray): FloatArray {
+    val e = FloatArray(env.size) { sqrt(env[it]) }
+    val sum = DoubleArray(e.size + 1)
+    for (i in e.indices) sum[i + 1] = sum[i] + e[i]
+    val half = FPS / 4
+    return FloatArray(e.size) { i -> (e[i] - (sum[min(i + half + 1, e.size)] - sum[max(i - half, 0)]) / (2 * half + 1)).toFloat() }
+}
+
+/** The shift (in frames, positive: the upload starts later) where the two correlate best, and that correlation. */
+fun bestLag(ref: FloatArray, up: FloatArray, minLag: Int, maxLag: Int, overlap: Int = 20 * FPS): Pair<Int, Double>? {
+    var best: Pair<Int, Double>? = null
     for (lag in minLag..maxLag) {
         val from = max(0, -lag)
         val to = min(ref.size, up.size - lag)
-        if (to - from < 20 * FPS) continue
-        var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+        if (to - from < overlap) continue
+        var xx = 0f; var yy = 0f; var xy = 0f
         for (i in from until to) {
-            val x = ref[i].toDouble(); val y = up[i + lag].toDouble()
-            sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+            val x = ref[i]; val y = up[i + lag]
+            xx += x * x; yy += y * y; xy += x * y
         }
-        val n = (to - from).toDouble()
-        val den = sqrt((sxx - sx * sx / n) * (syy - sy * sy / n))
-        if (den > 0) scores[lag - minLag] = (sxy - sx * sy / n) / den
+        val den = sqrt(xx.toDouble() * yy)
+        if (den > 0 && (best == null || xy / den > best.second)) best = lag to xy / den
     }
-    val at = scores.indices.filter { !scores[it].isNaN() }.maxByOrNull { scores[it] } ?: return null
-    val away = scores.indices.filter { !scores[it].isNaN() && abs(it - at) > FPS / 2 }.maxOfOrNull { scores[it] } ?: 0.0
-    return Triple(at + minLag, scores[at], away)
+    return best
 }
 
 /** The frames as they'd be at `ratio` times the length (slowed: longer). */

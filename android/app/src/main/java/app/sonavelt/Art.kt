@@ -34,11 +34,15 @@ class Art(
 )
 
 object ArtCache {
-    private const val THUMB = 256
-    const val HI = 640
+    /** Longest sides: a cover in a row, one on a card, and one filling the screen (the largest YouTube keeps). */
+    const val THUMB = 320
+    const val CARD = 720
+    const val HI = 1280
     private lateinit var dir: File
     private lateinit var app: Context
-    private val mem = LruCache<String, Art>(120)
+    private val mem = object : LruCache<String, Art>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
+        override fun sizeOf(key: String, value: Art) = value.img.width * value.img.height * 4
+    }
     private val failed = ConcurrentHashMap.newKeySet<String>()
     private val loading = ConcurrentHashMap<String, CompletableDeferred<Art?>>()
     // network-bound, so more than the cores: one slow logo server can't stall the grid
@@ -48,16 +52,17 @@ object ArtCache {
 
     fun init(ctx: Context) {
         app = ctx.applicationContext
-        dir = File(ctx.cacheDir, "art-v4")
-        // v1 kept black bars on many covers, v2 could hold cut-off downloads, v3 station logos on white squares
-        listOf("art-v1", "art-v2", "art-v3").map { File(ctx.cacheDir, it) }.filter { it.exists() }.forEach { Thread { it.deleteRecursively() }.start() }
+        dir = File(ctx.cacheDir, "art-v5")
+        // v1 kept black bars on many covers, v2 could hold cut-off downloads, v3 station logos on white squares, v4 small covers
+        listOf("art-v1", "art-v2", "art-v3", "art-v4").map { File(ctx.cacheDir, it) }.filter { it.exists() }.forEach { Thread { it.deleteRecursively() }.start() }
     }
 
-    fun cached(t: Track, size: Int = THUMB): Art? = mem.get(key(t, size)) ?: if (size > THUMB) mem.get(key(t, THUMB)) else null
+    /** The artwork in memory at this size, or a smaller one to show until it is. */
+    fun cached(t: Track, size: Int = THUMB): Art? = listOf(HI, CARD, THUMB).filter { it <= size }.firstNotNullOfOrNull { mem.get(key(t, it)) }
     fun logoUrl(t: Track): String? = logoUrls[t.key]
     /** The artwork couldn't be had: time for a drawn stand-in. */
     fun failed(t: Track, size: Int = THUMB) = key(t, size) in failed
-    private fun key(t: Track, size: Int) = if (size > THUMB) "${t.key}#hi" else t.key
+    private fun key(t: Track, size: Int) = if (size > THUMB) "${t.key}#$size" else t.key
 
     suspend fun get(t: Track, size: Int = THUMB): Art? {
         val k = key(t, size)
@@ -96,7 +101,9 @@ object ArtCache {
         // a stand-in (a site icon because the real logo didn't load) is not cached: retry next launch
         if (keep) runCatching {
             dir.mkdirs()
-            f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            // large pictures as JPEG, a tenth of the size; logos keep their clear parts
+            val (format, quality) = if (size > THUMB && !bmp.hasAlpha()) Bitmap.CompressFormat.JPEG to 92 else Bitmap.CompressFormat.PNG to 100
+            f.outputStream().use { bmp.compress(format, quality, it) }
             logoUrls[t.key]?.let { urlFile.writeText(it) }
         }
         return art(bmp, t.isRadio)
@@ -133,7 +140,7 @@ object ArtCache {
         fun get(url: String) = fetchBytes(url)?.takeIf(::isImage)
         return when {
             t.isPicture -> get(t.ref)?.let { it to true }
-            t.isYouTube && size > THUMB -> (get("https://i.ytimg.com/vi/${t.ref}/maxresdefault.jpg") ?: get("https://i.ytimg.com/vi/${t.ref}/hqdefault.jpg"))?.let { it to true }
+            t.isYouTube && size > THUMB -> coverUrls(t.ref).firstNotNullOfOrNull(::get)?.let { it to true }
             t.isYouTube -> get("https://i.ytimg.com/vi/${t.ref}/mqdefault.jpg")?.let { it to true }
             t.isRadio -> stationLogo(t)
             else -> runCatching {
@@ -208,6 +215,9 @@ object ArtCache {
         }.getOrNull()
     }
 }
+
+/** A video's covers, largest first: 1280, 640 and 480 wide. Not every video has the larger ones. */
+fun coverUrls(id: String) = listOf("maxresdefault", "sddefault", "hqdefault").map { "https://i.ytimg.com/vi/$id/$it.jpg" }
 
 /** Logos other directories list for a station of exactly this name: radio-browser's other entries for
  *  it, then TuneIn's (its large square version first). */
@@ -309,12 +319,11 @@ private fun artNow(t: Track, size: Int) = ArtCache.cached(t, size)?.let { ArtLoa
 
 /** The artwork of a track for a composable; loads on first use. */
 @Composable
-fun rememberArtLoad(t: Track, hi: Boolean = false): ArtLoad {
-    val size = if (hi) ArtCache.HI else 256
-    val load by produceState(artNow(t, size), t.key, hi) {
+fun rememberArtLoad(t: Track, size: Int = ArtCache.THUMB): ArtLoad {
+    val load by produceState(artNow(t, size), t.key, size) {
         // a new song keeps the old song's picture in `value`: reset it before loading
         value = artNow(t, size)
-        if (value.art == null || hi) {
+        if (value.art == null || size > ArtCache.THUMB) {
             val got = ArtCache.get(t, size)
             // a big version that won't load keeps the small one
             value = if (got != null) ArtLoad(got, false) else if (value.art == null) ArtLoad(null, true) else value

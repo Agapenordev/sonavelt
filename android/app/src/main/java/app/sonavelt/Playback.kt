@@ -6,6 +6,8 @@ package app.sonavelt
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.net.Uri
@@ -14,15 +16,20 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -33,11 +40,16 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.MoreExecutors
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /** The newest samples played, mono, for the spectrum and the beat. Written on the audio thread. */
 @OptIn(UnstableApi::class)
@@ -91,6 +103,7 @@ class Playback(ctx: Context) {
     /** YouTube songs, kept for replay and instant seeking, by video id. */
     val cache = SimpleCache(File(ctx.cacheDir, "youtube"), LeastRecentlyUsedCacheEvictor(1L shl 30), StandaloneDatabaseProvider(ctx))
     val player: ExoPlayer
+    private val cached: CacheDataSource.Factory
     private var eq: Equalizer? = null
     private var dyn: DynamicsProcessing? = null
 
@@ -108,10 +121,12 @@ class Playback(ctx: Context) {
             val url = YouTube.audioUrl(spec.uri.host!!)
             spec.withUri(Uri.parse(url)).withAdditionalHeaders(YouTube.headersFor(url))
         }
-        val cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(youtube).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(youtube).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http)))
         player = ExoPlayer.Builder(ctx, renderers)
             .setMediaSourceFactory(sources)
+            // a song starts on its first third of a second of sound; after a stall, more, so it doesn't stall again
+            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(50_000, 50_000, 300, 1_500).build())
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -149,9 +164,20 @@ class Playback(ctx: Context) {
         }
     }
 
+    /** The first seconds of a song likely to play next, into the cache: a tap then starts it without waiting for the network. */
+    fun precache(id: String) {
+        val spec = DataSpec.Builder().setUri("yt://$id").setKey(cacheKey(id)).setLength(HEAD_BYTES).build()
+        runCatching { CacheWriter(cached.createDataSource(), spec, null, null).cache() }
+    }
+
     fun clearCache() = cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
     fun cacheBytes() = cache.cacheSpace
 }
+
+/** About ten seconds of sound. */
+private const val HEAD_BYTES = 160L * 1024
+
+private fun cacheKey(id: String) = "yt:$id"
 
 /** YouTube through the replay cache, everything else (stations, HLS, your files) straight. */
 @OptIn(UnstableApi::class)
@@ -170,7 +196,7 @@ fun mediaItem(t: Track): MediaItem {
         else -> t.ref
     }
     val art = when {
-        t.isYouTube -> "https://i.ytimg.com/vi/${t.ref}/hqdefault.jpg"
+        t.isYouTube -> coverUrls(t.ref).first()
         // the logo the app found; else the listed logo, if it is a picture rather than the website
         t.isRadio -> ArtCache.logoUrl(t) ?: t.art?.split(' ')?.firstOrNull()?.takeIf { a ->
             listOf(".png", ".jpg", ".jpeg", ".webp", ".gif").any { a.substringBefore('?').lowercase().endsWith(it) }
@@ -180,12 +206,26 @@ fun mediaItem(t: Track): MediaItem {
     return MediaItem.Builder()
         .setMediaId(t.key)
         .setUri(uri)
-        .apply { if (t.isYouTube) setCustomCacheKey("yt:${t.ref}") }
+        .apply { if (t.isYouTube) setCustomCacheKey(cacheKey(t.ref)) }
         .setMediaMetadata(
             MediaMetadata.Builder().setTitle(shown(t).first).setArtist(shown(t).second).setArtworkUri(art?.let(Uri::parse))
                 .setIsPlayable(true).setMediaType(if (t.isRadio) MediaMetadata.MEDIA_TYPE_RADIO_STATION else MediaMetadata.MEDIA_TYPE_MUSIC).build(),
         )
         .build()
+}
+
+/** The notification's and lock screen's covers: the largest a video has, without its black bars. */
+@OptIn(UnstableApi::class)
+private class Covers(private val other: BitmapLoader) : BitmapLoader by other {
+    private val pool = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
+
+    override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+        if (uri.host != "i.ytimg.com") return other.loadBitmap(uri)
+        return pool.submit(Callable {
+            val bytes = coverUrls(uri.pathSegments[1]).firstNotNullOfOrNull { fetchBytes(it) } ?: throw java.io.IOException("No cover")
+            cropLetterbox(BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw java.io.IOException("No cover"))
+        })
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -195,7 +235,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        session = MediaSession.Builder(this, SonaveltApp.state.playback.player).setSessionActivity(open).build()
+        session = MediaSession.Builder(this, SonaveltApp.state.playback.player).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(Covers(DataSourceBitmapLoader.Builder(this).build()))).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

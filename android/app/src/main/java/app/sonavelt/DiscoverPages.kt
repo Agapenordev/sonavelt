@@ -117,7 +117,7 @@ private fun GroupCard(app: AppState, g: Group, round: Boolean, modifier: Modifie
         Box(Modifier.fillMaxWidth().aspectRatio(1f).scale(1f - 0.03f * h)) {
             // the photo or cover; a song's own cover only when there is no picture to be had
             val shown = g.pic?.takeIf { g.tracks.isEmpty() || !ArtCache.failed(it) } ?: g.tracks.firstOrNull()
-            shown?.let { ArtImage(it, 10, Modifier.fillMaxSize(), circle = round) }
+            shown?.let { ArtImage(it, 10, Modifier.fillMaxSize(), ArtCache.CARD, round) }
             if (h > 0f) Box(Modifier.fillMaxSize().clip(if (round) CircleShape else RoundedCornerShape(10.dp)).background(black((50 * h).toInt())))
             if (playing) Box(Modifier.fillMaxSize().border(2.dp, app.accent, CircleShape))
         }

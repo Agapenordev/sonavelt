@@ -103,7 +103,7 @@ private fun BigCover(t: Track) {
             drawRect(Brush.verticalGradient(0f to black(110), 0.22f to Color.Transparent))
             drawRect(Brush.verticalGradient(0.55f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
         },
-    ) { ArtImage(t, 0, Modifier.fillMaxSize(), hi = true) }
+    ) { ArtImage(t, 0, Modifier.fillMaxSize(), ArtCache.HI) }
 }
 
 /** The song and who sings it (which opens their page), with the heart and the menu beside it. */

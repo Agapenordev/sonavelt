@@ -107,6 +107,13 @@ fun Modifier.tap(source: MutableInteractionSource? = null, onLong: (() -> Unit)?
     return combinedClickable(source ?: remember { MutableInteractionSource() }, null, onLongClick = onLong?.let { { haptic.performHapticFeedback(HapticFeedbackType.LongPress); it() } }, onClick = onClick)
 }
 
+/** Looks a song up as soon as a finger rests on it, so it starts sooner when the tap ends. */
+@Composable
+private fun WarmOnPress(app: AppState, t: Track, source: MutableInteractionSource) {
+    val down by source.collectIsPressedAsState()
+    LaunchedEffect(down) { if (down) app.warmUp(listOf(t), heads = 0) }
+}
+
 /** Pressed, eased over about 0.15 s, like the desktop's hover. */
 @Composable
 fun pressed(source: MutableInteractionSource): Float {
@@ -115,12 +122,12 @@ fun pressed(source: MutableInteractionSource): Float {
 }
 
 @Composable
-fun Pill(label: String, fill: Color, color: Color, icon: String? = null, onClick: () -> Unit) {
+fun Pill(label: String, fill: Color, color: Color, icon: String? = null, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     Row(
-        Modifier.height(44.dp).scale(1f - 0.03f * h).clip(RoundedCornerShape(10.dp)).background(fill).background(white((16 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 20.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier.height(44.dp).scale(1f - 0.03f * h).clip(RoundedCornerShape(10.dp)).background(fill).background(white((16 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
         icon?.let { Icon(it, 16, color) }
         T(label, 15, color, SemiBold)
@@ -238,7 +245,7 @@ fun Swatch(label: String, dot: Color, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, size: Int = 16, icon: String? = Ic.MAGNIFYING_GLASS, ime: ImeAction = ImeAction.Search, secret: Boolean = false, onGo: () -> Unit = {}) {
+fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, size: Int = 16, icon: String? = Ic.MAGNIFYING_GLASS, ime: ImeAction = ImeAction.Search, secret: Boolean = false, action: (@Composable () -> Unit)? = null, onGo: () -> Unit = {}) {
     BasicTextField(
         value, onChange, modifier, singleLine = true,
         textStyle = TextStyle(fontFamily = Sans, fontSize = size.sp, color = TEXT),
@@ -247,14 +254,20 @@ fun Input(value: String, hint: String, onChange: (String) -> Unit, modifier: Mod
         keyboardOptions = if (secret) KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ime) else KeyboardOptions(imeAction = ime),
         keyboardActions = KeyboardActions(onAny = { onGo() }),
         decorationBox = { inner ->
-            Row(Modifier.clip(RoundedCornerShape(10.dp)).background(white(16)).padding(horizontal = 14.dp, vertical = (size * 0.7f).dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.clip(RoundedCornerShape(10.dp)).background(white(16))
+                .padding(start = 14.dp, end = if (action == null) 14.dp else 6.dp).then(if (action == null) Modifier.padding(vertical = (size * 0.7f).dp) else Modifier.height(48.dp)), verticalAlignment = Alignment.CenterVertically) {
                 icon?.let { Icon(it, size, MUTED); Spacer(Modifier.width(10.dp)) }
                 Box(Modifier.weight(1f)) { if (value.isEmpty()) T(hint, size, MUTED); inner() }
-                if (value.isNotEmpty()) Icon(Ic.X, size - 2, MUTED, Modifier.tap { onChange("") })
+                if (action != null) action() else if (value.isNotEmpty()) Icon(Ic.X, size - 2, MUTED, Modifier.tap { onChange("") })
             }
         },
     )
 }
+
+/** A small button at the end of an `Input`. */
+@Composable
+fun FieldAction(label: String, fill: Color, color: Color, onClick: () -> Unit) =
+    Box(Modifier.height(36.dp).clip(RoundedCornerShape(7.dp)).background(fill).tap(onClick = onClick).padding(horizontal = 16.dp), contentAlignment = Alignment.Center) { T(label, 14, color, SemiBold) }
 
 @Composable
 fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom = 20.dp)) {
@@ -268,8 +281,8 @@ fun Empty(msg: String) = T(msg, 16, MUTED, lines = 3, modifier = Modifier.paddin
 /** A track's artwork, faded in when it arrives; a plain tile while it loads, the drawn cover only when
  *  there is none to be had. `circle` for an artist's photo. */
 @Composable
-fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, hi: Boolean = false, circle: Boolean = false) {
-    val load = rememberArtLoad(t, hi)
+fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, size: Int = ArtCache.THUMB, circle: Boolean = false) {
+    val load = rememberArtLoad(t, size)
     val art = load.art
     val shape = if (circle) CircleShape else RoundedCornerShape(radius.dp)
     // ready when the page opened: shown at once; otherwise it fades in
@@ -343,7 +356,7 @@ fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String,
         val side = (maxWidth * 0.4f).coerceIn(120.dp, 200.dp)
         Row(verticalAlignment = Alignment.Bottom) {
             Box(Modifier.size(side).shadow(18.dp, if (round) CircleShape else RoundedCornerShape(12.dp), ambientColor = black(140), spotColor = black(140))) {
-                if (cover != null) cover() else if (round || covers.size < 4) ArtImage(covers[0], 12, Modifier.fillMaxSize(), hi = true, circle = round) else Collage(covers)
+                if (cover != null) cover() else if (round || covers.size < 4) ArtImage(covers[0], 12, Modifier.fillMaxSize(), ArtCache.CARD, round) else Collage(covers)
             }
             Column(Modifier.weight(1f).padding(start = 16.dp)) {
                 T(kind, 13, TEXT2)
@@ -408,6 +421,7 @@ fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Bool
     val (title, artist) = shown(t)
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
+    WarmOnPress(app, t, src)
     val openMenu = { app.menu = TrackMenu(list, i, view, removable, suggested, null) }
     Row(
         Modifier.bleed(8.dp).height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
@@ -436,11 +450,12 @@ fun TrackCard(app: AppState, list: List<Track>, i: Int, view: View, wide: Boolea
     val (title, artist) = shown(t)
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
+    WarmOnPress(app, t, src)
     val current = app.current?.src == t.src
     val fav = app.lib.isFav(t)
     Column(modifier.tap(src, onLong = { app.menu = TrackMenu(list, i, view, false, suggested, why) }) { app.apply(RowAct.Play(i), list, view) }) {
         Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16 / 9f else 1f).scale(1f - 0.02f * h)) {
-            ArtImage(t, 14, Modifier.fillMaxSize())
+            ArtImage(t, 14, Modifier.fillMaxSize(), if (wide) ArtCache.HI else ArtCache.CARD)
             if (h > 0f) Box(Modifier.fillMaxSize().clip(RoundedCornerShape(14.dp)).background(black((70 * h).toInt())))
             if (current) {
                 Box(Modifier.fillMaxSize().border(2.dp, app.accent, RoundedCornerShape(14.dp)))

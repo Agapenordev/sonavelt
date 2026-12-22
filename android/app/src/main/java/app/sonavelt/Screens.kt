@@ -210,7 +210,7 @@ fun MixShelf(app: AppState) {
 
 /** A square cover of a list's first four songs; under four, the first one's cover alone. */
 @Composable
-fun Collage(tracks: List<Track>) = if (tracks.size < 4) ArtImage(tracks[0], 8, Modifier.fillMaxWidth().aspectRatio(1f)) else Column(Modifier.fillMaxWidth().aspectRatio(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+fun Collage(tracks: List<Track>) = if (tracks.size < 4) ArtImage(tracks[0], 8, Modifier.fillMaxWidth().aspectRatio(1f), ArtCache.CARD) else Column(Modifier.fillMaxWidth().aspectRatio(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
     for (r in 0..1) Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for (c in 0..1) tracks.getOrNull(r * 2 + c)?.let { ArtImage(it, 8, Modifier.weight(1f).fillMaxSize()) } ?: Spacer(Modifier.weight(1f))
     }
@@ -385,11 +385,7 @@ fun LibraryPage(app: AppState) {
                 IconTile("Recently played", Ic.CLOCK_COUNTER_CLOCKWISE, Modifier.weight(1f)) { app.go(View.Recent) }
                 IconTile("Heard on radio", Ic.BROADCAST, Modifier.weight(1f)) { app.go(View.Heard) }
             }
-            Row(Modifier.padding(top = 24.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                T("Playlists", 22, TEXT, SemiBold, modifier = Modifier.weight(1f))
-                // its icon, not its touch area, ends at the margin
-                Box(Modifier.offset(x = 10.dp)) { IconBtn(Ic.PLUS, TEXT, iconSize = 21) { app.adding = true } }
-            }
+            T("Playlists", 22, TEXT, SemiBold, modifier = Modifier.padding(top = 28.dp, bottom = 14.dp))
         }
         val cards = buildList<@Composable () -> Unit> {
             add { ListCard("Favorites", count(liked, "song"), View.Favorites, app) { FavoritesCover(10, 52, Modifier.fillMaxSize()) } }
@@ -402,17 +398,27 @@ fun LibraryPage(app: AppState) {
                     else Box(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(white(13)), contentAlignment = Alignment.Center) { Icon(Ic.PLAYLIST, 36, MUTED) }
                 }
             }
-            // with a playlist here already, the + above is enough
-            if (playlists.isEmpty() && importing == null) add {
-                Column(Modifier.tap { app.adding = true }) {
-                    Box(Modifier.fillMaxWidth().aspectRatio(1f).border(1.dp, HAIR, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) { Icon(Ic.PLUS, 36, TEXT2) }
-                    T("New or import", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 10.dp))
-                }
+            add {
+                NewCard { app.adding = true }
             }
         }
         items(cards.chunked(cols)) { row ->
             Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(gap)) { row.forEach { card -> Box(Modifier.width(cw)) { card() } } }
         }
+    }
+}
+
+/** The last card: a new playlist, or one imported from a link or a file. */
+@Composable
+private fun NewCard(onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Column(Modifier.tap(src, onClick = onClick)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).scale(1f - 0.03f * h).clip(RoundedCornerShape(10.dp)).background(white((16 + 10 * h).toInt())), contentAlignment = Alignment.Center) {
+            Icon(Ic.PLUS, 44, lerp(TEXT2, TEXT, h))
+        }
+        T("New playlist", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 10.dp))
+        T("Or import one", 13, TEXT2)
     }
 }
 
@@ -434,7 +440,7 @@ private fun ImportCard(job: Importing) {
     val done by produceState(job.done.get(), job) { while (true) { value = job.done.get(); kotlinx.coroutines.delay(200) } }
     Column {
         Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(white(13)), contentAlignment = Alignment.Center) {
-            job.cover?.let { ArtImage(picture(it, job.name), 8, Modifier.fillMaxSize()) }
+            job.cover?.let { ArtImage(picture(it, job.name), 8, Modifier.fillMaxSize(), ArtCache.CARD) }
             Box(Modifier.fillMaxSize().background(black(90)))
             Spinner(28.dp, TEXT)
         }
@@ -769,21 +775,23 @@ private fun JoinSync(app: AppState, title: String, desc: String) {
     }
     SettingRow(title, desc, below = true) {
         Column {
-            Pill("Scan code", if (app.sync == null) app.accent else white(26), if (app.sync == null) INK else TEXT, Ic.QR_CODE) {
+            Pill("Scan code", if (app.sync == null) app.accent else white(26), if (app.sync == null) INK else TEXT, Ic.QR_CODE, Modifier.fillMaxWidth()) {
                 if (settling) return@Pill
                 if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScan()
                 else camera.launch(Manifest.permission.CAMERA)
             }
-            Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Input(link, "Or paste the sync link", { link = it; note = null }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go, secret = true) { if (link.isNotBlank()) join(link) }
-                Box(Modifier.padding(start = 8.dp)) {
-                    if (link.isBlank()) Pill("Paste", white(26), TEXT) {
-                        val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
-                        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                        if (text.isBlank()) note = "Nothing copied yet" else { link = text; join(text) }
-                    } else Pill("Join", if (settling) white(26) else app.accent, if (settling) TEXT2 else INK) { join(link) }
-                }
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).height(1.dp).background(HAIR))
+                T("or", 13, MUTED, modifier = Modifier.padding(horizontal = 12.dp))
+                Box(Modifier.weight(1f).height(1.dp).background(HAIR))
             }
+            Input(link, "Paste the sync link", { link = it; note = null }, Modifier.fillMaxWidth(), 15, Ic.LINK, ImeAction.Go, secret = true, action = {
+                if (link.isBlank()) FieldAction("Paste", white(30), TEXT) {
+                    val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
+                    val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                    if (text.isBlank()) note = "Nothing copied yet" else { link = text; join(text) }
+                } else FieldAction("Join", if (settling) white(26) else app.accent, if (settling) TEXT2 else INK) { join(link) }
+            }) { if (link.isNotBlank()) join(link) }
             note?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 4.dp)) }
         }
     }
@@ -798,7 +806,7 @@ private fun SyncSettings(app: AppState) {
     if (st == null) {
         JoinSync(app, "Sync with your computer or another phone", "In Sonavelt there, click your picture, turn on sync and choose Add a device. Then scan its code or paste its link")
         SettingRow("Or start here", SYNC_ABOUT, below = true) {
-            if (settling) Spinner() else Pill("Turn on sync", white(26), TEXT) { app.turnOnSync() }
+            if (settling) Spinner() else Pill("Turn on sync", white(26), TEXT, modifier = Modifier.fillMaxWidth()) { app.turnOnSync() }
         }
         return
     }
@@ -828,7 +836,7 @@ private fun SyncSettings(app: AppState) {
         if (pair) "Anyone with this code can read your library. Only scan it with your own devices" else "Show a code to scan on another device, or a link to paste on a computer",
         below = true,
     ) {
-        if (!pair) return@SettingRow Pill("Add a device", app.accent, INK) { pair = true }
+        if (!pair) return@SettingRow Pill("Add a device", app.accent, INK, modifier = Modifier.fillMaxWidth()) { pair = true }
         Column {
             Qr(uri, 240.dp)
             Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

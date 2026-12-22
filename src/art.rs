@@ -34,11 +34,12 @@ type Job = (String, Track, u32);
 /// A loaded image, with its 32×32 blurred copy and 4×4 color grid already made off the UI thread.
 type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16], bool)>);
 
-const THUMB: u32 = 256;
-const HI: u32 = 640;
+const THUMB: u32 = 480;
+/// The largest cover YouTube keeps of a video.
+const HI: u32 = 1280;
 const MAX_TEXTURES: usize = 160;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
-const ART_DIR: &str = "art-v8";
+const ART_DIR: &str = "art-v9";
 
 pub struct ArtCache {
     map: HashMap<String, Slot>,
@@ -52,7 +53,7 @@ impl ArtCache {
         let (jobs, job_rx) = channel::<Job>();
         let (done_tx, done) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7"] {
+        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
@@ -337,14 +338,14 @@ fn square_on(img: &image::RgbaImage, tile: image::Rgba<u8>, margin: f32) -> imag
     out
 }
 
-/// Disk cache first, then the network; the decoded, resized image is cached as PNG.
+/// Disk cache first, then the network; the decoded, resized image is cached.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR);
     let file = dir.join(format!("{hash:016x}.png"));
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
-    if let Ok(img) = image::open(&file) {
+    if let Some(img) = std::fs::read(&file).ok().and_then(|b| image::load_from_memory(&b).ok()) {
         let img = img.to_rgba8();
         // a station logo cached before it had to fill its tile (a tiny icon): look again, once
         if !t.is_radio() || fit_logo(&img).is_some() {
@@ -379,7 +380,18 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     // a stand-in (a site icon because the real logo didn't load) is not cached: retry next launch
     if keep {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = img.save(&file);
+        // large covers as JPEG, a tenth of the size; whichever it is, it is read by its content
+        let _ = if size > THUMB && !t.is_radio() {
+            let mut jpeg = Vec::new();
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92);
+            image::DynamicImage::from(img.clone())
+                .to_rgb8()
+                .write_with_encoder(encoder)
+                .map_err(std::io::Error::other)
+                .and_then(|_| std::fs::write(&file, jpeg))
+        } else {
+            img.save(&file).map_err(std::io::Error::other)
+        };
         if let Some(url) = logo_url(t) {
             let _ = std::fs::write(&url_file, url);
         }
@@ -405,10 +417,11 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
         return get(url).map(real);
     }
     match &t.source {
-        Source::YouTube(id) if size > THUMB => {
-            get(&format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg")).or_else(|| get(&format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))).map(real)
+        // not every video has the larger ones
+        Source::YouTube(id) => {
+            let names: &[&str] = if size > THUMB { &["maxresdefault", "sddefault", "hqdefault"] } else { &["sddefault", "hqdefault"] };
+            names.iter().find_map(|n| get(&format!("https://i.ytimg.com/vi/{id}/{n}.jpg"))).map(real)
         }
-        Source::YouTube(id) => get(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")).map(real),
         Source::Radio(stream) => station_logo(t, stream),
         Source::Local(p) => {
             let out = crate::sources::tool("ffmpeg")

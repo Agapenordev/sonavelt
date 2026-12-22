@@ -233,14 +233,22 @@ class PortTest {
         val rnd = java.util.Random(7)
         val rec = FloatArray(90 * FPS) { if (rnd.nextInt(6) == 0) rnd.nextFloat() else 0f }
         val intro = FloatArray(6 * FPS) { rnd.nextFloat() * 0.2f }
-        assertEquals(1.0 to 6 * FPS, bestFit(rec, intro + rec + FloatArray(30 * FPS), listOf(1.0)))
+        assertEquals(1.0 to 6 * FPS, bestFit(rec, intro + rec + FloatArray(30 * FPS), null))
         val slow = stretch(rec, 1.15)
-        val (ratio, lag) = bestFit(rec, intro + slow + FloatArray(30 * FPS), (-6..6).map { 1.15 * (1 + it * 0.004) })!!
-        assertEquals(1.15, ratio, 0.005)
+        val (ratio, lag) = bestFit(rec, intro + slow + FloatArray(30 * FPS), 1.17)!!
+        assertEquals(1.15, ratio, 0.0005)
         assertEquals(6 * FPS, lag)
         // another song doesn't line up anywhere
         val other = FloatArray(150 * FPS) { if (rnd.nextInt(6) == 0) rnd.nextFloat() else 0f }
-        assertNull(bestFit(rec, other, listOf(1.0)))
+        assertNull(bestFit(rec, other, null))
+        assertNull(bestFit(rec, other, 1.15))
+    }
+
+    @Test fun audioComesFromTheOriginalTrack() {
+        fun f(mime: String, rate: Int, more: String = "") = """{"mimeType":"$mime","averageBitrate":$rate,"url":"u$rate"$more}"""
+        val formats = listOf(f("video/mp4", 900), f("audio/webm", 130), f("audio/mp4", 128), f("audio/webm", 150, ""","isDrc":true"""), f("audio/webm", 160, ""","audioTrack":{"audioIsDefault":false}"""))
+        assertEquals("u130", bestAudio(org.json.JSONObject("""{"streamingData":{"adaptiveFormats":[${formats.joinToString(",")}]}}""")))
+        assertNull(bestAudio(org.json.JSONObject("""{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}""")))
     }
 
     @Test fun spotifyLinksGiveKindAndId() {

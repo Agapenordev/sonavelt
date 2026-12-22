@@ -20,7 +20,6 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
-import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeStreamLinkHandlerFactory
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
@@ -32,6 +31,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 
 const val UA = "sonavelt/0.1 (https://github.com/Agapenordev/sonavelt)"
 const val BROWSER_UA = "Mozilla/5.0 (Linux; Android 14) sonavelt/0.1"
@@ -164,19 +165,58 @@ object YouTube {
     fun fresh(id: String) = resolved[id]?.let { System.currentTimeMillis() - it.second < FRESH_MS } == true
     fun forget(id: String) { resolved.remove(id) }
 
+    /** Lookups under way: a tap and the warm-up before it share one. */
+    private val running = ConcurrentHashMap<String, FutureTask<String>>()
+
     /** The best audio-only stream as one plain HTTPS file: starts faster than DASH or HLS. */
     fun audioUrl(id: String): String {
         resolved[id]?.takeIf { System.currentTimeMillis() - it.second < FRESH_MS }?.let { return it.first }
+        val mine = FutureTask { (runCatching { quickUrl(id) }.getOrNull() ?: fullUrl(id)).also { resolved[id] = it to System.currentTimeMillis() } }
+        val task = running.putIfAbsent(id, mine) ?: mine.also { it.run(); running.remove(id) }
+        return try { task.get() } catch (e: ExecutionException) { throw e.cause ?: e }
+    }
+
+    /** One visitor id for all lookups: with a new one for each song, YouTube soon asks to confirm you're not a bot. */
+    @Volatile private var visitor: String? = null
+
+    private fun innertube(call: String, client: JSONObject, body: JSONObject = JSONObject()): JSONObject {
+        body.put("context", JSONObject().put("client", client))
+        val c = open("https://www.youtube.com/youtubei/v1/$call?prettyPrint=false", 8_000, mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA))
+        c.doOutput = true
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        // read to the end and left open, so the next song's lookup skips the handshake
+        return JSONObject(c.inputStream.use { it.bufferedReader().readText() })
+    }
+
+    /** Asked for at launch too, so the first song finds the id and an open connection. */
+    fun visitorId(): String = visitor ?: innertube("visitor_id", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20260101.00.00"))
+        .getJSONObject("responseContext").getString("visitorData").let { java.net.URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.also { visitor = it }
+
+    /** The address from YouTube's visionOS player, as on the desktop: one request, where the extractor makes four. Null
+     *  when it has none to give (a video for some countries only, or a new refusal): the extractor may know a way. */
+    private fun quickUrl(id: String): String? {
+        repeat(2) {
+            val v = visitorId()
+            val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", "1.02").put("deviceMake", "Apple").put("deviceModel", "RealityDevice17,1")
+                .put("osName", "visionOS").put("osVersion", "26.5.23O471").put("hl", "en").put("visitorData", v)
+            val answer = innertube("player", client, JSONObject().put("videoId", id).put("contentCheckOk", true).put("racyCheckOk", true))
+            bestAudio(answer)?.let { return it }
+            if (answer.optJSONObject("playabilityStatus")?.optString("status") != "LOGIN_REQUIRED") return null
+            visitor = null
+        }
+        return null
+    }
+
+    private fun fullUrl(id: String): String {
         val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
         val best = info.audioStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl }.maxByOrNull { it.averageBitrate }
             ?: throw java.io.IOException("No audio stream for this video")
-        resolved[id] = best.content to System.currentTimeMillis()
         return best.content
     }
 
     /** Headers the stream's YouTube client expects, or the download gets refused or slowed. */
     fun headersFor(url: String): Map<String, String> = if ("c=VISIONOS" in url) {
-        mapOf("User-Agent" to YoutubeParsingHelper.getVisionOsUserAgent(null))
+        mapOf("User-Agent" to VISION_UA)
     } else {
         mapOf("Origin" to "https://www.youtube.com", "Referer" to "https://www.youtube.com/")
     }
@@ -199,6 +239,16 @@ object YouTube {
             } finally { c.disconnect() }
         }
     }
+}
+
+private const val VISION_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+/** The best audio in a player answer: not a dubbed track, nor the copy with its loudness flattened. */
+fun bestAudio(player: JSONObject): String? {
+    val all = player.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
+    return (0 until all.length()).map { all.getJSONObject(it) }
+        .filter { it.optString("mimeType").startsWith("audio/") && it.has("url") && !it.optBoolean("isDrc") && it.optJSONObject("audioTrack")?.optBoolean("audioIsDefault") != false }
+        .maxByOrNull { it.optInt("averageBitrate", it.optInt("bitrate")) }?.getString("url")
 }
 
 // ---------- radio ----------
