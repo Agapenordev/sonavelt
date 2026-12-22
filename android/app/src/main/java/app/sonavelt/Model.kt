@@ -55,6 +55,8 @@ data class Settings(
     val skipOfftopic: Boolean = true,
     /** Playback speed for songs (pitch kept); stations always play at 1. */
     val speed: Float = 1f,
+    /** When the queue ends, go on with similar songs. */
+    val keepPlaying: Boolean = true,
 )
 
 /** Your name and picture (a small square JPEG in base64), the same on every device you sync. */

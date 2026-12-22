@@ -288,6 +288,7 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
         MenuItem(Ic.PLAY, "Play") { act(RowAct.Play(m.i)) }
         MenuItem(Ic.SKIP_FORWARD, "Play next") { act(RowAct.Next(m.i)) }
         MenuItem(Ic.PLUS, "Add to queue") { act(RowAct.Enqueue(m.i)) }
+        if (!t.isRadio) MenuItem(Ic.SPARKLE, "Play similar songs") { act(RowAct.Similar(m.i)) }
         MenuItem(Ic.HEART, if (app.lib.isFav(t)) "Remove from favorites" else "Add to favorites") { act(RowAct.Fav(m.i)) }
         MenuItem(Ic.PLAYLIST, "Add to playlist") { playlists = true }
         if (m.removable) MenuItem(Ic.X, "Remove") { act(RowAct.Remove(m.i)) }

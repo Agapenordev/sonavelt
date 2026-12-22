@@ -134,6 +134,9 @@ enum Msg {
     /// ffmpeg, yt-dlp or deno that couldn't be found.
     ToolsMissing(Vec<&'static str>),
     ToolsInstalled(Result<(), String>),
+    YtDlpRefreshed(Result<bool, String>),
+    /// Songs like the one playing, and the play they were looked up for.
+    Similar(u64, Vec<Track>),
     Local(Vec<Track>),
     YouTube(String, Result<Vec<Track>, String>),
     Radio(String, Result<Vec<Track>, String>),
@@ -264,6 +267,7 @@ enum RowAct {
     Download(usize),
     Next(usize),
     Enqueue(usize),
+    Similar(usize),
     AddTo(usize, String),
     Remove(usize),
     Hide(usize),
@@ -275,6 +279,18 @@ enum RowAct {
 struct DragTracks {
     tracks: Vec<Track>,
     from: Option<usize>,
+}
+
+/// Songs that follow the last one in the queue on their own.
+#[derive(Default)]
+struct Follow {
+    /// The play (`play_gen`) they were last looked up for.
+    asked: u64,
+    finding: bool,
+    /// The music ran out before they came: play the first one when it's here.
+    waiting: bool,
+    /// Keys of the ones added, which give way to what you pick yourself.
+    added: HashSet<String>,
 }
 
 struct App {
@@ -304,7 +320,9 @@ struct App {
     radio_since: f64,
     /// Why each station in Our picks is there, for the ones picked for you.
     radio_why: HashMap<String, String>,
+    follow: Follow,
     home_checked: Instant,
+    tools_checked: Instant,
     /// A sync brought songs the picks should follow: rebuild Home as soon as it isn't being built already.
     home_again: bool,
     /// No connection: only downloaded songs and your files play, the rest is greyed out.
@@ -590,7 +608,9 @@ impl App {
             backdrop: None,
             radio_since: 0.0,
             radio_why: HashMap::new(),
+            follow: Follow::default(),
             home_checked: Instant::now(),
+            tools_checked: Instant::now(),
             home_again: false,
             sync_asked: false,
             offline: false,
@@ -659,6 +679,7 @@ impl App {
         }
         app.avatar = avatar_texture(&app.ctx, &app.lib.profile.picture);
         app.spawn("tools", || Msg::ToolsMissing(tools::missing()));
+        app.spawn("yt-dlp", || Msg::YtDlpRefreshed(tools::refresh_ytdlp()));
         app.check_update(true);
         if app.home.stale() {
             app.refresh_home();
@@ -768,6 +789,7 @@ impl App {
         };
         self.queue = list;
         self.qpos = i;
+        self.follow.added.clear();
         if self.shuffle.is_some() {
             // the chosen song first, then everything else in a random order
             self.shuffle = Some(self.queue.clone());
@@ -805,10 +827,47 @@ impl App {
             self.queue = vec![t];
             self.qpos = 0;
         } else {
+            // the songs that were to follow belong to the one you're leaving
+            let tail = self.queue.split_off((self.qpos + 1).min(self.queue.len()));
+            let (gone, kept): (Vec<_>, Vec<_>) = tail.into_iter().partition(|t| self.follow.added.contains(&t.key()));
+            self.queue.extend(kept);
+            if let Some(order) = &mut self.shuffle {
+                order.retain(|t| !gone.contains(t));
+            }
+            self.follow.added.remove(&t.key());
             self.qpos = (self.qpos + 1).min(self.queue.len());
             self.queue.insert(self.qpos, t);
         }
         self.start();
+    }
+
+    /// Look up songs like the one playing, to go on with when the queue ends.
+    fn find_similar(&mut self) {
+        let Some(t) = self.current.clone().filter(|t| !t.is_radio()) else { return };
+        let generation = self.play_gen;
+        (self.follow.asked, self.follow.finding) = (generation, true);
+        self.spawn("similar", move || Msg::Similar(generation, recommend::similar(&t)));
+    }
+
+    /// Start from one song and go on with songs like it, in place of the queue.
+    fn play_similar(&mut self, t: Track) {
+        if self.offline {
+            return self.toast("Finding similar songs needs a connection");
+        }
+        if self.current.as_ref().is_some_and(|c| c.source == t.source)
+            && let Ok(e) = self.engine.as_ref()
+            && e.active()
+        {
+            e.set_paused(false);
+            self.shuffle = self.shuffle.take().map(|_| vec![t.clone()]);
+            self.queue = vec![t];
+            self.qpos = 0;
+            self.follow.added.clear();
+        } else {
+            self.play_list(vec![t], 0);
+        }
+        self.toast("Finding similar songs");
+        self.find_similar();
     }
 
     fn start(&mut self) {
@@ -826,6 +885,7 @@ impl App {
             self.remember_position();
         }
         self.play_gen += 1;
+        (self.follow.finding, self.follow.waiting) = (false, false);
         self.seek_hover = None;
         self.lyric_line = None;
         self.buffering = false;
@@ -950,9 +1010,20 @@ impl App {
         } else if self.repeat == Repeat::All && !self.queue.is_empty() {
             self.qpos = 0;
             self.start();
-        } else if let Ok(e) = &mut self.engine {
-            e.stop();
+        } else {
+            if !auto && !self.follow.finding && self.keeps_playing() {
+                self.find_similar();
+            }
+            self.follow.waiting = self.follow.finding;
+            if let Ok(e) = &mut self.engine {
+                e.stop();
+            }
         }
+    }
+
+    /// Whether similar songs are to follow the last one in the queue.
+    fn keeps_playing(&self) -> bool {
+        self.lib.settings.keep_playing && !self.offline && self.repeat == Repeat::Off && self.current.as_ref().is_some_and(|t| !t.is_radio())
     }
 
     fn prev(&mut self) {
@@ -975,8 +1046,10 @@ impl App {
         };
         // a song that was ending starts over next time instead of finishing at once
         self.lib.resume = if e.duration().is_some_and(|d| at > d - 5.0) { 0.0 } else { at };
-        self.lib.queue = self.queue.iter().take(200).cloned().collect();
-        self.lib.qpos = self.qpos.min(self.lib.queue.len().saturating_sub(1));
+        // a queue that keeps going grows long: keep the part around the song you're at
+        let from = self.qpos.saturating_sub(100);
+        self.lib.queue = self.queue.iter().skip(from).take(200).cloned().collect();
+        self.lib.qpos = (self.qpos - from).min(self.lib.queue.len().saturating_sub(1));
         self.remember_position();
         self.lib.save();
     }
@@ -1095,7 +1168,7 @@ impl App {
 
     /// Waiting for the first audio: a download, a stream starting up, a radio connecting.
     fn loading(&self) -> bool {
-        self.buffering || (self.playing() && self.engine.as_ref().is_ok_and(|e| e.elapsed_audio() < 0.05))
+        self.buffering || self.follow.waiting || (self.playing() && self.engine.as_ref().is_ok_and(|e| e.elapsed_audio() < 0.05))
     }
 
     fn playing(&self) -> bool {
@@ -1283,12 +1356,17 @@ impl App {
             RowAct::Next(i) => {
                 let at = if self.current.is_some() { (self.qpos + 1).min(self.queue.len()) } else { 0 };
                 self.queue.insert(at, list[i].clone());
+                self.follow.added.remove(&list[i].key());
                 self.toast(format!("Playing next: {}", list[i].title));
             }
             RowAct::Enqueue(i) => {
-                self.queue.push(list[i].clone());
+                let next = (self.qpos + 1).min(self.queue.len());
+                let at = self.queue[next..].iter().position(|t| self.follow.added.contains(&t.key())).map_or(self.queue.len(), |n| next + n);
+                self.queue.insert(at, list[i].clone());
+                self.follow.added.remove(&list[i].key());
                 self.toast(format!("Added to queue: {}", list[i].title));
             }
+            RowAct::Similar(i) => self.play_similar(list[i].clone()),
             RowAct::AddTo(i, name) => {
                 self.lib.playlists.entry(name.clone()).or_default().push(list[i].clone());
                 self.lib.save();
@@ -1513,6 +1591,40 @@ impl App {
                 Msg::ToolsMissing(m) => {
                     self.busy.remove("tools");
                     self.tools_missing = m;
+                }
+                Msg::YtDlpRefreshed(r) => {
+                    self.busy.remove("yt-dlp");
+                    match r {
+                        // addresses the old one couldn't find are worth another try
+                        Ok(true) => self.warm.retain(|_, (url, _)| !url.failed()),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("sonavelt: yt-dlp wasn't checked for a newer version: {e}"),
+                    }
+                }
+                Msg::Similar(generation, mix) => {
+                    self.busy.remove("similar");
+                    if generation != self.play_gen {
+                        continue; // you've moved on
+                    }
+                    self.follow.finding = false;
+                    let songs = recommend::follow_ups(mix, &self.lib, &self.queue);
+                    let waiting = std::mem::take(&mut self.follow.waiting);
+                    if songs.is_empty() {
+                        if waiting {
+                            self.toast("No similar songs found");
+                        }
+                        continue;
+                    }
+                    self.follow.added.extend(songs.iter().map(Track::key));
+                    if let Some(order) = &mut self.shuffle {
+                        order.extend(songs.iter().cloned());
+                    }
+                    self.warm_up(songs.first());
+                    self.queue.extend(songs);
+                    if waiting {
+                        self.qpos += 1;
+                        self.start();
+                    }
                 }
                 Msg::ToolsInstalled(r) => {
                     self.busy.remove("tools");
@@ -1917,6 +2029,14 @@ impl App {
             if self.home.stale() {
                 self.refresh_home();
             }
+        }
+        // it only asks once a day; an app left open for weeks gets there too
+        if self.tools_checked.elapsed() >= Duration::from_secs(3600) {
+            self.tools_checked = Instant::now();
+            self.spawn("yt-dlp", || Msg::YtDlpRefreshed(tools::refresh_ytdlp()));
+        }
+        if elapsed >= 1.0 && self.follow.asked != self.play_gen && self.qpos + 1 >= self.queue.len() && self.playing() && self.keeps_playing() {
+            self.find_similar();
         }
         // Give the clicked song the network first, then resolve the next one while it plays.
         if elapsed >= 1.0
@@ -3648,9 +3768,18 @@ impl App {
                 ui.add_space(16.0);
             }
             let next = self.qpos + 1..self.queue.len();
-            ui.label(RichText::new(if next.is_empty() { "Nothing next. Right-click a song to add it" } else { "Next up" }).size(12.0).color(MUTED));
-            ui.add_space(6.0);
+            let similar = next.clone().find(|i| self.follow.added.contains(&self.queue[*i].key()));
+            if similar != Some(self.qpos + 1) {
+                let empty = if self.follow.finding { "Finding similar songs" } else { "Nothing next. Right-click a song to add it" };
+                ui.label(RichText::new(if next.is_empty() { empty } else { "Next up" }).size(12.0).color(MUTED));
+                ui.add_space(6.0);
+            }
             for i in next {
+                if similar == Some(i) {
+                    ui.add_space(if i > self.qpos + 1 { 16.0 } else { 0.0 });
+                    ui.label(RichText::new("Similar songs").size(12.0).color(MUTED));
+                    ui.add_space(6.0);
+                }
                 let t = self.queue[i].clone();
                 let resp = queue_row(ui, &mut self.art, &t, None);
                 resp.dnd_set_drag_payload(i);
@@ -3672,6 +3801,7 @@ impl App {
         });
         if let Some((from, to)) = moved {
             let t = self.queue.remove(from);
+            self.follow.added.remove(&t.key()); // placed by you now
             self.queue.insert(to, t);
         } else if let Some(i) = remove {
             self.queue.remove(i);
@@ -4344,6 +4474,9 @@ fn context_menu(resp: &egui::Response, i: usize, t: &Track, fav: bool, c: &RowCt
         }
         if ui.button(format!("{}  Add to queue", icon::PLUS)).clicked() {
             *act = Some(RowAct::Enqueue(i));
+        }
+        if !t.is_radio() && ui.button(format!("{}  Play similar songs", icon::SPARKLE)).clicked() {
+            *act = Some(RowAct::Similar(i));
         }
         if ui.button(format!("{}  {}", icon::HEART, if fav { "Remove from favorites" } else { "Add to favorites" })).clicked() {
             *act = Some(RowAct::Fav(i));
@@ -6207,6 +6340,7 @@ impl App {
                                     }
                                 });
                                 group(ui, "Listening", |ui| {
+                                    row(ui, "Keep playing", "When the queue ends, similar songs follow", |ui| toggle(ui, &mut s.keep_playing));
                                     row(
                                         ui,
                                         "Skip non-music parts",

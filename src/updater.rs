@@ -94,7 +94,7 @@ pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
 
 /// Swap the downloaded file in. A rename is atomic: the old file stays intact until the new one is complete.
 #[cfg(not(windows))]
-fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
+pub(crate) fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
     std::fs::rename(tmp, exe).map_err(|e| {
         let _ = std::fs::remove_file(tmp);
         format!("Couldn't replace the app (is its folder writable?): {e}")
@@ -103,7 +103,7 @@ fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
 
 /// Windows won't replace a running .exe, but it will rename it: move it aside, then swap in.
 #[cfg(windows)]
-fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
+pub(crate) fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
     let old = exe.with_extension("old");
     let _ = std::fs::remove_file(&old); // left over from the previous update
     std::fs::rename(exe, &old).map_err(|e| {

@@ -37,7 +37,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General |
 | `src/empty.rs` | Empty places: the small scene, words and next-step buttons a page shows before there is anything on it |
-| `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`) |
+| `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
 | `src/sync.rs` | Sync between devices: the library as timestamped sets, diff and merge, the sync cycle, the key and relays (saved to `~/.config/sonavelt/sync.json`, never in the library or backups) and the pairing link |
 | `src/relay.rs` | Nostr for sync: the key, sealing docs (gzip, NIP-44 to our own key, hashed `d` tags, kind 30078), and fetching and publishing on the relays over websockets |
@@ -49,7 +49,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/tray.rs` | Tray: StatusNotifierItem (ksni) on Linux, tray-icon on its own message thread on Windows; `TrayCmd` is also the command channel for MPRIS |
 | `src/mpris.rs` | MPRIS media controls over D-Bus (zbus, Linux only): media keys, lock screen, desktop widgets |
 | `src/discord.rs` | Discord Rich Presence over Discord's local IPC socket (any client: Discord, Vesktop, Flatpak/Snap), off unless enabled in Settings |
-| `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request |
+| `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request; the downloaded yt-dlp is kept current once a day |
 | `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
 | `packaging/appimage.sh` | Packs the release build into the AppImage; the Release workflow runs it |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |

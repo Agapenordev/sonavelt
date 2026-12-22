@@ -432,4 +432,16 @@ class PortTest {
         assertSame(picks, picks.orKeep(offline))
         assertSame(offline, offline.orKeep(Home()))
     }
+
+    @Test fun whatFollowsTheQueueIsNewAndMixed() {
+        fun t(title: String, secs: Double = 200.0) = yt(title, title.substringBefore(" - "), secs)
+        val lib = Library()
+        lib.recent += t("Artist - Heard")
+        lib.feedback.hiddenArtists += "nope"
+        val mix = listOf(
+            t("Artist - Playing (Official Video)"), t("Artist - Heard [Lyrics]"), t("Nope - Song"), t("Other - Two hours of rain", 7200.0),
+            t("Artist - One"), t("Artist - One (Audio)"), t("Artist - Two"), t("Artist - Three"), t("Artist - Four"), t("Other - Five"),
+        )
+        assertEquals(listOf("Artist - One", "Artist - Two", "Artist - Three", "Other - Five"), followUps(mix, lib, listOf(t("Artist - Playing"))).map { it.title })
+    }
 }

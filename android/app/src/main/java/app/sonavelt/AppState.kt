@@ -162,6 +162,7 @@ sealed interface RowAct {
     data class Fav(val i: Int) : RowAct
     data class Next(val i: Int) : RowAct
     data class Enqueue(val i: Int) : RowAct
+    data class Similar(val i: Int) : RowAct
     data class AddTo(val i: Int, val name: String) : RowAct
     data class Remove(val i: Int) : RowAct
     data class Hide(val i: Int) : RowAct
@@ -242,6 +243,14 @@ class AppState(val ctx: Context) {
     var buffering by mutableStateOf(false)
     /** Shuffle: play the list in random order. Only the list itself, nothing mixed in. */
     var shuffle by mutableStateOf(false)
+    /** Songs that followed the last one on their own, by key: they give way to what you pick yourself. */
+    var added by mutableStateOf(emptySet<String>()); private set
+    var finding by mutableStateOf(false); private set
+    /** The music ran out before the similar songs came: play the first one when it's here. */
+    private var waiting by mutableStateOf(false)
+    /** Counts what was played, to ask for similar songs once per play. */
+    private var plays = 0
+    private var asked = 0
     var repeat by mutableStateOf(Repeat.Off)
     /** Looked-up lyrics by track key; null: none found. */
     val lyrics = mutableStateMapOf<String, Lyrics?>()
@@ -715,7 +724,45 @@ class AppState(val ctx: Context) {
 
     // ---------- playback ----------
 
+    /** Whether similar songs are to follow the last one in the queue. */
+    private fun keepsPlaying() = raw.settings.keepPlaying && repeat == Repeat.Off && current?.isRadio == false
+
+    /** Look up songs like the one playing, to go on with when the queue ends. */
+    private fun findSimilar() {
+        val t = current?.takeIf { !it.isRadio } ?: return
+        val play = plays
+        asked = play
+        finding = true
+        task("similar") {
+            val mix = io { similar(t) }.getOrDefault(emptyList())
+            if (play != plays) return@task // you've moved on
+            finding = false
+            val songs = followUps(mix, raw, queue)
+            val go = waiting
+            waiting = false
+            if (songs.isEmpty()) { if (go) toast("No similar songs found"); return@task }
+            added = added + songs.map { it.key }
+            songs.forEach { registry[it.key] = it }
+            player.addMediaItems(songs.map(::mediaItem))
+            if (go) { player.seekToNextMediaItem(); start() } else warmUp(songs.take(1))
+        }
+    }
+
+    /** Start from one song and go on with songs like it, in place of the queue. */
+    fun playSimilar(t: Track) {
+        val i = player.currentMediaItemIndex
+        if (current?.src == t.src && (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)) {
+            player.removeMediaItems(i + 1, player.mediaItemCount)
+            player.removeMediaItems(0, i)
+            added = emptySet()
+            player.play()
+        } else playList(listOf(t), 0)
+        toast("Finding similar songs")
+        findSimilar()
+    }
+
     private fun setQueue(list: List<Track>, i: Int, startMs: Long = 0) {
+        added = emptySet()
         list.forEach { registry[it.key] = it }
         player.setMediaItems(list.map(::mediaItem), i, startMs)
     }
@@ -741,6 +788,9 @@ class AppState(val ctx: Context) {
         if (current == null || player.mediaItemCount == 0) {
             setQueue(listOf(t), 0)
         } else {
+            // the songs that were to follow belong to the one you're leaving
+            queue.withIndex().filter { (i, q) -> i > player.currentMediaItemIndex && q.key in added }.reversed().forEach { player.removeMediaItem(it.index) }
+            added = added - t.key
             registry[t.key] = t
             val at = (player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount)
             player.addMediaItem(at, mediaItem(t))
@@ -784,6 +834,7 @@ class AppState(val ctx: Context) {
     }
 
     fun togglePlay() {
+        waiting = false
         when {
             player.mediaItemCount == 0 -> current?.let { playNow(it) }
             player.isPlaying -> player.pause()
@@ -796,7 +847,10 @@ class AppState(val ctx: Context) {
     }
 
     fun next() {
-        if (player.hasNextMediaItem()) player.seekToNextMediaItem() else player.pause()
+        if (player.hasNextMediaItem()) return player.seekToNextMediaItem()
+        if (!finding && keepsPlaying()) findSimilar()
+        waiting = finding
+        player.pause()
     }
 
     fun prev() = player.seekToPrevious()
@@ -809,7 +863,7 @@ class AppState(val ctx: Context) {
     fun duration(): Double? = player.duration.takeIf { it > 0 && current?.isRadio == false }?.div(1000.0) ?: current?.duration
 
     /** Waiting for the first audio: a lookup, a stream starting up, a station connecting. */
-    fun loading() = buffering && player.playWhenReady
+    fun loading() = waiting || buffering && player.playWhenReady
 
     fun toggleShuffle() {
         shuffle = !shuffle
@@ -860,15 +914,19 @@ class AppState(val ctx: Context) {
             is RowAct.Next -> {
                 val t = list[act.i]
                 registry[t.key] = t
+                added = added - t.key
                 player.addMediaItem(if (current != null) (player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount) else 0, mediaItem(t))
                 toast("Playing next: ${t.title}")
             }
             is RowAct.Enqueue -> {
                 val t = list[act.i]
                 registry[t.key] = t
-                player.addMediaItem(mediaItem(t))
+                val at = queue.withIndex().firstOrNull { (i, q) -> i > qpos && q.key in added }?.index ?: player.mediaItemCount
+                added = added - t.key
+                player.addMediaItem(at, mediaItem(t))
                 toast("Added to queue: ${t.title}")
             }
+            is RowAct.Similar -> playSimilar(list[act.i])
             is RowAct.AddTo -> {
                 raw.playlists.getOrPut(act.name) { mutableListOf() }.add(list[act.i])
                 changed()
@@ -969,7 +1027,11 @@ class AppState(val ctx: Context) {
         toast("Saved $title to your playlists")
     }
 
-    fun moveQueue(from: Int, to: Int) { if (from != to) player.moveMediaItem(from, to) }
+    fun moveQueue(from: Int, to: Int) {
+        if (from == to) return
+        queue.getOrNull(from)?.let { added = added - it.key } // placed by you now
+        player.moveMediaItem(from, to)
+    }
 
     fun addToPlaylist(name: String, t: Track) {
         raw.playlists.getOrPut(name) { mutableListOf() }.add(t)
@@ -1208,6 +1270,7 @@ class AppState(val ctx: Context) {
         lastPos = position()
         if (++saveClock % 15 == 0) saveNow()
         syncTick()
+        if (asked != plays && lastPos >= 1 && player.isPlaying && !player.hasNextMediaItem() && keepsPlaying()) findSimilar()
         // Home has no reload button: while the app is on screen it brings new picks itself
         if (open && "home" !in busy && (homeAgain || home.due() && nowSecs() - homeTried >= 300)) { homeAgain = false; refreshHome() }
     }
@@ -1246,6 +1309,9 @@ class AppState(val ctx: Context) {
     private inner class Listener : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
             val before = current
+            plays++
+            finding = false
+            waiting = false
             // skipping ahead in the first 30 seconds says you didn't want it
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && before != null && !private && !before.isRadio && playing && lastPos < 30 &&
                 queue.indexOfFirst { it.src == before.src } < player.currentMediaItemIndex
@@ -1279,6 +1345,7 @@ class AppState(val ctx: Context) {
 
         override fun onPlaybackStateChanged(state: Int) {
             buffering = state == Player.STATE_BUFFERING
+            if (state == Player.STATE_ENDED && finding) waiting = true
         }
 
         override fun onMetadata(metadata: Metadata) {

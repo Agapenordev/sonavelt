@@ -10,13 +10,14 @@ Sonavelt connects to these services:
 
 | Service | When | What it receives |
 |---|---|---|
-| YouTube (directly and through yt-dlp) | You search, stream or download a song, Home finds picks, a playlist suggests songs, or the desktop player prepares a likely next song | Search terms and video IDs, including songs at the top of a list, next in the queue or under the pointer |
+| YouTube (directly and through yt-dlp) | You search, stream or download a song, Home finds picks, a playlist suggests songs, similar songs follow the last one in the queue (*Keep playing* in Settings), or the desktop player prepares a likely next song | Search terms and video IDs, including the title and artist of your own files when songs like them are looked up, and songs at the top of a list, next in the queue or under the pointer |
 | [radio-browser.info](https://www.radio-browser.info) | You open Radio or search stations | Genre or station names you search for |
 | Radio stations | You play a station; station logos are looked up | The usual request to play the stream or load the station's website |
 | [LRCLIB](https://lrclib.net) | A song starts playing | The song's title and artist, to find its lyrics |
 | [SponsorBlock](https://sponsor.ajay.app) | A YouTube song starts playing, unless *Skip non-music parts* is off | The first 4 characters of a hash of the video's ID, shared by many videos, so it can't tell which one plays |
 | Nostr relays you sync through | Sync is on (it's off unless you turn it on in your profile) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
 | [GitHub](https://github.com/Agapenordev/sonavelt/releases) | At start, to check for a new version; when you install one | Only the request for the latest release |
+| [GitHub (yt-dlp)](https://github.com/yt-dlp/yt-dlp/releases) | Once a day on desktop, if Sonavelt downloaded yt-dlp for you, to keep it current | Only the request for the latest release |
 
 To know whether it is offline, the desktop player opens a connection to `www.youtube.com` every
 30 seconds and closes it without sending anything.

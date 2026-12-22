@@ -368,7 +368,7 @@ suspend fun buildHome(taste: Taste, cache: File): Home = withContext(Dispatchers
                         val family = interest.title.lowercase()
                         seeds += stationSeeds(interest).map { Triple(it, 0.8, "Because your $family stations played ${short(it)}") }
                     }
-                    val mixList = seeds.map { (t, w, why) -> async { Triple(w, why, mixFor(t)) } }.awaitAll()
+                    val mixList = seeds.map { (t, w, why) -> async { Triple(w, why, mixFor(t, MIX_LEN)) } }.awaitAll()
                     // a radio of each of your top songs: its own mix, cleaned like every pick
                     val radios = interest.seeds.take(3).zip(mixList).mapNotNull { (seed, mix) ->
                         val tracks = rank(listOf(Triple(1.0, "", mix.third)), taste).map { it.first }
@@ -416,7 +416,21 @@ private suspend fun stationSeeds(interest: Interest): List<Track> = coroutineSco
 }
 
 /** A seed's mix; songs from your files are looked up on YouTube first. */
-private fun mixFor(seed: Track): List<Track> = runCatching {
+private fun mixFor(seed: Track, n: Int): List<Track> = runCatching {
     val id = if (seed.isYouTube) seed.ref else YouTube.search("${seed.artist} ${seed.title}", 1).firstOrNull()?.ref
-    id?.let { YouTube.mix(it, MIX_LEN) }.orEmpty()
+    id?.let { YouTube.mix(it, n) }.orEmpty()
 }.getOrDefault(emptyList())
+
+/** Songs like this one, for the queue to go on with. */
+fun similar(seed: Track): List<Track> =
+    mixFor(seed, 40).ifEmpty { if (who(seed).isEmpty()) emptyList() else YouTube.search("${who(seed)} official audio", 20) }
+
+/** What to add to the queue from a mix: songs you haven't just heard, aren't about to hear and
+ *  haven't said no to, from more than a couple of artists. */
+fun followUps(mix: List<Track>, lib: Library, queue: List<Track>): List<Track> {
+    val seen = (queue + lib.recent.take(30)).mapTo(mutableSetOf(), ::song)
+    val by = mutableMapOf<String, Int>()
+    return mix.filter { songLength(it) && music(it) && !lib.dismissed(it) && seen.add(song(it)) }
+        .filter { by.merge(who(it), 1, Int::plus)!! <= 3 }
+        .take(20)
+}

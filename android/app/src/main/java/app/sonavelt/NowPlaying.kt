@@ -273,6 +273,7 @@ private fun MoreSheet(app: AppState, t: Track, lyrics: (() -> Unit)?, close: () 
             }
         }
         MenuItem(Ic.QUEUE, "Queue") { close(); app.go(View.Queue) }
+        if (!t.isRadio) MenuItem(Ic.SPARKLE, "Play similar songs") { close(); app.playSimilar(t) }
         MenuItem(Ic.EYE_SLASH, if (app.private) "End private session" else "Private session") { close(); app.togglePrivate() }
     }
 }

@@ -567,7 +567,7 @@ pub fn build(taste: Taste) -> Home {
                         s.spawn(move || Shelf {
                             title: format!("{} radio", radio_name(seed)),
                             subtitle: format!("Songs like {}", radio_name(seed)),
-                            tracks: mix_for(seed).into_iter().filter(|t| ok(t) && t.key() != seed.key()).collect(),
+                            tracks: mix_for(seed, MIX_LEN).into_iter().filter(|t| ok(t) && t.key() != seed.key()).collect(),
                         })
                     })
                     .collect();
@@ -602,7 +602,7 @@ pub fn build(taste: Taste) -> Home {
                             }));
                         }
                         // Each extraction starts yt-dlp. Keep slots free for playback and searches.
-                        let mixes: Vec<_> = seeds.into_iter().map(|(t, w, why)| (w, why, mix_for(&t))).collect();
+                        let mixes: Vec<_> = seeds.into_iter().map(|(t, w, why)| (w, why, mix_for(&t, MIX_LEN))).collect();
                         // a radio of each of your top songs: its own mix, cleaned like every pick
                         let radios = interest
                             .seeds
@@ -686,7 +686,7 @@ fn station_seeds(interest: &Interest) -> Vec<Track> {
 }
 
 /// A seed's mix; songs from your files are looked up on YouTube first.
-fn mix_for(seed: &Track) -> Vec<Track> {
+fn mix_for(seed: &Track, n: usize) -> Vec<Track> {
     let id = match &seed.source {
         Source::YouTube(id) => Some(id.clone()),
         _ => sources::youtube_search(&format!("{} {}", seed.artist, seed.title), 1).ok().and_then(|r| match r.first().map(|t| &t.source) {
@@ -694,11 +694,32 @@ fn mix_for(seed: &Track) -> Vec<Track> {
             _ => None,
         }),
     };
-    let mix = id.and_then(|id| sources::youtube_mix(&id, MIX_LEN).ok()).unwrap_or_default();
+    let mix = id.and_then(|id| sources::youtube_mix(&id, n).ok()).unwrap_or_default();
     if !mix.is_empty() || who(seed).is_empty() {
         return mix;
     }
-    sources::youtube_search(&format!("{} official audio", who(seed)), MIX_LEN).unwrap_or_default()
+    sources::youtube_search(&format!("{} official audio", who(seed)), n).unwrap_or_default()
+}
+
+/// Songs like this one, for the queue to go on with.
+pub fn similar(seed: &Track) -> Vec<Track> {
+    mix_for(seed, 40)
+}
+
+/// What to add to the queue from a mix: songs you haven't just heard, aren't about to hear and
+/// haven't said no to, from more than a couple of artists.
+pub fn follow_ups(mix: Vec<Track>, lib: &Library, queue: &[Track]) -> Vec<Track> {
+    let mut seen: HashSet<String> = queue.iter().chain(lib.recent.iter().take(30)).map(song).collect();
+    let mut by: HashMap<String, usize> = HashMap::new();
+    mix.into_iter()
+        .filter(|t| song_length(t) && music(t) && !lib.dismissed(t) && seen.insert(song(t)))
+        .filter(|t| {
+            let n = by.entry(who(t)).or_default();
+            *n += 1;
+            *n <= 3
+        })
+        .take(20)
+        .collect()
 }
 
 #[cfg(test)]
@@ -726,6 +747,29 @@ mod tests {
 
     fn radio(name: &str, tags: &str) -> Track {
         Track { title: name.into(), artist: format!("DE · {tags}"), source: Source::Radio(format!("http://{name}")), duration: None, art: None, album: None }
+    }
+
+    #[test]
+    fn what_follows_the_queue_is_new_and_mixed() {
+        let mut lib = Library::default();
+        lib.recent.push(yt("Artist - Heard", "", 200.0));
+        lib.feedback.hidden_artists.push("nope".into());
+        let queue = [yt("Artist - Playing", "", 200.0)];
+        let mix = [
+            ("Artist - Playing (Official Video)", 200.0),
+            ("Artist - Heard [Lyrics]", 200.0),
+            ("Nope - Song", 200.0),
+            ("Other - Two hours of rain", 7200.0),
+            ("Artist - One", 200.0),
+            ("Artist - One (Audio)", 200.0),
+            ("Artist - Two", 200.0),
+            ("Artist - Three", 200.0),
+            ("Artist - Four", 200.0),
+            ("Other - Five", 200.0),
+        ];
+        let mix = mix.iter().map(|(t, secs)| yt(t, t.split(" - ").next().unwrap(), *secs)).collect();
+        let got: Vec<String> = follow_ups(mix, &lib, &queue).into_iter().map(|t| t.title).collect();
+        assert_eq!(got, ["Artist - One", "Artist - Two", "Artist - Three", "Other - Five"]);
     }
 
     fn song_seeds(lib: &Library) -> Vec<String> {

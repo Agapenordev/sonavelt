@@ -392,6 +392,8 @@ pub struct Settings {
     pub shortcuts: Shortcuts,
     /// Minutes between new sets of songs suggested under a playlist; 0 keeps the first set.
     pub suggest_every: f32,
+    /// When the queue ends, go on with similar songs.
+    pub keep_playing: bool,
 }
 
 impl Settings {
@@ -443,6 +445,7 @@ impl Default for Settings {
             crossfade: 0.0,
             shortcuts: Shortcuts::default(),
             suggest_every: 15.0,
+            keep_playing: true,
         }
     }
 }

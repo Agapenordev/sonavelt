@@ -70,6 +70,7 @@ Sonavelt adds itself to your app launcher on first run. Keep the binary where yo
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
+- **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
 - **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
 - **Sync your devices.** Click your picture at the top right, turn on sync and choose **Add a device**. On your phone, tap your picture, then **Scan code**, or paste the private link. Your profile, favorites, playlists, recently played songs and recommendation feedback sync through encrypted Nostr messages.
 - **Make it yours.** The player takes its colors from the cover. Adjust the background, choose an equalizer preset or turn on a private session to keep plays out of your history.

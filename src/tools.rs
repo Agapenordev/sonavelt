@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::Duration;
 
 pub const NEEDED: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
 
@@ -138,6 +139,8 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
 
     let target = dir.join(exe(name));
     let unpacked = match pack {
+        // runnable before it takes the old one's place, which a song may be starting with right now
+        Pack::Bare if target.exists() => runnable(&part).and_then(|_| crate::updater::replace(&part, &target)),
         Pack::Bare => std::fs::rename(&part, &target).map_err(|e| e.to_string()),
         Pack::Zip(inside) => {
             let bytes = unzip_one(&part, inside)?;
@@ -159,13 +162,50 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
     };
     let _ = std::fs::remove_file(&part);
     unpacked?;
+    runnable(&target)?;
+    progress.store(1000, Relaxed);
+    Ok(())
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn runnable(file: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
-    progress.store(1000, Relaxed);
     Ok(())
+}
+
+const REFRESH: Duration = Duration::from_secs(24 * 3600);
+
+/// YouTube changes and an old yt-dlp stops working, so the copy Sonavelt downloaded is replaced when a
+/// newer one is out. One installed any other way is left to its package manager. True when it changed.
+pub fn refresh_ytdlp() -> Result<bool, String> {
+    let (ours, checked) = (bin_dir().join(exe("yt-dlp")), bin_dir().join("yt-dlp.checked"));
+    let age = std::fs::metadata(&checked).and_then(|m| m.modified()).ok().map(|t| t.elapsed().unwrap_or(REFRESH));
+    if !ours.is_file() || age.is_some_and(|a| a < REFRESH) {
+        return Ok(false);
+    }
+    let (url, sums, _) = source("yt-dlp").ok_or("No download of yt-dlp for this computer")?;
+    let list = ureq::get(sums).set("User-Agent", "sonavelt").call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
+    let newest = expected_hash(&list, url.rsplit('/').next().unwrap_or(url)).ok_or("No checksum published for yt-dlp")?;
+    let old = file_hash(&ours).map_err(|e| e.to_string())? != newest;
+    if old {
+        install("yt-dlp", &AtomicU32::new(0))?;
+    }
+    std::fs::write(&checked, "").map_err(|e| e.to_string())?;
+    Ok(old)
+}
+
+fn file_hash(path: &Path) -> std::io::Result<String> {
+    let (mut f, mut hash, mut buf) = (std::fs::File::open(path)?, Sha256::new(), vec![0u8; 1 << 16]);
+    loop {
+        match f.read(&mut buf)? {
+            0 => return Ok(hash.hex()),
+            n => hash.update(&buf[..n]),
+        }
+    }
 }
 
 /// One file out of a zip: found through the central directory (local headers may leave sizes out),
@@ -369,6 +409,26 @@ mod tests {
             let out = std::process::Command::new(&path).arg(if name == "ffmpeg" { "-version" } else { "--version" }).output().unwrap();
             assert!(out.status.success(), "{name} doesn't run");
         }
+    }
+
+    // Downloads yt-dlp into Sonavelt's folder: only with a scratch one,
+    // `XDG_DATA_HOME=$(mktemp -d) cargo test -- --ignored replaces_an_old_ytdlp`
+    #[test]
+    #[ignore]
+    fn replaces_an_old_ytdlp() {
+        let ours = bin_dir().join(exe("yt-dlp"));
+        if ours.exists() {
+            return; // a real copy: not ours to break
+        }
+        assert_eq!(refresh_ytdlp(), Ok(false), "nothing to refresh when Sonavelt didn't download it");
+        std::fs::create_dir_all(bin_dir()).unwrap();
+        std::fs::write(&ours, "an old one").unwrap();
+        assert_eq!(refresh_ytdlp(), Ok(true));
+        assert!(std::process::Command::new(&ours).arg("--version").output().unwrap().status.success());
+        assert_eq!(refresh_ytdlp(), Ok(false), "looked at a moment ago");
+        std::fs::remove_file(bin_dir().join("yt-dlp.checked")).unwrap();
+        assert_eq!(refresh_ytdlp(), Ok(false), "already the newest");
+        let _ = std::fs::remove_file(ours);
     }
 
     #[test]

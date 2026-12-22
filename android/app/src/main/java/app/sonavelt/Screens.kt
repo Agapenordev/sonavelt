@@ -500,7 +500,12 @@ fun ListPage(app: AppState, view: View) {
         }
         View.Queue -> Page {
             item {
-                Header("Queue", count(app.queue.size, "song") + if (app.shuffle) " · shuffle on" else "")
+                val follow = when {
+                    app.finding -> " · finding similar songs"
+                    app.queue.drop(app.qpos + 1).any { it.key in app.added } -> " · similar songs follow"
+                    else -> ""
+                }
+                Header("Queue", count(app.queue.size, "song") + (if (app.shuffle) " · shuffle on" else "") + follow)
                 if (app.queue.size > 1) T("Hold a song for its options, or drag it to move it", 13, MUTED, modifier = Modifier.padding(bottom = 12.dp))
             if (app.queue.size > app.qpos + 1) Box(Modifier.padding(bottom = 16.dp)) {
                     Pill("Clear upcoming", white(26), TEXT) { app.player.removeMediaItems(app.qpos + 1, app.player.mediaItemCount) }
@@ -678,6 +683,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                         }
                     }
                     Panel("Listening") {
+                        SettingRow("Keep playing", "When the queue ends, similar songs follow") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
                         SettingRow("Private session", "Nothing you play is remembered until you turn it off") { Toggle(app.private) { app.togglePrivate() } }
                         SettingRow("Skip parts without music", "Intros, skits and outros in music videos, as marked on SponsorBlock") {
                             Toggle(s.skipOfftopic) { set { it.copy(skipOfftopic = !it.skipOfftopic) } }
