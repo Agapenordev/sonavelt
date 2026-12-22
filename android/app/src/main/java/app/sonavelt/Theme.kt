@@ -34,7 +34,6 @@ val PhosphorFill = FontFamily(Font(R.font.phosphor_fill))
 // res/font/phosphor*.ttf hold only these glyphs (subset from egui-phosphor 0.14 for startup speed):
 // a new icon must be added here AND re-subset: pyftsubset <full.ttf> --unicodes=<all Ic codepoints> --no-hinting --layout-features=''
 object Ic {
-    const val ARROWS_CLOCKWISE = "\uE094"
     const val ARROW_CIRCLE_UP = "\uE030"
     const val BELL = "\uE0CE"
     const val BOOKS = "\uE758"

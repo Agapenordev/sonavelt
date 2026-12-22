@@ -176,7 +176,6 @@ fun HomePage(app: AppState) {
         item {
             Row(verticalAlignment = Alignment.Top) {
                 Box(Modifier.weight(1f)) { Header("Home") }
-                if ("home" in app.busy) Box(Modifier.padding(10.dp)) { Spinner() } else IconBtn(Ic.ARROWS_CLOCKWISE) { app.refreshHome() }
                 TopButtons(app)
             }
         }

@@ -65,6 +65,10 @@ data class Home(
 ) {
     fun stale() = shelves.isEmpty() || nowSecs() - madeAt > MAX_AGE_SECS
     fun newerThan(secs: Long) = nowSecs() - madeAt < secs
+    /** Time for new picks: half an hour old, or made without a connection, which leaves only the stations. */
+    fun due() = shelves.size <= 1 || !newerThan(1800)
+    /** What to show after a rebuild: one that found only stations was offline, so the picks before it stay. */
+    fun orKeep(old: Home) = if (shelves.size <= 1 && old.shelves.size > 1) old else this
 
     fun save(file: File) { runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(this)) } }
 

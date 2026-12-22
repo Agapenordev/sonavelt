@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -395,5 +396,17 @@ class PortTest {
     @Test fun offtopicSegmentsOnlyForThisVideo() {
         val json = org.json.JSONArray("""[{"videoID":"abc","segments":[{"segment":[0.0,12.5],"actionType":"skip"},{"segment":[30,30.5],"actionType":"skip"},{"segment":[40,60],"actionType":"mute"}]},{"videoID":"other","segments":[{"segment":[1,90],"actionType":"skip"}]}]""")
         assertEquals(listOf(0.0 to 12.5), segmentsOf(json, "abc"))
+    }
+
+    @Test fun `home renews itself and keeps its picks when offline`() {
+        val shelf = { name: String -> Shelf(name, "", emptyList()) }
+        val picks = Home(nowSecs(), listOf(shelf("Made for you"), shelf("Stations")))
+        val offline = Home(nowSecs(), listOf(shelf("Stations")))
+        assertFalse(picks.due())
+        assertTrue(picks.copy(madeAt = nowSecs() - 1801).due())
+        assertTrue(offline.due())
+        assertSame(picks, offline.orKeep(picks))
+        assertSame(picks, picks.orKeep(offline))
+        assertSame(offline, offline.orKeep(Home()))
     }
 }

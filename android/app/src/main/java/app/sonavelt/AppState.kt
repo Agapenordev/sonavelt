@@ -643,11 +643,15 @@ class AppState(val ctx: Context) {
         }
     }
 
+    private var homeTried = 0L
+
     fun refreshHome() {
         if ("home" in busy) return
+        homeTried = nowSecs()
         val taste = taste(raw)
         task("home") {
-            val built = buildHome(taste, ctx.cacheDir)
+            val built = buildHome(taste, ctx.cacheDir).orKeep(home)
+            if (built === home) return@task
             val seen = raw.feedback.impressions
             // a pick counts as shown once per half hour, however often Home is reopened
             val shownLately = if (home.newerThan(1800)) home.shelves.flatMap { it.tracks }.map { it.key }.toSet() else emptySet()
@@ -1169,6 +1173,8 @@ class AppState(val ctx: Context) {
         lastPos = position()
         if (++saveClock % 15 == 0) saveNow()
         syncTick()
+        // Home has no reload button: while the app is on screen it brings new picks itself
+        if (open && home.due() && nowSecs() - homeTried >= 300) refreshHome()
     }
 
     /** Each frame the background draws: the beat level and the aura's colors. */

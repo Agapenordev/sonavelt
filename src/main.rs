@@ -3894,11 +3894,7 @@ impl App {
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             paint_avatar(ui, self.avatar.as_ref(), r.center(), 14.0, accent);
             ui.painter().circle_stroke(r.center(), 14.0, Stroke::new(1.0, white(40)));
-            let name = self.lib.profile.name.trim();
-            let named = !name.is_empty()
-                && ui.available_width() > 240.0
-                && ui.add(egui::Label::new(RichText::new(name).size(14.0).color(TEXT2)).selectable(false).sense(Sense::click())).clicked();
-            if resp.on_hover_text("Profile and sync").clicked() || named {
+            if resp.on_hover_text("Profile and sync").clicked() {
                 self.category = Category::Profile;
                 self.set_view(View::Settings);
             }
@@ -6070,181 +6066,191 @@ impl App {
         let before = self.lib.settings.clone();
         let accent = self.aura.accent;
         let narrow = ui.available_width() < 720.0;
-        ui.horizontal_top(|ui| {
-            if !narrow {
-                // the categories down the side, as in a desktop app's preferences
-                ui.allocate_ui_with_layout(vec2(200.0, ui.available_height()), egui::Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(200.0);
-                    self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
-                    ui.spacing_mut().item_spacing.y = 2.0;
+        // categories and panels as one block in the middle of the page, so a wide window has no empty side
+        let side = ((ui.available_width() - 1120.0) / 2.0).max(0.0).round();
+        let area = ui.available_rect_before_wrap().shrink2(vec2(side, 0.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            self.header(ui, "Settings", "");
+            if narrow {
+                let (_, icon, name) = *CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
+                egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
                     for (category, icon, name) in CATEGORIES {
-                        if nav_item(ui, icon, name, None, self.category == category, None, accent) {
-                            self.category = category;
-                        }
+                        ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
                     }
                 });
-                ui.add_space(32.0);
+                ui.add_space(16.0);
             }
-            ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width().min(780.0));
-                let (_, icon, name) = *CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
-                if narrow {
-                    self.header(ui, "Settings", &format!("Version {}", updater::VERSION));
-                    egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                if !narrow {
+                    // the categories down the side, as in a desktop app's preferences
+                    ui.allocate_ui_with_layout(vec2(208.0, ui.available_height()), egui::Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(208.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         for (category, icon, name) in CATEGORIES {
-                            ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
+                            if nav_item(ui, icon, name, None, self.category == category, None, accent) {
+                                self.category = category;
+                            }
                         }
                     });
-                    ui.add_space(16.0);
-                } else {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(name).font(FontId::new(24.0, semibold())).color(TEXT));
-                    ui.add_space(18.0);
+                    ui.add_space(32.0);
                 }
-                egui::ScrollArea::vertical().id_salt(self.category).auto_shrink(false).show(ui, |ui| {
-                    egui::Frame::new().fill(white(8)).corner_radius(14).stroke(Stroke::new(1.0, HAIR)).inner_margin(Margin::symmetric(20, 6)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical().id_salt(self.category).auto_shrink(false).show(ui, |ui| {
                         match self.category {
                             Category::Profile => self.profile_settings(ui, accent),
                             Category::Appearance => {
                                 let s = &mut self.lib.settings;
-                                row(ui, "Background", "What fills the window behind everything", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut s.background,
-                                        &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
-                                    );
-                                });
-                                row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (pal, label) in [
-                                            (Palette::Artwork, "Artwork"),
-                                            (Palette::Midnight, "Midnight"),
-                                            (Palette::Ember, "Ember"),
-                                            (Palette::Forest, "Forest"),
-                                            (Palette::Rose, "Rose"),
-                                            (Palette::Mono, "Mono"),
-                                        ] {
-                                            let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
-                                            if swatch(ui, label, dot, s.palette == pal) {
-                                                s.palette = pal;
+                                group(ui, "Background", |ui| {
+                                    row(ui, "Style", "What fills the window behind everything", |ui| {
+                                        segmented(
+                                            ui,
+                                            &mut s.background,
+                                            &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
+                                        );
+                                    });
+                                    row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (pal, label) in [
+                                                (Palette::Artwork, "Artwork"),
+                                                (Palette::Midnight, "Midnight"),
+                                                (Palette::Ember, "Ember"),
+                                                (Palette::Forest, "Forest"),
+                                                (Palette::Rose, "Rose"),
+                                                (Palette::Mono, "Mono"),
+                                            ] {
+                                                let dot = if pal == Palette::Artwork { accent } else { viz::palette(pal).1 };
+                                                if swatch(ui, label, dot, s.palette == pal) {
+                                                    s.palette = pal;
+                                                }
                                             }
+                                        });
+                                    });
+                                    row(ui, "Brightness", "Adjust the background intensity", |ui| {
+                                        if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
+                                            s.brightness = 0.2 + v * 0.8;
                                         }
                                     });
+                                    row(ui, "Movement", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
                                 });
-                                row(ui, "Brightness", "Adjust the background intensity", |ui| {
-                                    if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
-                                        s.brightness = 0.2 + v * 0.8;
-                                    }
-                                });
-                                row(ui, "Moving background", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
-
-                                row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
-                                row(ui, "Interface size", "Scale everything up or down", |ui| {
-                                    segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
+                                group(ui, "Interface", |ui| {
+                                    row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
+                                    row(ui, "Interface size", "Scale everything up or down", |ui| {
+                                        segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
+                                    });
                                 });
                             }
                             Category::Playback => {
                                 let s = &mut self.lib.settings;
-                                row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
-                                row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
-                                row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
-                                    segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
+                                group(ui, "Sound", |ui| {
+                                    row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
+                                    row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
+                                        segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
+                                    });
+                                    row(ui, "Equalizer", "Shape the sound", |ui| {
+                                        segmented(
+                                            ui,
+                                            &mut s.eq,
+                                            &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")],
+                                        );
+                                    });
+                                    if s.eq == Eq::Custom {
+                                        row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 6.0;
+                                                for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_sized(
+                                                            [54.0, 18.0],
+                                                            egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)),
+                                                        );
+                                                        let norm = (s.eq_bands[i] + 12.0) / 24.0;
+                                                        if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
+                                                            s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                                        }
+                                                        ui.add_sized(
+                                                            [46.0, 18.0],
+                                                            egui::Label::new(
+                                                                RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED),
+                                                            ),
+                                                        );
+                                                    });
+                                                }
+                                                if ui.button("Reset bands").clicked() {
+                                                    s.eq_bands = [0.0; 5];
+                                                }
+                                            });
+                                        });
+                                    }
                                 });
-                                row(ui, "Equalizer", "Shape the sound", |ui| {
-                                    segmented(
+                                group(ui, "Listening", |ui| {
+                                    row(
                                         ui,
-                                        &mut s.eq,
-                                        &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")],
+                                        "Skip non-music parts",
+                                        "Jump over intros, skits and outros a music video adds to the song, where SponsorBlock users marked them",
+                                        |ui| toggle(ui, &mut s.skip_offtopic),
                                     );
+                                    row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
                                 });
-                                if s.eq == Eq::Custom {
-                                    row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 6.0;
-                                            for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
-                                                ui.horizontal(|ui| {
-                                                    ui.add_sized(
-                                                        [54.0, 18.0],
-                                                        egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)),
-                                                    );
-                                                    let norm = (s.eq_bands[i] + 12.0) / 24.0;
-                                                    if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
-                                                        s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                                    }
-                                                    ui.add_sized(
-                                                        [46.0, 18.0],
-                                                        egui::Label::new(
-                                                            RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED),
-                                                        ),
-                                                    );
-                                                });
+                            }
+                            Category::Library => {
+                                group(ui, "Files", |ui| {
+                                    let mut rescan = false;
+                                    row(ui, "Music folder", "Where Your files looks for songs", |ui| {
+                                        ui.horizontal(|ui| {
+                                            let r = ui.add(input(
+                                                &mut self.lib.music_dir,
+                                                &format!("{}  Folder", icon::FOLDER_SIMPLE),
+                                                ui.available_width().min(260.0),
+                                                14.0,
+                                            ));
+                                            rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                                        });
+                                    });
+                                    if rescan {
+                                        self.lib.save();
+                                        self.scan();
+                                        self.toast("Rescanning your music folder");
+                                    }
+
+                                    if self.cache_size.is_none() && !self.busy.contains("cache") {
+                                        self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
+                                    }
+                                    let size = self.cache_size.unwrap_or(0);
+                                    row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
+                                        if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
+                                            self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
+                                        }
+                                    });
+                                });
+                                group(ui, "Playlists and backup", |ui| {
+                                    row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
+                                        if ui.button("Import file").clicked() {
+                                            self.import_modal = Some((String::new(), true));
+                                        }
+                                    });
+                                    row(ui, "Backup", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Back up library").clicked() {
+                                                let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
+                                                let path = (1..)
+                                                    .map(|n| {
+                                                        dir.join(if n == 1 { "sonavelt-backup.json".to_owned() } else { format!("sonavelt-backup-{n}.json") })
+                                                    })
+                                                    .find(|p| !p.exists())
+                                                    .unwrap();
+                                                match self.lib.backup_to(&path) {
+                                                    Ok(()) => self.toast(format!("Backup saved to {}", path.display())),
+                                                    Err(e) => self.toast(format!("Couldn't back up: {e}")),
+                                                }
                                             }
-                                            if ui.button("Reset bands").clicked() {
-                                                s.eq_bands = [0.0; 5];
+                                            if ui.button("Restore").clicked() {
+                                                self.restore_modal = Some((String::new(), true));
                                             }
                                         });
                                     });
-                                }
-
-                                row(
-                                    ui,
-                                    "Skip non-music parts",
-                                    "Jump over intros, skits and outros a music video adds to the song, where SponsorBlock users marked them",
-                                    |ui| toggle(ui, &mut s.skip_offtopic),
-                                );
-                            }
-                            Category::Library => {
-                                let mut rescan = false;
-                                row(ui, "Music folder", "Where Your files looks for songs", |ui| {
-                                    let r = ui.add(input(
-                                        &mut self.lib.music_dir,
-                                        &format!("{}  Folder", icon::FOLDER_SIMPLE),
-                                        ui.available_width().min(260.0),
-                                        14.0,
-                                    ));
-                                    rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                                });
-                                if rescan {
-                                    self.lib.save();
-                                    self.scan();
-                                    self.toast("Rescanning your music folder");
-                                }
-
-                                if self.cache_size.is_none() && !self.busy.contains("cache") {
-                                    self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
-                                }
-                                let size = self.cache_size.unwrap_or(0);
-                                row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
-                                    if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
-                                        self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
-                                    }
-                                });
-                                row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
-                                    if ui.button("Import file").clicked() {
-                                        self.import_modal = Some((String::new(), true));
-                                    }
-                                });
-                                row(ui, "Backup & restore", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Back up library").clicked() {
-                                            let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
-                                            let path = (1..)
-                                                .map(|n| dir.join(if n == 1 { "sonavelt-backup.json".to_owned() } else { format!("sonavelt-backup-{n}.json") }))
-                                                .find(|p| !p.exists())
-                                                .unwrap();
-                                            match self.lib.backup_to(&path) {
-                                                Ok(()) => self.toast(format!("Backup saved to {}", path.display())),
-                                                Err(e) => self.toast(format!("Couldn't back up: {e}")),
-                                            }
-                                        }
-                                        if ui.button("Restore").clicked() {
-                                            self.restore_modal = Some((String::new(), true));
-                                        }
-                                    });
                                 });
                             }
-                            Category::Recommendations => {
+                            Category::Recommendations => group(ui, "", |ui| {
                                 let s = &mut self.lib.settings;
                                 row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
                                     segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
@@ -6296,7 +6302,7 @@ impl App {
                                     self.lib.save();
                                     self.refresh_home();
                                 }
-                            }
+                            }),
                             Category::App => {
                                 let tray = self.tray.is_some();
                                 let s = &mut self.lib.settings;
@@ -6305,56 +6311,61 @@ impl App {
                                 } else {
                                     "No tray found on your desktop, so closing quits"
                                 };
-                                row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
-                                row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
-                                let mut tour = false;
-                                row(ui, "Tour", "A short look around the app, as on the first day", |ui| tour = ui.button("Show the tour").clicked());
-                                if tour {
-                                    self.start_tour();
-                                }
-                                let mut action = None;
-                                let desc = match &self.update {
-                                    Update::Idle => format!("You're on {}", updater::VERSION),
-                                    Update::Checking => "Checking GitHub for a new release".into(),
-                                    Update::UpToDate => format!("{} is the latest version", updater::VERSION),
-                                    Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
-                                    Update::Installing(v) => format!("Downloading {v}"),
-                                    Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
-                                    Update::Failed(e) => e.clone(),
-                                };
-                                row(ui, "Sonavelt", &desc, |ui| match &self.update {
-                                    Update::Checking | Update::Installing(_) => {
-                                        ui.spinner();
+                                group(ui, "Desktop", |ui| {
+                                    row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+                                    row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
+                                });
+                                group(ui, "About", |ui| {
+                                    let mut tour = false;
+                                    row(ui, "Tour", "A short look around the app, as on the first day", |ui| tour = ui.button("Show the tour").clicked());
+                                    if tour {
+                                        self.start_tour();
                                     }
-                                    Update::Available(r) => {
-                                        if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
-                                            action = Some(1);
+                                    let mut action = None;
+                                    let desc = match &self.update {
+                                        Update::Idle => format!("You're on {}", updater::VERSION),
+                                        Update::Checking => "Checking GitHub for a new release".into(),
+                                        Update::UpToDate => format!("{} is the latest version", updater::VERSION),
+                                        Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
+                                        Update::Installing(v) => format!("Downloading {v}"),
+                                        Update::Ready(v) => format!("{v} is installed. Restart to start using it"),
+                                        Update::Failed(e) => e.clone(),
+                                    };
+                                    row(ui, "Sonavelt", &desc, |ui| match &self.update {
+                                        Update::Checking | Update::Installing(_) => {
+                                            ui.spinner();
                                         }
-                                    }
-                                    Update::Ready(_) => {
-                                        if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
-                                            action = Some(2);
+                                        Update::Available(r) => {
+                                            if pill(ui, &format!("{}  Update to {}", icon::DOWNLOAD_SIMPLE, r.version), accent, INK).clicked() {
+                                                action = Some(1);
+                                            }
                                         }
-                                    }
-                                    _ => {
-                                        if ui.button("Check for updates").clicked() {
-                                            action = Some(0);
+                                        Update::Ready(_) => {
+                                            if pill(ui, &format!("{}  Restart now", icon::ARROW_CLOCKWISE), accent, INK).clicked() {
+                                                action = Some(2);
+                                            }
                                         }
+                                        _ => {
+                                            if ui.button("Check for updates").clicked() {
+                                                action = Some(0);
+                                            }
+                                        }
+                                    });
+                                    match action {
+                                        Some(0) => self.check_update(false),
+                                        Some(1) => self.install_update(),
+                                        Some(2) => self.restart(ui.ctx()),
+                                        _ => {}
                                     }
                                 });
-                                match action {
-                                    Some(0) => self.check_update(false),
-                                    Some(1) => self.install_update(),
-                                    Some(2) => self.restart(ui.ctx()),
-                                    _ => {}
-                                }
                             }
-                            Category::Shortcuts => {
+                            Category::Shortcuts => group(ui, "", |ui| {
+                                ui.add_space(12.0);
                                 let is_default = self.lib.settings.shortcuts.is_default();
                                 let avail = ui.available_width();
                                 let cols = if avail >= 760.0 { 2 } else { 1 };
                                 let gap = 36.0;
-                                let total_w = if cols == 2 { avail.min(860.0) } else { avail.min(480.0) };
+                                let total_w = if cols == 2 { avail.min(860.0) } else { avail };
                                 let col_w = if cols == 2 { (total_w - gap) / 2.0 } else { total_w };
                                 ui.allocate_ui_with_layout(vec2(total_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
                                     ui.set_min_width(total_w);
@@ -6397,6 +6408,9 @@ impl App {
                                     ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                                         ui.horizontal_centered(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
+                                            // the wide padding of page buttons would push the keys over the line below
+                                            ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                                            ui.spacing_mut().interact_size.y = 26.0;
                                             let label_w = (col_w - 186.0).max(120.0);
                                             ui.allocate_ui_with_layout(vec2(label_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
                                                 ui.set_min_width(label_w);
@@ -6482,10 +6496,11 @@ impl App {
                                 if changed {
                                     self.lib.save();
                                 }
-                            }
+                                ui.add_space(12.0);
+                            }),
                         }
+                        ui.add_space(16.0);
                     });
-                    ui.add_space(40.0);
                 });
             });
         });
@@ -6509,20 +6524,26 @@ impl App {
     fn profile_settings(&mut self, ui: &mut Ui, accent: Color32) {
         let (mut choose, mut remove, mut named) = (false, false, false);
         let choosing = self.busy.contains("avatar");
-        row(ui, "Picture", "Shown at the top right of every page", |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-                paint_avatar(ui, self.avatar.as_ref(), r.center(), 28.0, accent);
-                ui.add_space(8.0);
-                choose = ui.add_enabled(!choosing, egui::Button::new(if choosing { "Choosing…" } else { "Choose picture" })).clicked();
-                if self.avatar.is_some() {
-                    remove = ui.button("Remove").clicked();
-                }
-            });
-        });
-        row(ui, "Name", "Shown beside your picture", |ui| {
-            let w = ui.available_width().min(260.0);
-            named = ui.add(input(&mut self.lib.profile.name, "Your name", w, 14.0).char_limit(40)).lost_focus();
+        group(ui, "", |ui| {
+            // the picture and name lead the page; on a narrow one the buttons go under them
+            let stacked = ui.available_width() < 600.0;
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if stacked { 152.0 } else { 104.0 }), Sense::hover());
+            let top = Rect::from_min_size(r.min + vec2(0.0, 16.0), vec2(r.width(), 72.0));
+            paint_avatar(ui, self.avatar.as_ref(), top.left_center() + vec2(36.0, 0.0), 36.0, accent);
+            let field = Rect::from_min_size(top.min + vec2(92.0, 4.0), vec2((r.width() - 92.0).min(260.0), 40.0));
+            named = ui.put(field, input(&mut self.lib.profile.name, "Your name", field.width(), 16.0).char_limit(40)).lost_focus();
+            let caption = if self.sync.is_some() { "The same on all your synced devices" } else { "Only on this device until you turn on sync" };
+            text(ui.painter(), field.left_bottom() + vec2(0.0, 8.0), caption, 13.0, TEXT2, r.right() - field.left(), FontFamily::Proportional);
+            let (buttons, layout) = if stacked {
+                (Rect::from_min_size(top.left_bottom() + vec2(0.0, 12.0), vec2(r.width(), 36.0)), egui::Layout::left_to_right(Align::Center))
+            } else {
+                (top.with_min_x(field.right() + 16.0), egui::Layout::right_to_left(Align::Center))
+            };
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(layout));
+            choose = ui.add_enabled(!choosing, egui::Button::new(if choosing { "Choosing…" } else { "Choose picture" })).clicked();
+            if self.avatar.is_some() {
+                remove = ui.button("Remove").clicked();
+            }
         });
         if choose {
             self.spawn("avatar", || Msg::Avatar(picker::image().map(|p| profile_picture(&p))));
@@ -6534,7 +6555,7 @@ impl App {
         if remove || named {
             self.lib.save();
         }
-        self.sync_settings(ui, accent);
+        group(ui, "Sync", |ui| self.sync_settings(ui, accent));
     }
 
     /// Where the link from another device goes. Joining while sync is on swaps this device's key for that one.
@@ -6580,7 +6601,7 @@ impl App {
         let settling = self.busy.contains("sync");
         let Some(st) = &self.sync else {
             let mut on = false;
-            row(ui, "Sync", ABOUT, |ui| {
+            row(ui, "Sync your devices", ABOUT, |ui| {
                 if settling {
                     ui.spinner();
                 } else {
@@ -6600,12 +6621,14 @@ impl App {
         let uri = self.sync_pair.then(|| st.pair_uri());
         let saved = st.relays.join("\n");
         let running = self.sync_status.running;
-        let (mut off, mut pair, mut copied, mut save) = (false, None, false, false);
-        row(ui, "Sync", ABOUT, |ui| off = ui.button("Turn off sync").clicked());
-        row(ui, "Status", &line, |ui| {
-            if running {
-                ui.spinner();
-            }
+        let (mut off, mut pair, mut copied, mut edit, mut save, mut cancel) = (false, None, false, false, false, false);
+        row(ui, "Sync is on", &line, |ui| {
+            ui.horizontal(|ui| {
+                if running {
+                    ui.spinner();
+                }
+                off = ui.button("Turn off").clicked();
+            });
         });
         let desc = match uri {
             Some(_) => "On your phone, tap your picture in Sonavelt, then Scan code. Keep the code private: anyone with it can read your library",
@@ -6632,22 +6655,31 @@ impl App {
             }
         });
         self.sync_join_row(ui, "Join another device instead", "Paste its link to sync with that device. Your songs here are added to its library");
-        let text = self.sync_relays.get_or_insert(saved);
-        row(ui, "Relays", "Public Nostr relays that keep your encrypted library. One address per line", |ui| {
-            ui.add(
-                egui::TextEdit::multiline(text)
-                    .font(FontId::monospace(12.0))
-                    .desired_rows(3)
-                    .desired_width(ui.available_width().min(320.0))
-                    .margin(Margin::symmetric(12, 8)),
-            );
-            ui.add_space(8.0);
-            save = ui.button("Save relays").clicked();
+        let desc = match &self.sync_relays {
+            Some(_) => "Public Nostr servers that hold your encrypted library. One address per line".to_owned(),
+            None => format!("Your encrypted library is kept on {}", saved.replace("wss://", "").replace('\n', ", ")),
+        };
+        row(ui, "Relays", &desc, |ui| {
+            let Some(text) = &mut self.sync_relays else {
+                edit = ui.button("Edit").clicked();
+                return;
+            };
+            ui.add(egui::TextEdit::multiline(text).font(FontId::monospace(12.0)).desired_rows(3).desired_width(300.0).margin(Margin::symmetric(12, 8)));
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
             if let Some(note) = &self.sync_relays_note {
-                ui.add_space(4.0);
                 ui.label(RichText::new(note).size(13.0).color(TEXT2));
             }
         });
+        if edit {
+            self.sync_relays = Some(saved);
+        }
+        if cancel {
+            self.sync_relays = None;
+            self.sync_relays_note = None;
+        }
         if let Some(show) = pair {
             self.sync_pair = show;
         }
@@ -6675,15 +6707,15 @@ impl App {
             self.sync_relays_note = Some(format!("Couldn't save the relays: {e}"));
             return;
         }
-        // show what was kept: lines that weren't wss:// addresses, and any past 8, are gone
-        self.sync_relays = Some(st.relays.join("\n"));
+        // the editor closes on what was kept: lines that weren't wss:// addresses, and any past 8, are gone
+        self.sync_relays = None;
         self.sync_relays_note = None;
         self.sync_status.relays = st.relays.len();
         self.sync_due = Instant::now();
     }
 }
 
-/// The line under Status in Settings > Profile and sync.
+/// The line under Sync is on in Settings > Profile and sync.
 fn sync_line(status: &SyncStatus, st: &sync::SyncState, asking: bool, now: u64) -> String {
     if asking {
         return "Waiting for your answer".into();
@@ -6742,38 +6774,69 @@ fn qr(ui: &mut Ui, text: &str, size: f32) {
     }
 }
 
-/// One settings line: title and description on the left, the control on the right.
+/// A panel of settings lines, under its name when it has one.
+fn group(ui: &mut Ui, name: &str, lines: impl FnOnce(&mut Ui)) {
+    if !name.is_empty() {
+        ui.label(RichText::new(name).font(FontId::new(15.0, semibold())).color(TEXT));
+        ui.add_space(8.0);
+    }
+    egui::Frame::new().fill(white(10)).corner_radius(14).stroke(Stroke::new(1.0, HAIR)).inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        lines(ui);
+    });
+    ui.add_space(24.0);
+}
+
+/// One settings line: title and description on the left, the control at the right edge.
 fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
-    if ui.available_width() < 568.0 {
-        ui.label(RichText::new(title).font(FontId::new(15.0, semibold())).color(TEXT));
-        ui.label(RichText::new(desc).size(13.0).color(TEXT2));
-        control(ui);
+    let first = ui.min_rect().height() <= 1.0;
+    let full = ui.available_width();
+    let title_font = FontId::proportional(15.0);
+    if full < 540.0 {
+        if !first {
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
+        }
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).font(title_font).color(TEXT));
+            ui.label(RichText::new(desc).size(13.0).color(TEXT2));
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            control(ui);
+        });
         ui.add_space(16.0);
         return;
     }
-    // a hairline between the rows of a panel, none above the first
-    if ui.min_rect().height() > 1.0 {
-        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() - 4.0, Stroke::new(1.0, HAIR));
+    // the control's own size, from the frame before, says where it starts to end at the right edge
+    let id = ui.id().with(("row", title));
+    let max_w = (full * 0.7).min(full - 232.0).round();
+    let last = ui.data(|d| d.get_temp::<Vec2>(id));
+    let size = last.unwrap_or(vec2(max_w, 36.0));
+    let label_w = (full - size.x - 32.0).clamp(120.0, 480.0);
+    let head = ui.painter().layout_no_wrap(title.to_owned(), title_font, TEXT);
+    let body = ui.painter().layout(desc.to_owned(), FontId::proportional(13.0), TEXT2, label_w);
+    let label_h = head.size().y + 2.0 + body.size().y;
+    let height = (label_h.max(size.y) + 28.0).round();
+    let (r, _) = ui.allocate_exact_size(vec2(full, height), Sense::hover());
+    if !first {
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, HAIR));
     }
-    ui.horizontal(|ui| {
-        // fixed-width label column so every control starts on the same line
-        let label_w = (ui.available_width() * 0.42).clamp(220.0, 360.0);
-        ui.allocate_ui_with_layout(vec2(label_w, 56.0), egui::Layout::top_down(Align::Min), |ui| {
-            ui.set_min_width(label_w);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new(title).font(FontId::new(15.0, semibold())).color(TEXT)).truncate());
-            ui.add(egui::Label::new(RichText::new(desc).size(13.0).color(TEXT2)).wrap());
-        });
-        ui.add_space(16.0);
-        let w = ui.available_width();
-        ui.vertical(|ui| {
-            ui.set_max_width(w);
-            ui.add_space(12.0);
-            control(ui);
-        });
-    });
-    ui.add_space(12.0);
+    // beside something tall, like the code to scan, the words stay at the top
+    let top = if size.y > 80.0 { r.top() + 16.0 } else { (r.center().y - label_h / 2.0).round() };
+    let below = head.size().y + 2.0;
+    ui.painter().galley(pos2(r.left(), top), head, TEXT);
+    ui.painter().galley(pos2(r.left(), top + below), body, TEXT2);
+    let at = pos2((r.right() - size.x).round(), (r.center().y - size.y / 2.0).round());
+    let mut side = ui.new_child(egui::UiBuilder::new().id_salt(title).max_rect(Rect::from_min_size(at, vec2(max_w, size.y))));
+    side.spacing_mut().item_spacing.y = 8.0;
+    control(&mut side);
+    let used = side.min_rect().size();
+    if last.is_none_or(|l| (l - used).abs().max_elem() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, used));
+        ui.ctx().request_discard("a settings control changed size");
+    }
 }
 
 fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
@@ -6804,7 +6867,7 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &st
 
 fn swatch(ui: &mut Ui, label: &str, dot: Color32, selected: bool) -> bool {
     let font = FontId::proportional(14.0);
-    let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x + 48.0;
+    let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x + 44.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let p = ui.painter();
@@ -6813,7 +6876,7 @@ fn swatch(ui: &mut Ui, label: &str, dot: Color32, selected: bool) -> bool {
         p.rect_stroke(r, 8, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
     }
     p.circle_filled(r.left_center() + vec2(18.0, 0.0), 6.0, dot);
-    p.text(r.left_center() + vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, label, font, if selected { TEXT } else { TEXT2 });
+    p.text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, label, font, if selected { TEXT } else { TEXT2 });
     resp.clicked()
 }
 
