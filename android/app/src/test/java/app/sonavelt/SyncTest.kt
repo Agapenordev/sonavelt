@@ -616,7 +616,9 @@ class SyncTest {
         assertTrue(lib.loadFailed && file.exists())
         assertNull(setAsideUnreadable(lib, file) { assertTrue("reset first", file.exists()); null })
         assertFalse(lib.loadFailed || file.exists())
-        assertEquals("not json {", aside.readText())
+        // the older kept copy stays; this one goes beside it
+        assertEquals("an older unreadable copy", aside.readText())
+        assertEquals("not json {", File(dir, "library.unreadable-2.json").readText())
         dir.deleteRecursively()
     }
 
@@ -628,7 +630,7 @@ class SyncTest {
         assertTrue(lib.loadFailed)
         assertNull(setAsideUnreadable(lib, file) { null })
         assertFalse(lib.loadFailed)
-        assertFalse(File(dir, Library.UNREADABLE).exists())
+        assertFalse(File(dir, "library.unreadable.json").exists())
         dir.deleteRecursively()
     }
 
@@ -636,10 +638,11 @@ class SyncTest {
         val dir = Files.createTempDirectory("sonavelt-lib").toFile()
         val file = File(dir, "library.json")
         file.writeText("not json {")
-        // a folder in the way, so the rename fails
-        File(dir, "library.unreadable.json/x").apply { parentFile!!.mkdirs(); writeText("") }
         val lib = Library.load(file)
+        // a read-only folder, so the rename fails
+        dir.setWritable(false)
         assertNotNull(setAsideUnreadable(lib, file) { null })
+        dir.setWritable(true)
         assertTrue(lib.loadFailed)
         assertEquals("not json {", file.readText())
         dir.deleteRecursively()

@@ -84,7 +84,7 @@ object ArtCache {
     fun cached(t: Track, size: Int = THUMB): Art? = listOf(HI, CARD, THUMB).filter { it <= size }.firstNotNullOfOrNull { mem.get(key(t, it)) }
     fun logoUrl(t: Track): String? = logoUrls[t.key]
     /** The artwork couldn't be had: time for a drawn stand-in. */
-    fun failed(t: Track, size: Int = THUMB) = key(t, size) in failed
+    fun failed(t: Track, size: Int = THUMB) = failed.containsKey(key(t, size))
     private fun key(t: Track, size: Int) = if (size > THUMB) "${t.key}#$size" else t.key
 
     suspend fun get(t: Track, size: Int = THUMB): Art? {

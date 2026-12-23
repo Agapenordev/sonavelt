@@ -41,6 +41,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 # the tray, and a title bar colored like the app (Windows 11)
 [target.'cfg(windows)'.dependencies]
+# media keys and the media flyout; already in the tree through cpal
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams"] }
 tray-icon = { version = "0.27", default-features = false }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Power", "Win32_System_Time"] }

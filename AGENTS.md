@@ -63,8 +63,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/theme.rs` | Colors and font families. All UI colors come from here |
 | `src/logo.rs` | The logo, drawn from distance fields at any size |
 | `src/picker.rs` | The desktop's open-file dialog (XDG portal on Linux, the common dialog on Windows), for the profile picture |
-| `src/tray.rs` | Tray: StatusNotifierItem (ksni) on Linux, tray-icon on its own message thread on Windows; `TrayCmd` is also the command channel for MPRIS |
-| `src/mpris.rs` | MPRIS media controls over D-Bus (zbus, Linux only): media keys, lock screen, desktop widgets |
+| `src/tray.rs` | Tray: StatusNotifierItem (ksni) on Linux, tray-icon on its own message thread on Windows; `TrayCmd` is also the command channel for the media controls |
+| `src/mpris.rs` | Media controls for media keys, lock screen and desktop widgets: MPRIS over D-Bus on Linux (zbus), System Media Transport Controls on Windows |
 | `src/discord.rs` | Discord Rich Presence over Discord's local IPC socket (any client: Discord, Vesktop, Flatpak/Snap), off unless enabled in Settings |
 | `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request; the downloaded yt-dlp is kept current once a day |
 | `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
@@ -102,8 +102,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 
 **Windows**
 - CI builds and tests on Windows too. Platform code sits behind `#[cfg(...)]` in its own module, with
-  a do-nothing stub elsewhere, so `main.rs` stays almost free of cfgs. MPRIS and the desktop entry are
-  Linux-only; the tray exists on both.
+  a do-nothing stub elsewhere, so `main.rs` stays almost free of cfgs. The desktop entry is
+  Linux-only; the tray and media controls exist on both.
 - On Windows 11 the title bar takes the color of the top of the background (`color_title_bar`).
 - Start ffmpeg and yt-dlp with `sources::tool()`, never `Command::new`: it keeps a console window
   from flashing up on Windows.

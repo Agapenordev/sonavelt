@@ -245,7 +245,6 @@ class Library(
     fun allSaved(): Sequence<MutableList<Track>> = sequenceOf(favorites, recent) + playlists.values.asSequence()
 
     companion object {
-        const val UNREADABLE = "library.unreadable.json"
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
 
         fun load(file: File): Library {

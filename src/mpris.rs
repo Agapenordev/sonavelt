@@ -1,8 +1,8 @@
-//! MPRIS over D-Bus: media keys, lock screens and desktop widgets control Sonavelt and show
-//! what's playing. Commands arrive on the same channel as the tray's.
+//! Media keys, lock screens and desktop widgets control Sonavelt and show what's playing: MPRIS over D-Bus on Linux,
+//! System Media Transport Controls on Windows. Commands arrive on the same channel as the tray's.
 
 /// What the desktop should show. Compared each frame; a change notifies listeners.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[derive(Clone, Default, PartialEq)]
 pub struct Now {
     /// "Playing", "Paused" or "Stopped"
@@ -267,11 +267,148 @@ mod dbus {
     }
 }
 
-// shortcut: no media keys on Windows yet (System Media Transport Controls); add them with windows-rs
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub use smtc::Mpris;
+
+#[cfg(windows)]
+mod smtc {
+    use super::Now;
+    use crate::tray::TrayCmd;
+    use eframe::egui;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
+    use windows::Media::Playback::MediaPlayer;
+    use windows::Media::{
+        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs, SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        SystemMediaTransportControlsButtonPressedEventArgs, SystemMediaTransportControlsTimelineProperties,
+    };
+    use windows::Storage::Streams::RandomAccessStreamReference;
+    use windows::core::{HSTRING, Ref, Result};
+
+    pub struct Mpris {
+        controls: SystemMediaTransportControls,
+        /// Plays nothing: controls that don't belong to a window outlive it, so they work while Sonavelt is in the tray.
+        _player: MediaPlayer,
+        ctx: Arc<Mutex<egui::Context>>,
+        playing: Arc<AtomicBool>,
+        last: Now,
+        told: (Instant, f64),
+    }
+
+    fn span(secs: f64) -> TimeSpan {
+        TimeSpan { Duration: (secs.max(0.0) * 1e7) as i64 }
+    }
+
+    impl Mpris {
+        pub fn spawn(tx: Sender<TrayCmd>, ctx: egui::Context) -> Option<Self> {
+            Self::register(tx, ctx).map_err(|e| eprintln!("media controls unavailable: {e}")).ok()
+        }
+
+        fn register(tx: Sender<TrayCmd>, ctx: egui::Context) -> Result<Self> {
+            let player = MediaPlayer::new()?;
+            // ours to run, not the player's
+            player.CommandManager()?.SetIsEnabled(false)?;
+            let controls = player.SystemMediaTransportControls()?;
+            controls.SetIsPlayEnabled(true)?;
+            controls.SetIsPauseEnabled(true)?;
+            controls.SetIsStopEnabled(true)?;
+            controls.SetIsNextEnabled(true)?;
+            controls.SetIsPreviousEnabled(true)?;
+            controls.SetIsEnabled(false)?;
+            let (ctx, playing) = (Arc::new(Mutex::new(ctx)), Arc::new(AtomicBool::new(false)));
+            let send = {
+                let ctx = ctx.clone();
+                move |cmd| {
+                    let _ = tx.send(cmd);
+                    ctx.lock().unwrap().request_repaint();
+                }
+            };
+            let (on, press) = (playing.clone(), send.clone());
+            controls.ButtonPressed(&TypedEventHandler::new(move |_, args: Ref<SystemMediaTransportControlsButtonPressedEventArgs>| {
+                match args.ok()?.Button()? {
+                    SystemMediaTransportControlsButton::Play if !on.load(Relaxed) => press(TrayCmd::Toggle),
+                    // like MPRIS: Stop pauses rather than unloading the song
+                    SystemMediaTransportControlsButton::Pause | SystemMediaTransportControlsButton::Stop if on.load(Relaxed) => press(TrayCmd::Toggle),
+                    SystemMediaTransportControlsButton::Next => press(TrayCmd::Next),
+                    SystemMediaTransportControlsButton::Previous => press(TrayCmd::Prev),
+                    _ => {}
+                }
+                Ok(())
+            }))?;
+            controls.PlaybackPositionChangeRequested(&TypedEventHandler::new(move |_, args: Ref<PlaybackPositionChangeRequestedEventArgs>| {
+                send(TrayCmd::SeekTo(args.ok()?.RequestedPlaybackPosition()?.Duration as f64 / 1e7));
+                Ok(())
+            }))?;
+            Ok(Self { controls, _player: player, ctx, playing, last: Now { status: "Stopped", ..Default::default() }, told: (Instant::now(), 0.0) })
+        }
+
+        /// A new window means a new egui context to wake when a command arrives.
+        pub fn set_ctx(&self, ctx: &egui::Context) {
+            *self.ctx.lock().unwrap() = ctx.clone();
+        }
+
+        pub fn update(&mut self, now: Now, position: f64) {
+            // Windows has no volume here, and dragging ours shouldn't send the song again
+            let now = Now { volume: 0.0, ..now };
+            let changed = now != self.last;
+            // Windows moves the time on by itself: told again now and then, and after a seek
+            let expected = self.told.1 + if now.status == "Playing" { self.told.0.elapsed().as_secs_f64() } else { 0.0 };
+            if changed || self.told.0.elapsed() > Duration::from_secs(5) || (position - expected).abs() > 1.5 {
+                self.told = (Instant::now(), position);
+                let _ = self.show_time(&now, position);
+            }
+            if changed {
+                self.playing.store(now.status == "Playing", Relaxed);
+                let _ = self.show(&now);
+                self.last = now;
+            }
+        }
+
+        fn show_time(&self, now: &Now, position: f64) -> Result<()> {
+            let t = SystemMediaTransportControlsTimelineProperties::new()?;
+            // a station has no length: no time bar
+            if let Some(length) = now.length {
+                t.SetEndTime(span(length))?;
+                t.SetMaxSeekTime(span(length))?;
+                t.SetPosition(span(position.min(length)))?;
+            }
+            self.controls.UpdateTimelineProperties(&t)
+        }
+
+        fn show(&self, now: &Now) -> Result<()> {
+            self.controls.SetIsEnabled(now.status != "Stopped")?;
+            self.controls.SetPlaybackStatus(match now.status {
+                "Playing" => MediaPlaybackStatus::Playing,
+                "Paused" => MediaPlaybackStatus::Paused,
+                _ => MediaPlaybackStatus::Stopped,
+            })?;
+            let shown = self.controls.DisplayUpdater()?;
+            shown.ClearAll()?;
+            if now.status != "Stopped" {
+                shown.SetType(MediaPlaybackType::Music)?;
+                let music = shown.MusicProperties()?;
+                music.SetTitle(&HSTRING::from(&now.title))?;
+                music.SetArtist(&HSTRING::from(&now.artist))?;
+                music.SetAlbumTitle(&HSTRING::from(&now.album))?;
+                // a picture it can't load shows none; the rest still counts
+                if let Some(art) = now.art.as_deref().filter(|a| a.starts_with("http"))
+                    && let Ok(picture) = Uri::CreateUri(&HSTRING::from(art)).and_then(|u| RandomAccessStreamReference::CreateFromUri(&u))
+                {
+                    shown.SetThumbnail(&picture)?;
+                }
+            }
+            shown.Update()
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub struct Mpris;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Mpris {
     pub fn spawn(_: std::sync::mpsc::Sender<crate::tray::TrayCmd>, _: eframe::egui::Context) -> Option<Self> {
         None
