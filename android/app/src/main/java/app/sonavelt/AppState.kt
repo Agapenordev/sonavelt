@@ -1360,7 +1360,7 @@ class AppState(val ctx: Context) {
             failed?.let { syncStatus = syncStatus.copy(error = "Your library couldn't be read, so sync is paused: ${why(it)}") }
             if (failed != null || !firstRun) main.launch {
                 delay(900)
-                toast(if (failed == null) "Couldn't read your library. A copy was kept as ${Library.UNREADABLE}" else "Couldn't read your library. Changes won't be saved")
+                toast(if (failed == null) "Couldn't read your library. A copy was kept" else "Couldn't read your library. Changes won't be saved")
             }
         }
     }

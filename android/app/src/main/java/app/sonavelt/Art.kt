@@ -36,6 +36,20 @@ class Art(
     val accent: Color,
 )
 
+/** How long after failing for the first, second... time a picture is asked for again, in nanoseconds: a minute, 4, 16, then every hour. */
+private fun retryAfter(times: Int) = 60_000_000_000L shl (2 * minOf(times, 3))
+
+/** Deletes the files of `dir` used longest ago until the rest fit in `max` bytes. */
+fun prune(dir: File, max: Long) {
+    val files = dir.listFiles().orEmpty().map { Triple(it.lastModified(), it.length(), it) }.sortedBy { it.first }
+    var total = files.sumOf { it.second }
+    for ((_, len, f) in files) {
+        if (total <= max) break
+        f.delete()
+        total -= len
+    }
+}
+
 object ArtCache {
     /** Longest sides: a cover in a row, one on a card, and one filling the screen (the largest YouTube keeps). */
     const val THUMB = 320
@@ -46,7 +60,10 @@ object ArtCache {
     private val mem = object : LruCache<String, Art>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
         override fun sizeOf(key: String, value: Art) = value.img.width * value.img.height * 4
     }
-    private val failed = ConcurrentHashMap.newKeySet<String>()
+    /** When a picture last failed and how often: a network blip must not leave a stand-in until the app is closed. */
+    private val failed = ConcurrentHashMap<String, Pair<Long, Int>>()
+    /** What the disk cache is trimmed to at launch. */
+    private const val DISK = 128L shl 20
     private val loading = ConcurrentHashMap<String, Deferred<Art?>>()
     // a picture scrolled past is still finished: the way back shows it
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -60,6 +77,7 @@ object ArtCache {
         dir = File(ctx.cacheDir, "art-v5")
         // v1 kept black bars on many covers, v2 could hold cut-off downloads, v3 station logos on white squares, v4 small covers
         listOf("art-v1", "art-v2", "art-v3", "art-v4").map { File(ctx.cacheDir, it) }.filter { it.exists() }.forEach { Thread { it.deleteRecursively() }.start() }
+        Thread { prune(dir, DISK) }.start()
     }
 
     /** The artwork in memory at this size, or a smaller one to show until it is. */
@@ -72,11 +90,11 @@ object ArtCache {
     suspend fun get(t: Track, size: Int = THUMB): Art? {
         val k = key(t, size)
         mem.get(k)?.let { return it }
-        if (k in failed) return null
+        failed[k]?.let { (at, times) -> if (System.nanoTime() - at < retryAfter(times)) return null }
         return loading.computeIfAbsent(k) {
             scope.async {
                 val art = runCatching { pool.withPermit { load(k, t, size) } }.getOrNull()
-                if (art != null) mem.put(k, art) else failed += k
+                if (art != null) { mem.put(k, art); failed.remove(k) } else failed[k] = System.nanoTime() to (failed[k]?.let { it.second + 1 } ?: 0)
                 loading.remove(k)
                 art
             }
@@ -101,6 +119,8 @@ object ArtCache {
         val f = file(k)
         val urlFile = File(f.path.removeSuffix(".png") + ".url")
         BitmapFactory.decodeFile(f.path)?.let { bmp ->
+            // marked as used, once a week at most, so `prune` drops the ones nobody looks at
+            if (System.currentTimeMillis() - f.lastModified() > 7 * 86_400_000L) f.setLastModified(System.currentTimeMillis())
             if (urlFile.exists()) logoUrls[t.key] = urlFile.readText()
             return art(bmp, t.isRadio)
         }

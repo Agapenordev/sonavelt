@@ -6,8 +6,10 @@
 use crate::library::{Source, Track};
 use eframe::egui::{self, Color32, Rect, TextureHandle, pos2};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const BLUR: u32 = 32;
 
@@ -27,7 +29,8 @@ pub struct Art {
 enum Slot {
     Loading,
     Ready(Art, u64),
-    Failed,
+    /// When it last failed and how often: a network blip must not leave a stand-in for the whole session.
+    Failed(Instant, u32),
 }
 
 type Job = (String, Track, u32);
@@ -43,6 +46,12 @@ const FACE: u32 = 128;
 const ROOM: usize = 64 << 20;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
 const ART_DIR: &str = "art-v9";
+/// The disk cache is trimmed to this at startup.
+const DISK: u64 = 256 << 20;
+
+fn art_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR)
+}
 
 /// What's to be loaded: the last asked for first, since that's what you're looking at.
 #[derive(Default)]
@@ -76,6 +85,10 @@ impl ArtCache {
         let (done_tx, done) = channel::<Done>();
         for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
+        }
+        // only with a real cache folder: without one the path is relative, and pruning deletes files
+        if dirs::cache_dir().is_some() {
+            std::thread::spawn(|| prune(&art_dir(), DISK));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
         for _ in 0..12 {
@@ -134,11 +147,12 @@ impl ArtCache {
     /// The artwork couldn't be had: time for a drawn stand-in. Queues a fetch the first time.
     pub fn failed(&mut self, t: &Track) -> bool {
         self.get(t);
-        matches!(self.map.get(&t.key()), Some(Slot::Failed))
+        matches!(self.map.get(&t.key()), Some(Slot::Failed(..)))
     }
 
     fn get_sized(&mut self, t: &Track, key: String, size: u32) -> Option<&Art> {
         let frame = self.frame;
+        let name = key.clone();
         match self.map.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 self.jobs.0.lock().unwrap().0.push_back((v.key().clone(), t.clone(), size));
@@ -150,6 +164,13 @@ impl ArtCache {
                 Slot::Ready(a, used) => {
                     *used = frame;
                     Some(a)
+                }
+                // the stand-in stays while it's asked for again
+                Slot::Failed(at, times) if at.elapsed() >= retry_after(*times) => {
+                    *at = Instant::now();
+                    self.jobs.0.lock().unwrap().0.push_back((name, t.clone(), size));
+                    self.jobs.1.notify_one();
+                    None
                 }
                 _ => None,
             },
@@ -181,7 +202,7 @@ impl ArtCache {
                     );
                     Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, since: now, accent: accent_of(&grid), grid }, self.frame)
                 }
-                None => Slot::Failed,
+                None => Slot::Failed(Instant::now(), if let Some(Slot::Failed(_, times)) = self.map.get(&key) { times + 1 } else { 0 }),
             };
             self.map.insert(key, slot);
             if n == 5 {
@@ -193,6 +214,44 @@ impl ArtCache {
 
 fn small(t: &Track) -> u32 {
     if matches!(&t.source, Source::YouTube(id) if id.starts_with("channel:")) { FACE } else { THUMB }
+}
+
+/// How long after failing for the first, second... time a picture is asked for again: a minute, 4, 16, then every hour,
+/// since one that is gone stays gone.
+fn retry_after(times: u32) -> Duration {
+    Duration::from_secs(60 * 4u64.pow(times.min(3)))
+}
+
+/// Which files to delete, last used longest ago first, so the rest fit in `max` bytes.
+fn over_budget(mut files: Vec<(SystemTime, u64, PathBuf)>, max: u64) -> Vec<PathBuf> {
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    let go = files.into_iter().take_while(|(_, len, _)| {
+        let over = total > max;
+        total = total.saturating_sub(*len);
+        over
+    });
+    go.map(|f| f.2).collect()
+}
+
+fn prune(dir: &Path, max: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let files = entries.flatten().filter_map(|e| {
+        let meta = e.metadata().ok().filter(|m| m.is_file())?;
+        Some((meta.modified().ok()?, meta.len(), e.path()))
+    });
+    for path in over_budget(files.collect(), max) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Marks a cached picture as used, once a week at most, so `prune` drops the ones nobody looks at.
+fn used(file: &Path) {
+    if let Ok(f) = std::fs::File::options().append(true).open(file)
+        && f.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > 7 * 86_400))
+    {
+        let _ = f.set_modified(SystemTime::now());
+    }
 }
 
 /// Which to forget once `all` (when each was drawn, its bytes, its name) outgrow `room`: the oldest, a quarter more than
@@ -386,7 +445,7 @@ fn square_on(img: &image::RgbaImage, tile: image::Rgba<u8>, margin: f32) -> imag
 /// Disk cache first, then the network; the decoded, resized image is cached.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR);
+    let dir = art_dir();
     let file = dir.join(format!("{hash:016x}.png"));
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
@@ -395,6 +454,7 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
         let img = if img.width().max(img.height()) > size { img.thumbnail(size, size) } else { img }.to_rgba8();
         // a station logo cached before it had to fill its tile (a tiny icon): look again, once
         if !t.is_radio() || fit_logo(&img).is_some() {
+            used(&file);
             if let Ok(url) = std::fs::read_to_string(&url_file) {
                 LOGO_URLS.lock().unwrap().insert(t.key(), url);
             }
@@ -794,6 +854,23 @@ pub fn cover_uv(aspect: f32, target: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_disk_cache_drops_what_was_used_longest_ago() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-art-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, days) in [("new", 1), ("old", 30), ("mid", 20)] {
+            std::fs::write(dir.join(name), [0; 100]).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(days * 86_400);
+            std::fs::File::options().append(true).open(dir.join(name)).unwrap().set_modified(at).unwrap();
+        }
+        used(&dir.join("old"));
+        prune(&dir, 300);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "it fits");
+        prune(&dir, 250);
+        assert!(!dir.join("mid").exists() && dir.join("old").exists() && dir.join("new").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_logo_on_white_comes_off_it() {

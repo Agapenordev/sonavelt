@@ -272,13 +272,19 @@ fun writeAtomic(file: File, text: String) {
     }
 }
 
+/** Moves a file that couldn't be read to a free name beside it, so an older copy stays: `library.unreadable.json`, then `library.unreadable-2.json`. */
+fun keepUnreadable(file: File): Boolean {
+    val name = file.nameWithoutExtension + ".unreadable"
+    return file.renameTo(generateSequence(1) { it + 1 }.map { File(file.parentFile, if (it == 1) "$name.json" else "$name-$it.json") }.first { !it.exists() })
+}
+
 /** After `lib` failed to load from `file`: saves an empty sync snapshot with `resetSnapshot`, then moves the file to
  *  `library.unreadable.json`, in that order, so no launch can find an empty library beside a full snapshot, which would
  *  remove every song from your other devices. Clears `loadFailed` only when both worked; else the next launch tries again. */
 fun setAsideUnreadable(lib: Library, file: File, resetSnapshot: () -> Throwable?): Throwable? {
     lib.loadFailed = true
     resetSnapshot()?.let { return it }
-    if (file.exists() && !file.renameTo(File(file.parentFile, Library.UNREADABLE))) return IOException("Couldn't move ${file.name} aside")
+    if (file.exists() && !keepUnreadable(file)) return IOException("Couldn't move ${file.name} aside")
     lib.loadFailed = false
     return null
 }

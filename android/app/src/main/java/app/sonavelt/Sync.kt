@@ -756,14 +756,9 @@ data class SyncState(
         private val stateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
         /** Null when there is no state file (sync is off) or it can't be read: that one is moved aside, since it holds this device's only copy of the key. */
-        fun load(file: File): SyncState? = runCatching { stateJson.decodeFromString<SyncState>(file.readText()) }.onFailure { if (file.exists()) setAside(file) }.getOrNull()?.also { st ->
+        fun load(file: File): SyncState? = runCatching { stateJson.decodeFromString<SyncState>(file.readText()) }.onFailure { if (file.exists()) keepUnreadable(file) }.getOrNull()?.also { st ->
             st.snapshot.lists = byId<ListDoc<TrackEntry>>().apply { putAll(st.snapshot.lists) }
             st.snapshot.videoLists = byId<ListDoc<ClipEntry>>().apply { putAll(st.snapshot.videoLists) }
-        }
-
-        private fun setAside(file: File) {
-            val free = generateSequence(1) { it + 1 }.map { File(file.parentFile, if (it == 1) "sync.unreadable.json" else "sync.unreadable-$it.json") }.first { !it.exists() }
-            file.renameTo(free)
         }
 
         fun save(file: File, text: String): Result<Unit> = runCatching { writeAtomic(file, text) }

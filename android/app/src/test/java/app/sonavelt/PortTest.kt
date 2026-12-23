@@ -33,6 +33,16 @@ class PortTest {
         assertTrue(lib.dismissed(yt("Sahara (Phonk)", "x")) && !lib.dismissed(yt("Runaway", "AURORA")))
     }
 
+    @Test fun pictureCacheDropsWhatWasUsedLongestAgo() {
+        val dir = java.nio.file.Files.createTempDirectory("art").toFile()
+        listOf("new" to 3, "old" to 1, "mid" to 2).forEach { (name, day) -> java.io.File(dir, name).apply { writeBytes(ByteArray(100)); setLastModified(day * 86_400_000L) } }
+        prune(dir, 300)
+        assertEquals(3, dir.list()!!.size)
+        prune(dir, 250)
+        assertEquals(setOf("mid", "new"), dir.list()!!.toSet())
+        dir.deleteRecursively()
+    }
+
     @Test fun unheartingAndHidingDismiss() {
         val lib = Library()
         val s = yt("NEW SAMARA - YA 7OUMA", "Samara Officiel")
