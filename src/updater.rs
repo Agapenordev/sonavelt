@@ -1,10 +1,14 @@
 //! Self-update from GitHub releases: find a newer tag, download the build for this system, swap
 //! it in place of the running one, restart. Blocking calls; run them on a worker thread.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const REPO: &str = "Agapenordev/sonavelt";
+/// Longest a download may go without a byte before it fails; a dead connection must not hang the install.
+pub(crate) const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+/// No release build is this big; a download that reaches the limit is cut short, not complete.
+const MAX_DOWNLOAD: u64 = 200 << 20;
 /// Release asset holding the build for this system, in the form this copy runs from.
 fn asset() -> &'static str {
     if cfg!(windows) {
@@ -75,21 +79,44 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Download the release binary and replace `exe` with it. The running process keeps its copy;
 /// the new one takes effect on restart.
 pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
-    let resp = ureq::get(&r.url).set("User-Agent", "sonavelt-updater").call().map_err(|e| format!("Download failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader().take(200 << 20).read_to_end(&mut bytes).map_err(|e| format!("Download failed: {e}"))?;
+    let resp = ureq::get(&r.url).set("User-Agent", "sonavelt-updater").timeout_read(STALL).call().map_err(|e| format!("Download failed: {e}"))?;
+    let expected = resp.header("Content-Length").and_then(|l| l.parse::<u64>().ok());
+    let bytes = read_capped(resp.into_reader(), MAX_DOWNLOAD, expected)?;
     // never swap in something that isn't an executable for this system (an error page, a truncated file)
     if bytes.len() < 1 << 20 || !bytes.starts_with(MAGIC) {
         return Err("The download wasn't a valid Sonavelt build".into());
     }
     let tmp = exe.with_extension("new");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("Couldn't write the update: {e}"))?;
+    write_synced(&tmp, &bytes).map_err(|e| format!("Couldn't write the update: {e}"))?;
+    replace(&tmp, exe)
+}
+
+/// The whole body of a download. Reaching `cap` or ending short of `expected` (its Content-Length) is an
+/// error: a cut-off file must not be installed as if it were complete.
+pub(crate) fn read_capped(body: impl Read, cap: u64, expected: Option<u64>) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    body.take(cap + 1).read_to_end(&mut bytes).map_err(|e| format!("Download failed: {e}"))?;
+    let len = bytes.len() as u64;
+    if len > cap {
+        return Err("The download is larger than Sonavelt expects, so it wasn't installed".into());
+    }
+    if expected.is_some_and(|n| n != len) {
+        return Err("The download stopped early, so it wasn't installed".into());
+    }
+    Ok(bytes)
+}
+
+/// Write a file that will be run and flush it to disk, so the rename after it can't leave an empty or
+/// partial file under the new name if the power goes.
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
-    replace(&tmp, exe)
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Swap the downloaded file in. A rename is atomic: the old file stays intact until the new one is complete.
@@ -98,7 +125,12 @@ pub(crate) fn replace(tmp: &Path, exe: &Path) -> Result<(), String> {
     std::fs::rename(tmp, exe).map_err(|e| {
         let _ = std::fs::remove_file(tmp);
         format!("Couldn't replace the app (is its folder writable?): {e}")
-    })
+    })?;
+    // the rename itself is only durable once its folder is flushed; best effort, the swap has happened either way
+    if let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Windows won't replace a running .exe, but it will rename it: move it aside, then swap in.
@@ -143,7 +175,15 @@ fn newer(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{changes, newer, notes};
+    use super::{changes, newer, notes, read_capped};
+
+    #[test]
+    fn a_download_must_fit_the_cap_and_reach_its_length() {
+        assert_eq!(read_capped(&b"0123"[..], 4, None).unwrap(), b"0123".to_vec());
+        assert!(read_capped(&b"01234"[..], 4, None).is_err(), "one byte past the cap is refused, not cut short");
+        assert_eq!(read_capped(&b"0123"[..], 10, Some(4)).unwrap(), b"0123".to_vec());
+        assert!(read_capped(&b"0123"[..], 10, Some(10)).is_err(), "ends before its Content-Length");
+    }
 
     #[test]
     fn an_appimage_is_its_own_file_not_the_mount() {
