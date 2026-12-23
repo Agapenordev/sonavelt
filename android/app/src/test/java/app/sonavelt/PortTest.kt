@@ -641,6 +641,8 @@ class PortTest {
         )
         assertEquals(listOf("Rock/Pop" to listOf("aaaaaaaaaaa", "bbbbbbbbbbb"), "Trip-to - Oslo" to listOf("ccccccccccc")), b.lists.map { (n, c) -> n to ids(c) })
         assertEquals(listOf("ddddddddddd"), ids(b.later))
+        val listed = brought("Watch later-videos.csv" to table("ddddddddddd"), "playlists.csv" to "Playlist ID,Add new videos to top,Playlist Title (Original),Playlist Title (Original) Language,Playlist Create Timestamp,Playlist Update Timestamp,Playlist Video Order,Playlist Visibility\nPLaaaaaaaaaaa,True,Watch later,en_US,2026-01-01T00:00:00+00:00,2026-01-01T00:00:00+00:00,Manual,Private\n\n")
+        assertEquals(0 to listOf("ddddddddddd"), listed.lists.size to ids(listed.later))
         // before 2023 a table told about its playlist first
         val old = "Playlist Id,Channel Id,Time Created,Time Updated,Title,Description,Visibility\nPLabc,UCx,2020-01-01 00:00:00 UTC,2020-01-01,Old,,Private\n\nVideo Id,Time Added\naaaaaaaaaaa,2020-01-01 00:00:00 UTC\n"
         assertEquals("Old", brought("Old.csv" to old).lists[0].first)

@@ -276,7 +276,7 @@ impl App {
         let t = ui.ctx().animate_bool_with_time(egui::Id::new("mode"), video, 0.25);
         let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
         let p = ui.painter();
-        p.rect_filled(r, 10, white((14.0 + 14.0 * hov) as u8));
+        p.rect_filled(r, 10, white((18.0 * hov) as u8));
         // one turns into the other: the old mark shrinks away while the new one grows
         for (ic, color, t) in [(fill::MUSIC_NOTES, TEXT, 1.0 - t), (fill::YOUTUBE_LOGO, VIDEO_RED, t)] {
             if t > 0.0 {

@@ -118,8 +118,9 @@ class Takeout {
             // long names are cut
             val own = names.firstOrNull { flat(it) == flat(name) || name.length > 40 && flat(it).startsWith(flat(name)) }
             when {
-                own == null && name.lowercase() in LATER -> later += clips
-                own == null && name.lowercase().replace("\"", "") in LIKED -> liked += clips
+                // some accounts have them among their playlists, with an id like any other
+                name.lowercase() in LATER -> later += clips
+                name.lowercase().replace("\"", "") in LIKED -> liked += clips
                 else -> lists += (own ?: name) to clips
             }
         }

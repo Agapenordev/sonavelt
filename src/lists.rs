@@ -9,6 +9,8 @@ use takeout::Brought;
 use tube::Do;
 use youtube::Clip;
 
+const NO_LISTS: &str = "No playlists in this file. Google leaves out those of another channel or account: get a file there too";
+
 /// The videos that play one after another, from a playlist's page.
 pub(crate) struct Line {
     pub(crate) name: String,
@@ -699,6 +701,10 @@ impl App {
                 ui.add_space(12.0);
                 let note = "What you already have stays. Names and pictures fill in over the next minutes";
                 ui.label(RichText::new(note).size(13.0).color(MUTED));
+                if b.lists.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(NO_LISTS).size(13.0).color(MUTED));
+                }
                 ui.add_space(20.0);
                 let any = parts(b).iter().zip(im.skip).any(|(p, skip)| p.2 > 0 && !skip);
                 ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {

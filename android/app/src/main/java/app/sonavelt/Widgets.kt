@@ -362,7 +362,7 @@ private fun ModeButton(app: AppState) {
     LaunchedEffect(Unit) { t.animateTo(1f, tween(280)) }
     val music = app.onVideos != t.value > 0.5f
     Box(
-        Modifier.mark(app, "sides").size(40.dp, 36.dp).clip(RoundedCornerShape(10.dp)).background(white((18 + 14 * h).toInt())).tap(src) { app.side(!app.onVideos) }
+        Modifier.mark(app, "sides").size(40.dp, 36.dp).clip(RoundedCornerShape(10.dp)).background(white((18 * h).toInt())).tap(src) { app.side(!app.onVideos) }
             .semantics { contentDescription = if (app.onVideos) "Switch to Music" else "Switch to YouTube" },
         contentAlignment = Alignment.Center,
     ) {

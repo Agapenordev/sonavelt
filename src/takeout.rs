@@ -145,9 +145,10 @@ impl Brought {
             let low = name.to_lowercase();
             // long names are cut
             let own = t.names.iter().find(|n| flat(n) == flat(&name) || name.chars().count() > 40 && flat(n).starts_with(&flat(&name)));
-            if own.is_none() && LATER.contains(&low.as_str()) {
+            // some accounts have them among their playlists, with an id like any other
+            if LATER.contains(&low.as_str()) {
                 self.later.extend(clips);
-            } else if own.is_none() && LIKED.contains(&low.replace('"', "").as_str()) {
+            } else if LIKED.contains(&low.replace('"', "").as_str()) {
                 self.liked.extend(clips);
             } else {
                 self.lists.push((own.cloned().unwrap_or(name), clips));
@@ -347,6 +348,9 @@ mod tests {
             [("Rock/Pop", vec!["aaaaaaaaaaa", "bbbbbbbbbbb"]), ("Trip-to - Oslo", vec!["ccccccccccc"])]
         );
         assert_eq!(ids(&b.later), ["ddddddddddd"]);
+        let listed = "Playlist ID,Add new videos to top,Playlist Title (Original),Playlist Title (Original) Language,Playlist Create Timestamp,Playlist Update Timestamp,Playlist Video Order,Playlist Visibility\nPLaaaaaaaaaaa,True,Watch later,en_US,2026-01-01T00:00:00+00:00,2026-01-01T00:00:00+00:00,Manual,Private\n\n";
+        let b = from(&[("Watch later-videos.csv", &table(&["ddddddddddd"])), ("playlists.csv", listed)]);
+        assert_eq!((b.lists.len(), ids(&b.later)), (0, vec!["ddddddddddd"]));
         // before 2023 a table told about its playlist first
         let old = "Playlist Id,Channel Id,Time Created,Time Updated,Title,Description,Visibility\nPLabc,UCx,2020-01-01 00:00:00 UTC,2020-01-01,Old,,Private\n\nVideo Id,Time Added\naaaaaaaaaaa,2020-01-01 00:00:00 UTC\n";
         assert_eq!(from(&[("Old.csv", old)]).lists[0].0, "Old");

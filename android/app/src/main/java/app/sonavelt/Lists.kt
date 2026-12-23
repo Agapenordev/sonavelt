@@ -372,6 +372,7 @@ private fun Found(app: AppState, b: Brought) {
     T("Found in your file", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     for ((glyph, label, n) in parts) TickRow(label !in skip, glyph, label, grouped(n)) { skip = if (label in skip) skip - label else skip + label }
     T("What you already have stays. Names and pictures fill in over the next minutes", 13, MUTED, lines = 2, modifier = Modifier.padding(vertical = 10.dp))
+    if (b.lists.isEmpty()) T("No playlists in this file. Google leaves out those of another channel or account: get a file there too", 13, MUTED, lines = 3, modifier = Modifier.padding(bottom = 10.dp))
     val any = parts.any { it.second !in skip }
     Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Cancel", white(26), TEXT, null, Modifier.weight(1f)) { app.closeBring() }
