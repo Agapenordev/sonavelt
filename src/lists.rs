@@ -438,10 +438,10 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if !clips.is_empty() {
-                if pill(ui, &format!("{}  Play all", icon::PLAY), TEXT, INK).clicked() {
+                if round_play(ui, TEXT, false).on_hover_text("Play all").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), false));
                 }
-                if pill(ui, &format!("{}  Shuffle", icon::SHUFFLE), white(26), TEXT).clicked() {
+                if icon_btn(ui, icon::SHUFFLE, None, 40.0).on_hover_text("Shuffle").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), true));
                 }
             }
@@ -574,6 +574,7 @@ impl App {
         self.save_window(ctx);
         self.name_window(ctx);
         self.import_window(ctx);
+        self.about_window(ctx);
     }
 
     /// Which playlists a video is in, and putting it in more.

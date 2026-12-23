@@ -95,19 +95,85 @@ pub struct Found {
     pub more: Option<String>,
     /// Channels a search found
     pub channels: Vec<Channel>,
+    /// The orders a channel's videos come in, and what to ask for each
+    pub orders: Vec<(String, String)>,
 }
 
-/// A channel's page, with its newest videos.
+/// The parts of a channel's page. Its Shorts are left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tab {
+    #[default]
+    Home,
+    Videos,
+    Playlists,
+    Posts,
+}
+
+/// A channel's page: who it is, and what its Home shows.
 #[derive(Clone, Debug, Default)]
 pub struct ChannelPage {
     pub channel: Channel,
+    pub verified: bool,
     pub banner: Option<String>,
     pub about: String,
     /// "257 videos"
     pub count: String,
-    /// The orders its videos come in, and what to ask for each
-    pub orders: Vec<(String, String)>,
-    pub found: Found,
+    /// The first of its links, and "and 3 more links"
+    pub link: Option<(String, String)>,
+    pub links: String,
+    /// What to ask for all it says about itself
+    pub more: Option<String>,
+    /// The parts it has besides Home, and what to ask for each
+    pub tabs: Vec<(Tab, String)>,
+    pub shelves: Vec<Shelf>,
+}
+
+/// A line on a channel's Home, or everything on one of its other parts.
+#[derive(Clone, Debug, Default)]
+pub struct Shelf {
+    pub title: String,
+    pub clips: Vec<Clip>,
+    pub sets: Vec<Set>,
+    pub posts: Vec<Post>,
+    pub more: Option<String>,
+}
+
+/// A playlist as a channel shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Set {
+    pub id: String,
+    pub name: String,
+    /// "11 videos"
+    pub count: String,
+    pub cover: Option<String>,
+}
+
+/// Something a channel wrote.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Post {
+    pub id: String,
+    pub text: String,
+    pub links: Vec<(Range<usize>, Link)>,
+    pub age: String,
+    pub likes: String,
+    /// Its pictures, and how wide each is for its height
+    pub pictures: Vec<(String, f32)>,
+    pub clip: Option<Clip>,
+    /// What a poll lets you choose from
+    pub choices: Vec<String>,
+}
+
+/// All a channel says about itself.
+#[derive(Clone, Debug, Default)]
+pub struct About {
+    pub text: String,
+    /// What each link is called, how it reads and where it leads
+    pub links: Vec<(String, String, String)>,
+    pub address: String,
+    /// "Joined Feb 12, 2015"
+    pub joined: String,
+    pub views: String,
+    pub country: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -151,6 +217,7 @@ pub enum Link {
     /// Seconds into this video
     Time(f64),
     Video(String),
+    Channel(String),
     Web(String),
 }
 
@@ -182,6 +249,8 @@ const PLAYLISTS_TAB: &str = "EglwbGF5bGlzdHPyBgQKAkIA";
 const NEW_VIDEOS: &str = "EgQIBBAB";
 /// A channel's videos, newest first.
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
+/// A search among a channel's videos.
+const SEARCH_TAB: &str = "EgZzZWFyY2jyBgQKAloA";
 
 /// What the home page can show instead of videos picked for you.
 pub const TOPICS: [&str; 12] = ["Gaming", "News", "Documentary", "Science", "Technology", "Comedy", "Sports", "Cooking", "Nature", "Travel", "Cars", "Podcast"];
@@ -353,7 +422,36 @@ pub fn page(id: &str) -> Result<Page, String> {
 }
 
 pub fn channel(id: &str) -> Result<ChannelPage, String> {
-    parse_channel(&ask("browse", json!({ "browseId": id, "params": VIDEOS_TAB }))?, id).ok_or_else(|| "This channel isn't available".into())
+    parse_channel(&ask("browse", json!({ "browseId": id }))?, id).ok_or_else(|| "This channel isn't available".into())
+}
+
+/// A channel's videos, newest first.
+pub fn videos_of(id: &str) -> Result<Found, String> {
+    let answer = ask("browse", json!({ "browseId": id, "params": VIDEOS_TAB }))?;
+    let (of, _) = whose(&answer, id).ok_or("This channel isn't available")?;
+    let tab = under(&answer, "richGridRenderer").into_iter().next().unwrap_or(&Value::Null);
+    let order = |c: &&Value| Some((words(&json!({ "simpleText": c["text"] })), under(c, "token").first()?.as_str()?.to_owned()));
+    Ok(Found { orders: under(&tab["header"], "chipViewModel").iter().filter_map(order).collect(), ..uploads(tab, &of) })
+}
+
+/// A channel's videos about `words`.
+pub fn search_in(id: &str, words: &str) -> Result<Found, String> {
+    let answer = ask("browse", json!({ "browseId": id, "params": SEARCH_TAB, "query": words }))?;
+    let mut found = found(&answer["contents"]);
+    found.clips.retain(|c| !c.is_short());
+    Ok(found)
+}
+
+/// One of the other parts of a channel's page, or more of it: `of` is what the page or the part said to ask for.
+pub fn part_of(channel: &Channel, of: &str, further: bool) -> Result<Shelf, String> {
+    let answer = ask("browse", if further { json!({ "continuation": of }) } else { json!({ "browseId": channel.id, "params": of }) })?;
+    // the head of the page has more to ask for too
+    let list = if answer["contents"].is_object() { &answer["contents"] } else { &answer };
+    Ok(Shelf { more: next(list), ..shelf(list, channel) })
+}
+
+pub fn about(more: &str) -> Result<About, String> {
+    parse_about(&ask("browse", json!({ "continuation": more }))?).ok_or_else(|| "YouTube's answer couldn't be read".into())
 }
 
 /// A channel's videos in another order, or the ones after those already there.
@@ -380,7 +478,7 @@ pub fn newest(channel_id: &str) -> Result<Vec<Clip>, String> {
 /// `newest` from the channel's own page, for when the feeds are down. When they came out is only about right.
 pub fn latest(channel_id: &str, now: u64) -> Result<Vec<Clip>, String> {
     let dated = |c: Clip| Clip { published: since(&c.age).map_or(0, |s| now.saturating_sub(s)), ..c };
-    Ok(channel(channel_id)?.found.clips.into_iter().take(15).map(dated).collect())
+    Ok(videos_of(channel_id)?.clips.into_iter().take(15).map(dated).collect())
 }
 
 /// What up to 50 videos are called, whose they are and how long: YouTube makes a playlist of any videos you name, and a
@@ -536,7 +634,7 @@ fn channel_id(v: &Value) -> String {
 
 fn found(answer: &Value) -> Found {
     let clips = unique(under(answer, "videoRenderer").into_iter().filter_map(from_search));
-    Found { clips, more: next(answer), channels: under(answer, "channelRenderer").into_iter().filter_map(from_channel).collect() }
+    Found { clips, more: next(answer), channels: under(answer, "channelRenderer").into_iter().filter_map(from_channel).collect(), orders: vec![] }
 }
 
 /// What to ask for the rest of a list.
@@ -564,10 +662,11 @@ fn from_channel(v: &Value) -> Option<Channel> {
 /// A list on a channel's own page, which doesn't say whose the videos are.
 fn uploads(answer: &Value, of: &Channel) -> Found {
     let own = |c: Clip| Clip { channel: of.name.clone(), channel_id: of.id.clone(), avatar: of.avatar.clone(), ..c };
-    Found { clips: unique(under(answer, "lockupViewModel").into_iter().filter_map(from_lockup).map(own)), more: next(answer), channels: vec![] }
+    Found { clips: unique(under(answer, "lockupViewModel").into_iter().filter_map(from_lockup).map(own)), more: next(answer), ..Default::default() }
 }
 
-fn parse_channel(answer: &Value, id: &str) -> Option<ChannelPage> {
+/// Whose page an answer is, and how many videos they have.
+fn whose(answer: &Value, id: &str) -> Option<(Channel, String)> {
     let meta = &answer["metadata"]["channelMetadataRenderer"];
     let header = &answer["header"]["pageHeaderRenderer"];
     let mut channel = Channel {
@@ -586,15 +685,111 @@ fn parse_channel(answer: &Value, id: &str) -> Option<ChannelPage> {
             count = text;
         }
     }
-    let tab = under(answer, "richGridRenderer").into_iter().next().unwrap_or(&Value::Null);
-    let order = |c: &&Value| Some((words(&json!({ "simpleText": c["text"] })), under(c, "token").first()?.as_str()?.to_owned()));
+    Some((channel, count))
+}
+
+fn parse_channel(answer: &Value, id: &str) -> Option<ChannelPage> {
+    let (channel, count) = whose(answer, id)?;
+    let header = &answer["header"]["pageHeaderRenderer"]["content"]["pageHeaderViewModel"];
+    let first = &header["attribution"]["attributionViewModel"];
+    let tabs = under(answer, "tabRenderer").into_iter().filter_map(|t| {
+        let tab = match t["title"].as_str()? {
+            "Videos" => Tab::Videos,
+            "Playlists" => Tab::Playlists,
+            "Posts" => Tab::Posts,
+            _ => return None,
+        };
+        Some((tab, t["endpoint"]["browseEndpoint"]["params"].as_str()?.to_owned()))
+    });
+    let shelves = under(&answer["contents"], "shelfRenderer").into_iter().map(|s| Shelf { title: words(&s["title"]), ..shelf(s, &channel) });
     Some(ChannelPage {
+        verified: under(&header["title"], "imageName").iter().any(|i| i.as_str().is_some_and(|i| i.starts_with("CHECK_CIRCLE"))),
         banner: under(header, "imageBannerViewModel").first().and_then(|b| picture(&b["image"]["sources"])),
-        about: meta["description"].as_str().unwrap_or_default().trim().to_owned(),
+        about: answer["metadata"]["channelMetadataRenderer"]["description"].as_str().unwrap_or_default().trim().to_owned(),
         count,
-        orders: under(&tab["header"], "chipViewModel").iter().filter_map(order).collect(),
-        found: uploads(tab, &channel),
+        link: described(&first["text"], "").1.into_iter().find_map(|(_, l)| if let Link::Web(to) = l { Some((words(&first["text"]), to)) } else { None }),
+        links: words(&first["suffix"]),
+        more: under(header, "continuationCommand").iter().find_map(|c| c["token"].as_str()).map(str::to_owned),
+        tabs: tabs.collect(),
+        // those of Shorts, members and other channels come out empty
+        shelves: shelves.filter(|s| !s.clips.is_empty() || !s.sets.is_empty() || !s.posts.is_empty()).collect(),
         channel,
+    })
+}
+
+/// The videos, playlists and posts in a part of a channel's page.
+fn shelf(v: &Value, of: &Channel) -> Shelf {
+    let lockups = under(v, "lockupViewModel");
+    // videos made with others say whose they are
+    let own = |c: Clip| if c.channel.is_empty() { Clip { channel: of.name.clone(), channel_id: of.id.clone(), ..c } } else { c };
+    let set = |l: &&Value| {
+        let count = under(&l["contentImage"], "thumbnailBadgeViewModel").iter().filter_map(|b| b["text"].as_str()).find(|t| t.contains(" video"));
+        Some(Set {
+            id: l["contentId"].as_str().filter(|id| id.starts_with("PL") && l["contentType"] == "LOCKUP_CONTENT_TYPE_PLAYLIST")?.to_owned(),
+            name: words(&l["metadata"]["lockupMetadataViewModel"]["title"]),
+            count: count.unwrap_or_default().to_owned(),
+            cover: under(&l["contentImage"], "sources").into_iter().find_map(picture),
+        })
+    };
+    let posts = [under(v, "backstagePostRenderer"), under(v, "postRenderer")].concat();
+    Shelf {
+        clips: unique(lockups.iter().filter_map(|l| from_lockup(l)).filter(|c| !c.is_short()).map(own)),
+        sets: lockups.iter().filter_map(set).collect(),
+        posts: posts.into_iter().filter_map(from_post).collect(),
+        ..Default::default()
+    }
+}
+
+fn from_post(v: &Value) -> Option<Post> {
+    let (mut text, mut links) = (String::new(), vec![]);
+    for run in v["contentText"]["runs"].as_array().into_iter().flatten() {
+        // marks for the order of reading, which have no picture
+        let part: String = run["text"].as_str()?.chars().filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}')).collect();
+        let to = &run["navigationEndpoint"];
+        let link = if let Some(id) = to["watchEndpoint"]["videoId"].as_str() {
+            Some(Link::Video(id.to_owned()))
+        } else if let Some(id) = to["browseEndpoint"]["browseId"].as_str().filter(|id| is_channel(id)) {
+            Some(Link::Channel(id.to_owned()))
+        } else {
+            to["urlEndpoint"]["url"].as_str().and_then(outside).map(Link::Web)
+        };
+        let from = text.chars().count();
+        text += &part;
+        links.extend(link.map(|l| (from..text.chars().count(), l)));
+    }
+    let with = &v["backstageAttachment"];
+    let wide = |s: &Value| {
+        let best = s.as_array()?.iter().max_by_key(|s| s["width"].as_u64().unwrap_or(0))?;
+        Some((picture(s)?, best["width"].as_f64()? as f32 / best["height"].as_f64().filter(|h| *h > 0.0)? as f32))
+    };
+    Some(Post {
+        id: v["postId"].as_str()?.to_owned(),
+        text,
+        links,
+        age: words(&v["publishedTimeText"]),
+        likes: words(&v["voteCount"]),
+        pictures: under(with, "backstageImageRenderer").iter().filter_map(|i| wide(&i["image"]["thumbnails"])).collect(),
+        clip: from_search(&with["videoRenderer"]),
+        choices: under(with, "choices").into_iter().filter_map(Value::as_array).flatten().map(|c| words(&c["text"])).collect(),
+    })
+}
+
+fn parse_about(answer: &Value) -> Option<About> {
+    let a = under(answer, "aboutChannelViewModel").into_iter().next()?;
+    let link = |l: &Value| {
+        let l = &l["channelExternalLinkViewModel"];
+        let to = under(&l["link"], "urlEndpoint").first().and_then(|e| outside(e["url"].as_str()?));
+        let reads = words(&l["link"]);
+        Some((words(&l["title"]), reads.clone(), to.or_else(|| (!reads.is_empty()).then(|| format!("https://{reads}")))?))
+    };
+    let said = |key: &str| a[key].as_str().unwrap_or_default().to_owned();
+    Some(About {
+        text: said("description").trim().to_owned(),
+        links: a["links"].as_array().into_iter().flatten().filter_map(link).collect(),
+        address: said("displayCanonicalChannelUrl"),
+        joined: words(&a["joinedDateText"]),
+        views: said("viewCountText"),
+        country: said("country"),
     })
 }
 
@@ -854,6 +1049,50 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_s_page_is_read_part_by_part() {
+        let id = "UCaaaaaaaaaaaaaaaaaaaaaa";
+        let post = json!({ "postId": "Ugk1", "publishedTimeText": { "simpleText": "2 days ago" }, "voteCount": { "simpleText": "1.2K" },
+            "contentText": { "runs": [{ "text": "New one: " }, { "text": "watch", "navigationEndpoint": { "watchEndpoint": { "videoId": "aaaaaaaaaaa" } } }] },
+            "backstageAttachment": { "backstageImageRenderer": { "image": { "thumbnails": [
+                { "url": "https://e.com/s.jpg", "width": 100, "height": 50 }, { "url": "https://e.com/l.jpg", "width": 800, "height": 400 }] } } } });
+        let set = json!({ "contentId": "PLa", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+            "contentImage": { "thumbnailBadgeViewModel": { "text": "11 videos" }, "image": { "sources": [{ "url": "https://e.com/c.jpg", "width": 1 }] } },
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Talks" } } } });
+        let page = json!({
+            "metadata": { "channelMetadataRenderer": { "title": "Someone", "description": "Short.\nThen more." } },
+            "header": { "pageHeaderRenderer": { "content": { "pageHeaderViewModel": {
+                "title": { "attachmentRuns": [{ "imageName": "CHECK_CIRCLE_FILLED" }] },
+                "metadata": { "metadataParts": [
+                    { "text": { "content": "@some" } }, { "text": { "content": "1M subscribers" } }, { "text": { "content": "257 videos" } }] },
+                "attribution": { "attributionViewModel": { "suffix": { "content": "and 3 more links" } } },
+                "more": { "continuationCommand": { "token": "about" } } } } } },
+            "contents": [
+                { "tabRenderer": { "title": "Home" } },
+                { "tabRenderer": { "title": "Shorts", "endpoint": { "browseEndpoint": { "params": "s" } } } },
+                { "tabRenderer": { "title": "Posts", "endpoint": { "browseEndpoint": { "params": "p" } } } },
+                { "shelfRenderer": { "title": { "simpleText": "Playlists" }, "content": { "lockupViewModel": set } } },
+                { "shelfRenderer": { "title": { "simpleText": "Shorts" }, "content": {} } },
+                { "shelfRenderer": { "title": { "simpleText": "Posts" }, "content": { "postRenderer": post } } }] });
+        let p = parse_channel(&page, id).unwrap();
+        assert_eq!((p.channel.handle.as_str(), p.channel.subscribers.as_str(), p.count.as_str()), ("@some", "1M subscribers", "257 videos"));
+        assert!(p.verified);
+        assert_eq!((p.links.as_str(), p.more.as_deref(), p.tabs), ("and 3 more links", Some("about"), vec![(Tab::Posts, "p".to_owned())]));
+        // what has nothing to show, like Shorts, isn't there
+        assert_eq!(p.shelves.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Playlists", "Posts"]);
+        assert_eq!((p.shelves[0].sets[0].name.as_str(), p.shelves[0].sets[0].count.as_str()), ("Talks", "11 videos"));
+        let post = &p.shelves[1].posts[0];
+        assert_eq!((post.text.as_str(), &post.links), ("New one: watch", &vec![(9..14, Link::Video("aaaaaaaaaaa".into()))]));
+        assert_eq!(post.pictures, [("https://e.com/l.jpg".to_owned(), 2.0)]);
+
+        let about = json!({ "aboutChannelViewModel": { "description": "All of it", "country": "Norway", "viewCountText": "5 views",
+            "joinedDateText": { "content": "Joined Aug 7, 2018" }, "links": [{ "channelExternalLinkViewModel": {
+                "title": { "content": "Site" }, "link": { "content": "example.com" } } }] } });
+        let a = parse_about(&about).unwrap();
+        assert_eq!((a.text.as_str(), a.country.as_str(), a.joined.as_str()), ("All of it", "Norway", "Joined Aug 7, 2018"));
+        assert_eq!(a.links, [("Site".to_owned(), "example.com".to_owned(), "https://example.com".to_owned())]);
+    }
+
+    #[test]
     fn a_filter_is_written_as_youtube_reads_it() {
         assert_eq!(Filter::default().params(), "EgIQAQ==");
         assert_eq!(Filter { date: 3, ..Default::default() }.params(), NEW_VIDEOS);
@@ -1062,18 +1301,33 @@ mod tests {
         assert!(!replies.list.is_empty());
         assert!(comments(&c.more.unwrap(), "").unwrap().list[0].id != c.list[0].id);
         assert!(page("8jLOx1hD3_o").unwrap().chapters.len() > 5);
-        let c = channel(&p.channel_id).unwrap();
-        println!("{:?} {} {:?} {:?}", c.channel, c.count, c.banner, c.orders.iter().map(|o| &o.0).collect::<Vec<_>>());
-        assert!(c.channel.handle.starts_with('@') && !c.channel.subscribers.is_empty() && c.channel.avatar.is_some() && c.orders.len() == 3);
-        assert!(c.found.clips.len() >= 20 && c.found.clips[0].channel == c.channel.name);
-        assert!(channel_more(&c.orders[1].1, &c.channel).unwrap().clips[0].id != c.found.clips[0].id);
-        assert!(channel_more(&c.found.more.unwrap(), &c.channel).unwrap().clips.len() >= 5);
+        let id = "UCMOqf8ab-42UUQIdVoKwjlQ";
+        let c = channel(id).unwrap();
+        println!("{:?} {} {:?} {:?} {:?}", c.channel, c.count, c.banner, c.link, c.shelves.iter().map(|s| &s.title).collect::<Vec<_>>());
+        assert!(c.channel.handle.starts_with('@') && !c.channel.subscribers.is_empty() && c.channel.avatar.is_some() && c.verified);
+        assert!(!c.shelves.is_empty() && c.tabs[0].0 == Tab::Videos && !c.links.is_empty());
+        let told = about(c.more.as_deref().unwrap()).unwrap();
+        assert!(!told.links.is_empty() && told.joined.starts_with("Joined ") && told.address.contains('@'), "{told:?}");
+        let found = videos_of(id).unwrap();
+        assert!(found.clips.len() >= 20 && found.clips[0].channel == c.channel.name && found.orders.len() == 3);
+        assert!(channel_more(&found.orders[1].1, &c.channel).unwrap().clips[0].id != found.clips[0].id);
+        assert!(channel_more(&found.more.unwrap(), &c.channel).unwrap().clips.len() >= 5);
+        assert!(!search_in(id, "bridge").unwrap().clips.is_empty());
+        for (tab, of) in &c.tabs[1..] {
+            let part = part_of(&c.channel, of, false).unwrap();
+            println!("{tab:?}: {} playlists, {} posts, more: {}", part.sets.len(), part.posts.len(), part.more.is_some());
+            assert!(if *tab == Tab::Posts {
+                !part.posts.is_empty()
+            } else {
+                !part.sets.is_empty() && part.sets.iter().all(|s| s.cover.is_some() && !s.count.is_empty())
+            });
+        }
         // the feeds have days when YouTube sends none
-        let new = newest(&p.channel_id).or_else(|e| latest(&p.channel_id, 1 << 31).inspect(|_| println!("feed: {e}"))).unwrap();
+        let new = newest(id).or_else(|e| latest(id, 1 << 31).inspect(|_| println!("feed: {e}"))).unwrap();
         assert!(new.len() == 15 && new.iter().all(|c| c.published > 0));
         assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         let found = search("practical engineering", Filter::default()).unwrap();
-        assert!(found.channels[0].id == "UCMOqf8ab-42UUQIdVoKwjlQ" && found.channels.len() > 3);
+        assert!(found.channels[0].id == id && found.channels.len() > 3);
         let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1, unwatched: false }).unwrap();
         assert!(long.clips.len() >= 5 && long.clips.iter().all(|c| c.length > 1190.0), "{:?}", long.clips);
         assert!(topic("Science").unwrap().clips.len() >= 10);

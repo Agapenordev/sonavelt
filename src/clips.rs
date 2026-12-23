@@ -5,7 +5,7 @@ use channels::News;
 use empty::Ghost;
 use std::hash::Hash;
 use tube::{Do, List};
-use youtube::{Channel, ChannelPage, Clip, Filter, Found};
+use youtube::{Channel, Clip, Filter, Found};
 
 /// A channel's picture among what a search found
 const FACE: f32 = 104.0;
@@ -27,9 +27,7 @@ pub(crate) struct Shelf {
     from: HashSet<String>,
     /// When the feed was made. None once there's more to make it from: it's made again when you next come to it.
     pub(crate) fed: Option<Instant>,
-    pages: HashMap<String, Result<Arc<ChannelPage>, String>>,
-    /// The order a channel's videos are in, by its place among `ChannelPage::orders`
-    order: HashMap<String, usize>,
+    pub(crate) pages: channel::Pages,
     pub(crate) news: News,
     /// Your channels' newest videos, as the Subscriptions page shows them
     pub(crate) new: Vec<Clip>,
@@ -51,8 +49,7 @@ impl Default for Shelf {
             home: List::Feed,
             from: HashSet::new(),
             fed: None,
-            pages: HashMap::new(),
-            order: HashMap::new(),
+            pages: Default::default(),
             news: News::load(),
             new: vec![],
             ask_at: Instant::now(),
@@ -172,8 +169,8 @@ pub(crate) fn menu_button(ui: &Ui, lib: &Library, c: &Clip, at: egui::Pos2, on: 
     egui::Popup::menu(&resp).show(|ui| clip_menu(ui, lib, c, from, act));
 }
 
-/// A video in a grid: its still, title, channel, views and age.
-fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, act: &mut Option<Do>) -> egui::Response {
+/// A video in a grid: its still, title, channel, views and age. On the page of channel `of`, its own don't say whose they are.
+pub(crate) fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, of: &str, r: Rect, act: &mut Option<Do>) -> egui::Response {
     let resp = ui.interact(r, ui.id().with(&c.id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let inside = ui.rect_contains_pointer(r);
     let h = ui.ctx().animate_bool_with_time(resp.id, inside || resp.has_focus(), 0.15);
@@ -183,8 +180,9 @@ fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, act:
     still(p, art, lib, c, pic, 12);
     p.rect_filled(pic, 12, white((16.0 * h) as u8));
     let top = pic.left_bottom() + vec2(0.0, 12.0);
+    let own = !of.is_empty() && c.channel_id == of;
     let mut left = 0.0;
-    if c.avatar.is_some() {
+    if c.avatar.is_some() && !own {
         let who = Rect::from_min_size(top, Vec2::splat(32.0));
         face(p, art, &c.channel_id, &c.channel, &c.avatar, who);
         left = 44.0;
@@ -193,8 +191,8 @@ fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, act:
         }
     }
     let w = r.width() - left - 32.0;
-    let y = top.y + block(p, top + vec2(left, -1.0), &c.title, FontId::new(14.5, semibold()), TEXT, w, 2) + 4.0;
-    if !c.channel.is_empty() {
+    let mut y = top.y + block(p, top + vec2(left, -1.0), &c.title, FontId::new(14.5, semibold()), TEXT, w, 2) + 4.0;
+    if !c.channel.is_empty() && !own {
         let line = Rect::from_min_size(pos2(top.x + left, y), vec2(w, 18.0));
         let name = p.layout_no_wrap(c.channel.clone(), FontId::proportional(13.0), TEXT2).size().x.min(w);
         let who = ui.interact(Rect::from_min_size(line.min, vec2(name, 18.0)), resp.id.with("channel"), Sense::click());
@@ -203,8 +201,9 @@ fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, act:
         if !c.channel_id.is_empty() && who.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *act = Some(Do::Channel(c.channel_id.clone()));
         }
+        y += 18.0;
     }
-    text(p, pos2(top.x + left, y + 18.0), &dotted(&[&c.views, &c.aged(unix_now())]), 13.0, MUTED, w, FontFamily::Proportional);
+    text(p, pos2(top.x + left, y), &dotted(&[&c.views, &c.aged(unix_now())]), 13.0, MUTED, w, FontFamily::Proportional);
     menu_button(ui, lib, c, pos2(r.right() - 12.0, top.y + 9.0), &resp, h, "", act);
     resp
 }
@@ -308,7 +307,7 @@ fn grid(
     lib: &Library,
     salt: impl Hash + std::fmt::Debug,
     clips: &[Clip],
-    (waiting, more): (bool, bool),
+    (waiting, more, of): (bool, bool, &str),
     act: &mut Option<Do>,
     head: impl FnOnce(&mut Ui, &mut ArtCache, &mut Option<Do>),
 ) -> bool {
@@ -345,7 +344,7 @@ fn grid(
                 continue;
             }
             for (i, c) in row.iter().enumerate() {
-                let resp = clip_card(ui, art, lib, c, Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 0.0), size), act);
+                let resp = clip_card(ui, art, lib, c, of, Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 0.0), size), act);
                 // resting on it, not passing under the pointer while the page scrolls
                 if resp.hovered() && act.is_none() && ui.input(|i| i.pointer.time_since_last_movement().min(i.time_since_last_scroll())) > 0.3 {
                     *act = Some(Do::Warm(c.clone()));
@@ -469,15 +468,22 @@ impl App {
             own = news_for(&new, &close, unix_now());
             shelf.from.extend(seeds.iter().cloned());
         }
-        let (list, page) = (list.clone(), if let List::Channel(id, _) = list { shelf.pages.get(id).and_then(|p| p.as_ref().ok()).cloned() } else { None });
+        // whose videos they are, and what to ask for the order they're in
+        let page = if let List::Channel(id, _) = list { shelf.pages.all.get(id).and_then(|p| p.as_ref().ok()).cloned() } else { None };
+        let order = match list {
+            List::Channel(id, n @ 1..) => shelf.lists.get(&List::Channel(id.clone(), 0)).and_then(|h| h.found.orders.get(*n)).map(|o| o.1.clone()),
+            _ => None,
+        };
+        let list = list.clone();
         self.spawn("videos", move || {
             let r = match (&list, next.filter(|_| more)) {
                 (List::Feed, _) => youtube::feed(&seeds, own, &close),
                 (List::Channel(..), Some(next)) => page.ok_or_else(String::new).and_then(|p| youtube::channel_more(&next, &p.channel)),
-                (List::Channel(id, n), None) => match page {
-                    Some(p) if *n > 0 => p.orders.get(*n).ok_or_else(String::new).and_then(|o| youtube::channel_more(&o.1, &p.channel)),
-                    _ => return Msg::Channel(id.clone(), youtube::channel(id)),
+                (List::Channel(id, _), None) => match (page, order) {
+                    (Some(p), Some(order)) => youtube::channel_more(&order, &p.channel),
+                    _ => youtube::videos_of(id),
                 },
+                (List::Within(id, words), None) => youtube::search_in(id, words),
                 (_, Some(next)) => youtube::search_more(&next, if let List::Search(_, f) = &list { *f } else { Filter::default() }),
                 (List::Topic(t), None) => youtube::topic(t),
                 (List::Search(q, f), None) => youtube::search(q, *f),
@@ -529,15 +535,6 @@ impl App {
             Err(_) if more => held.found.more = None,
             Err(e) => held.problem = Some(e),
         }
-    }
-
-    pub(crate) fn channel_found(&mut self, id: String, r: Result<ChannelPage, String>) {
-        let list = List::Channel(id.clone(), 0);
-        self.videos_found(list, false, r.as_ref().map(|p| p.found.clone()).map_err(String::clone));
-        if let Ok(p) = &r {
-            self.named_channels(vec![p.channel.clone()]);
-        }
-        self.tube.shelf.pages.insert(id, r.map(Arc::new));
     }
 
     /// Your channels' names and pictures as they are now.
@@ -642,13 +639,11 @@ impl App {
             // one line: the wheel moves it where it doesn't fit
             ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal().id_salt("topics").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                // in the middle of the page when they all fit
                 let id = ui.id().with("wide");
                 let wide = ui.data(|d| d.get_temp::<f32>(id));
-                let room = ui.clip_rect().width() - 12.0 - wide.unwrap_or(f32::INFINITY);
                 let line = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space((room / 2.0).max(0.0));
+                    ui.add_space(before(ui, wide.unwrap_or(f32::INFINITY)));
                     let from = ui.cursor().left();
                     for (name, list) in std::iter::once(("All", List::Feed)).chain(youtube::TOPICS.iter().map(|t| (*t, List::Topic(t)))) {
                         if topic_chip(ui, name, self.tube.shelf.home == list) {
@@ -664,18 +659,18 @@ impl App {
             });
         });
         ui.add_space(16.0);
-        self.list_page(ui, self.tube.shelf.home.clone());
+        self.list_page(ui, self.tube.shelf.home.clone(), |_, _, _, _| {});
     }
 
-    /// A list that comes from YouTube, with its own head: the channels a search found, or a channel's name and picture.
-    pub(crate) fn list_page(&mut self, ui: &mut Ui, list: List) {
+    /// A list that comes from YouTube, under the channels a search found, or what `head` puts above it.
+    pub(crate) fn list_page(&mut self, ui: &mut Ui, list: List, head: impl FnOnce(&mut Ui, &mut ArtCache, &Library, &mut Option<Do>)) {
         if !self.tube.shelf.lists.contains_key(&list) {
             self.find_videos(&list, false);
         }
         let shelf = &self.tube.shelf;
         let Some(held) = shelf.lists.get(&list) else { return };
-        let page = if let List::Channel(id, _) = &list { shelf.pages.get(id).and_then(|p| p.as_ref().ok()).cloned() } else { None };
-        if held.found.clips.is_empty() && page.is_none() && held.problem.is_some() {
+        let of = if let List::Channel(id, _) | List::Within(id, _) = &list { Some(id.clone()) } else { None };
+        if held.found.clips.is_empty() && of.is_none() && held.problem.is_some() {
             let why = held.problem.clone().unwrap_or_default();
             ui.label(RichText::new(why).size(16.0).color(TEXT2));
             ui.add_space(12.0);
@@ -685,43 +680,26 @@ impl App {
             return;
         }
         let mut act = None;
-        let mut order = None;
-        // a channel's orders share one place on the page
-        let salt = if let List::Channel(id, _) = &list { List::Channel(id.clone(), 0) } else { list.clone() };
-        let state = (held.loading || page.is_none(), held.found.more.is_some());
+        // everything on a channel's page shares one place on it
+        let salt = of.clone().map_or(list.clone(), |id| List::Channel(id, 0));
+        let state = (held.loading, held.found.more.is_some(), of.as_deref().unwrap_or_default());
         let end = grid(ui, &mut self.art, &self.lib, &salt, &held.found.clips, state, &mut act, |ui, art, act| {
             let found = &held.found.channels;
             if !found.is_empty() {
                 ui.horizontal(|ui| {
-                    // a few stand in the middle
-                    let room = ui.available_width() - 12.0 - (found.len() as f32 * 188.0 - 16.0);
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space((room / 2.0).max(0.0));
+                    ui.add_space(before(ui, found.len() as f32 * 188.0 - 16.0));
                     strip(ui, "channels", found.len(), vec2(172.0, 168.0), 58.0, |ui, i, r| channel_card(ui, art, &found[i], r, act));
                 });
                 ui.add_space(20.0);
             }
-            if let (List::Channel(_, n), Some(page)) = (&list, &page) {
-                channel_head(ui, art, &self.lib, page, act);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    for (i, (name, _)) in page.orders.iter().enumerate() {
-                        if topic_chip(ui, name, i == *n) {
-                            order = Some(i);
-                        }
-                    }
-                });
-                ui.add_space(16.0);
-                if held.found.clips.is_empty() && !held.loading {
-                    ui.label(RichText::new("No videos here yet").size(16.0).color(TEXT2));
-                }
+            head(ui, art, &self.lib, act);
+            if let Some(why) = held.problem.as_ref().filter(|_| held.found.clips.is_empty() && !held.loading) {
+                ui.label(RichText::new(why).size(16.0).color(TEXT2));
             }
         });
         if end {
             self.find_videos(&list, true);
-        }
-        if let (Some(i), List::Channel(id, _)) = (order, &list) {
-            self.tube.shelf.order.insert(id.clone(), i);
         }
         if let Some(what) = act {
             self.act(what);
@@ -730,12 +708,7 @@ impl App {
 
     /// What a search found, under what it can be narrowed by.
     pub(crate) fn search_page(&mut self, ui: &mut Ui, q: String) {
-        self.list_page(ui, List::Search(q, self.tube.filter));
-    }
-
-    pub(crate) fn channel_page(&mut self, ui: &mut Ui, id: &str) {
-        let n = self.tube.shelf.order.get(id).copied().unwrap_or(0);
-        self.list_page(ui, List::Channel(id.to_owned(), n));
+        self.list_page(ui, List::Search(q, self.tube.filter), |_, _, _, _| {});
     }
 
     /// What the channels you subscribed to put out, newest first.
@@ -759,11 +732,17 @@ impl App {
             ui.label(RichText::new("No videos found").size(16.0).color(TEXT2));
         }
         let mut act = None;
-        grid(ui, &mut self.art, &self.lib, "subscriptions", &shelf.new, (waiting, false), &mut act, |_, _, _| {});
+        grid(ui, &mut self.art, &self.lib, "subscriptions", &shelf.new, (waiting, false, ""), &mut act, |_, _, _| {});
         if let Some(what) = act {
             self.act(what);
         }
     }
+}
+
+/// The room before something `wide` that stands in the middle of the window, under the search field; none when it doesn't fit.
+fn before(ui: &Ui, wide: f32) -> f32 {
+    let (from, to) = (ui.cursor().left(), ui.clip_rect().right() - 12.0);
+    (ui.ctx().content_rect().center().x - wide / 2.0).min(to - wide).max(from) - from
 }
 
 /// A channel a search found: its picture, round and large, over its name.
@@ -834,37 +813,11 @@ pub(crate) fn filters(ui: &mut Ui, f: &mut Filter) {
     });
 }
 
-fn ticked(ui: &mut Ui, label: &str, on: bool) -> bool {
+pub(crate) fn ticked(ui: &mut Ui, label: &str, on: bool) -> bool {
     let mark = RichText::new(icon::CHECK).color(if on { TEXT } else { Color32::TRANSPARENT });
     let resp = ui.add(egui::Button::new((mark, RichText::new(label).color(if on { TEXT } else { TEXT2 }))).min_size(vec2(152.0, 30.0)));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
     resp.clicked()
-}
-
-/// The top of a channel's page: its banner, who it is, and what it says about itself.
-fn channel_head(ui: &mut Ui, art: &mut ArtCache, lib: &Library, page: &ChannelPage, act: &mut Option<Do>) {
-    let (w, c) = (ui.available_width() - 12.0, &page.channel);
-    if let Some(banner) = picture(&format!("{}-banner", c.id), &page.banner) {
-        let (r, _) = ui.allocate_exact_size(vec2(w, w / 6.2), Sense::hover());
-        match art.get_hi(&banner) {
-            Some(a) => draw_art(ui.painter(), a, r, 14),
-            None => drop(ui.painter().rect_filled(r, 14, white(12))),
-        }
-        ui.add_space(20.0);
-    }
-    let (r, _) = ui.allocate_exact_size(vec2(w, 104.0), Sense::hover());
-    let round = Rect::from_min_size(r.min, Vec2::splat(104.0));
-    match picture(&c.id, &c.avatar).and_then(|who| art.get_hi(&who)) {
-        Some(a) => draw_art(ui.painter(), a, round, 52),
-        None => face(ui.painter(), art, &c.id, &c.name, &c.avatar, round),
-    }
-    let (x, w) = (r.left() + 128.0, w - 128.0 - 150.0);
-    let p = ui.painter();
-    text(p, pos2(x, r.top() + 4.0), &c.name, 28.0, TEXT, w, semibold());
-    text(p, pos2(x, r.top() + 42.0), &dotted(&[&c.handle, &c.subscribers, &page.count]), 14.0, TEXT2, w, FontFamily::Proportional);
-    block(p, pos2(x, r.top() + 66.0), &page.about.split_whitespace().collect::<Vec<_>>().join(" "), FontId::proportional(13.5), MUTED, w, 2);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(Align::Center)), |ui| subscribe_button(ui, lib, c, act));
-    ui.add_space(20.0);
 }
 
 #[cfg(test)]

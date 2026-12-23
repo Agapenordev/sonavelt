@@ -247,44 +247,6 @@ private fun RailHead(title: String, action: @Composable () -> Unit) = Row(Modifi
 
 private data class Kept(val glyph: String, val label: String, val n: Int, val view: View)
 
-/** A channel: its banner, who it is, and its videos in the order you pick. */
-@Composable
-fun ChannelPage(app: AppState, id: String) {
-    val tube = app.tube
-    val list = Listing.Of(id, tube.orders[id] ?: 0)
-    val page = tube.pages[id]
-    key(tube.lists[list]?.scroll) {
-        Page(tube.lists[list]?.scroll ?: rememberLazyListState()) { width ->
-            item {
-                val c = page?.channel ?: app.lib.channels.firstOrNull { it.id == id }
-                BackRow(app, "") {}
-                if (page?.banner != null) ArtImage(picture(page.banner, "$id-banner"), 12, Modifier.fillMaxWidth().aspectRatio(6.2f), ArtCache.HI)
-                if (c != null) {
-                    Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Face(c, 72)
-                        Column(Modifier.weight(1f).padding(start = 16.dp)) {
-                            T(c.name, 24, TEXT, SemiBold, lines = 2)
-                            T(c.handle, 13, TEXT2)
-                            T(dotted(c.subscribers, page?.count.orEmpty()), 13, TEXT2)
-                        }
-                    }
-                    var whole by remember { mutableStateOf(false) }
-                    page?.about?.takeIf { it.isNotEmpty() }?.let { about ->
-                        T(if (whole) plainText(about) else plainText(about).replace(Regex("\\s+"), " "), 14, MUTED, lines = if (whole) 40 else 2, modifier = Modifier.padding(top = 12.dp).tap { whole = !whole })
-                    }
-                    Box(Modifier.padding(top = 14.dp)) { SubscribeBtn(app, c) }
-                }
-                if (page != null && page.orders.isNotEmpty()) LazyRow(Modifier.bleed(20.dp).padding(top = 20.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(page.orders.size) { i -> Chip(page.orders[i].first, i == list.order) { tube.orders[id] = i; tube.channel(id) } }
-                }
-                Spacer(Modifier.height(20.dp))
-                if (page != null && tube.lists[list]?.clips?.isEmpty() == true) Empty("No videos here yet")
-            }
-            if (page == null || tube.lists[list]?.clips?.isEmpty() != true) clipGrid(app, list, width)
-        }
-    }
-}
-
 /** The way back, the page's name, and what there is to do on it. */
 @Composable
 fun BackRow(app: AppState, title: String, action: @Composable () -> Unit) = Row(Modifier.fillMaxWidth().bleed(12.dp).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -296,7 +258,7 @@ fun BackRow(app: AppState, title: String, action: @Composable () -> Unit) = Row(
 // ---------- what they're made of ----------
 
 /** A list's videos, which goes on as you scroll. */
-private fun LazyListScope.clipGrid(app: AppState, list: Listing, width: Dp) {
+fun LazyListScope.clipGrid(app: AppState, list: Listing, width: Dp) {
     val held = app.tube.lists[list]
     when {
         held == null -> ghostCards(width)
@@ -305,7 +267,7 @@ private fun LazyListScope.clipGrid(app: AppState, list: Listing, width: Dp) {
             Pill("Try again", white(26), TEXT) { app.tube.find(list) }
         }
         else -> {
-            clipCards(app, held.clips, width)
+            clipCards(app, held.clips, width, (list as? Listing.Of)?.channel ?: (list as? Listing.Within)?.channel)
             // on screen a little before the end is reached
             if (held.more != null) item(key = "more${held.clips.size}") {
                 LaunchedEffect(Unit) { app.tube.find(list, further = true) }
@@ -317,18 +279,18 @@ private fun LazyListScope.clipGrid(app: AppState, list: Listing, width: Dp) {
 
 private val GAP = 16.dp
 
-private fun LazyListScope.clipCards(app: AppState, clips: List<Clip>, width: Dp) {
+private fun LazyListScope.clipCards(app: AppState, clips: List<Clip>, width: Dp, of: String? = null) {
     val (cols, w) = cardColumns(width, 280.dp, GAP)
     val rows = clips.chunked(cols)
     itemsIndexed(rows, key = { _, r -> r[0].id }) { i, row ->
         // the next ones' pictures, there before you scroll to them
         LaunchedEffect(row) { for (r in rows.drop(i + 1).take(3)) r.forEach { c -> launch { ArtCache.get(still(c), ArtCache.HI); c.avatar?.let { ArtCache.get(picture(it, c.channelId)) } } } }
-        Row(Modifier.padding(bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(GAP)) { row.forEach { ClipCard(app, it, Modifier.width(w)) } }
+        Row(Modifier.padding(bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(GAP)) { row.forEach { ClipCard(app, it, Modifier.width(w), of) } }
     }
 }
 
 /** What stands in for videos on their way. */
-private fun LazyListScope.ghostCards(width: Dp) {
+fun LazyListScope.ghostCards(width: Dp) {
     val (cols, w) = cardColumns(width, 280.dp, GAP)
     items(3) {
         Row(Modifier.padding(bottom = 24.dp).breathe(), horizontalArrangement = Arrangement.spacedBy(GAP)) {
@@ -362,14 +324,16 @@ fun Face(c: Channel, size: Int, modifier: Modifier = Modifier) {
     else Box(modifier.size(size.dp).clip(CircleShape).background(white(26)), contentAlignment = Alignment.Center) { T(c.name.trimStart('@').take(1).uppercase(), size * 9 / 20, TEXT2, SemiBold) }
 }
 
+/** A video in a grid. On the page of channel `of`, its own don't say whose they are. */
 @Composable
-private fun ClipCard(app: AppState, c: Clip, modifier: Modifier) = Column(modifier.tap(onLong = { app.clipMenu = c }) { app.tube.open(c) }) {
+fun ClipCard(app: AppState, c: Clip, modifier: Modifier, of: String? = null) = Column(modifier.tap(onLong = { app.clipMenu = c }) { app.tube.open(c) }) {
+    val face = c.avatar.takeIf { c.channelId != of }
     Still(app, c, 12, Modifier.fillMaxWidth(), ArtCache.HI)
     Row(Modifier.padding(top = 10.dp)) {
-        if (c.avatar != null) Face(Channel(c.channelId, c.channel, c.avatar), 36, Modifier.tap { if (c.channelId.isNotEmpty()) app.go(View.Channel(c.channelId)) })
-        Column(Modifier.weight(1f).padding(start = if (c.avatar != null) 12.dp else 0.dp)) {
+        if (face != null) Face(Channel(c.channelId, c.channel, face), 36, Modifier.tap { if (c.channelId.isNotEmpty()) app.go(View.Channel(c.channelId)) })
+        Column(Modifier.weight(1f).padding(start = if (face != null) 12.dp else 0.dp)) {
             T(c.title, 15, TEXT, SemiBold, lines = 2)
-            T(dotted(c.channel, c.views, c.aged(unixNow())), 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp))
+            T(dotted(if (c.channelId == of) "" else c.channel, c.views, c.aged(unixNow())), 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp))
         }
         MenuBtn(app, c)
     }

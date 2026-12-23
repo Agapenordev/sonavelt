@@ -239,11 +239,11 @@ private fun ListHead(app: AppState, view: View, name: String, clips: List<Clip>)
     Stack(clips)
     T(name, 24, TEXT, SemiBold, lines = 2, modifier = Modifier.padding(top = 16.dp))
     T(dotted(videos(clips.size), if (total > 0) long(total) else "", if (waiting > 0) "Getting ${grouped(waiting)} more names" else ""), 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp))
-    Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Pill("Play all", TEXT, INK, Ic.PLAY, Modifier.weight(1f)) { app.tube.playThrough(view, null) }
-        Pill("Shuffle", white(26), TEXT, Ic.SHUFFLE, Modifier.weight(1f)) { app.tube.playThrough(view, null, mix = true) }
+    Row(Modifier.padding(top = 14.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        RoundPlay(TEXT) { app.tube.playThrough(view, null) }
+        IconBtn(Ic.SHUFFLE, null, 44.dp, 22) { app.tube.playThrough(view, null, mix = true) }
+        if (view is View.LinkedList) Pill("Save playlist", white(26), TEXT, Ic.PLUS) { app.keepLinked(name, clips) }
     }
-    if (view is View.LinkedList) Pill("Save playlist", white(26), TEXT, Ic.PLUS, Modifier.padding(top = 8.dp).fillMaxWidth()) { app.keepLinked(name, clips) }
 }
 
 // ---------- sheets ----------

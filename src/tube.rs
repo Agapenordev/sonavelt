@@ -25,8 +25,10 @@ pub(crate) enum List {
     Feed,
     Topic(&'static str),
     Search(String, Filter),
-    /// A channel's videos, in one of the orders its page has
+    /// A channel's videos, in one of the orders they come in
     Channel(String, usize),
+    /// A channel's videos about some words
+    Within(String, String),
 }
 
 pub(crate) struct Tube {
@@ -162,6 +164,8 @@ pub(crate) enum Do {
     DeleteList(String),
     /// Take a video out of the list whose page this is
     Remove(String),
+    /// Open a playlist of YouTube's
+    Linked(String),
     KeepLinked(String),
     Import,
     Hide(Clip),
@@ -757,6 +761,7 @@ impl App {
             Do::NameList(id) => self.name_list(id),
             Do::DeleteList(id) => self.delete_list(&id),
             Do::Remove(id) => self.remove_here(&id),
+            Do::Linked(id) => self.open_linked(id),
             Do::KeepLinked(id) => self.keep_linked(&id),
             Do::Import => self.open_import(Some(0)),
             Do::Hide(c) => self.hide_video(c, false),
@@ -1434,6 +1439,7 @@ pub(crate) fn linked(ui: &mut Ui, s: &str, links: &[(Range<usize>, Link)], rows:
             *act = Some(match link {
                 Link::Time(s) => Do::Show(*s),
                 Link::Video(id) => Do::Open(Clip { id: id.clone(), ..Default::default() }),
+                Link::Channel(id) => Do::Channel(id.clone()),
                 Link::Web(url) => Do::Web(url.clone()),
             });
         }

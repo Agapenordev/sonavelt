@@ -821,4 +821,38 @@ class PortTest {
         assertEquals(12, n.instead((0 until 40).map { "$it" }).size)
         assertEquals(listOf(25_200L, 86_400L, 1_209_600L, null, null), listOf("7 hours ago", "1 day ago", "Streamed 2 weeks ago", "just now", "").map(::since))
     }
+
+    @Test fun aChannelsPageIsReadPartByPart() {
+        val post = """{"postId":"Ugk1","publishedTimeText":{"simpleText":"2 days ago"},"voteCount":{"simpleText":"1.2K"},
+            "contentText":{"runs":[{"text":"New one: "},{"text":"watch","navigationEndpoint":{"watchEndpoint":{"videoId":"aaaaaaaaaaa"}}}]},
+            "backstageAttachment":{"backstageImageRenderer":{"image":{"thumbnails":[{"url":"https://e.com/s.jpg","width":100,"height":50},{"url":"https://e.com/l.jpg","width":800,"height":400}]}}}}"""
+        val set = """{"contentId":"PLa","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST",
+            "contentImage":{"thumbnailBadgeViewModel":{"text":"11 videos"},"image":{"sources":[{"url":"https://e.com/c.jpg","width":1}]}},
+            "metadata":{"lockupMetadataViewModel":{"title":{"content":"Talks"}}}}"""
+        val p = parseChannel(JSONObject("""{"metadata":{"channelMetadataRenderer":{"title":"Someone","description":"Short."}},
+            "header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"title":{"attachmentRuns":[{"imageName":"CHECK_CIRCLE_FILLED"}]},
+                "metadata":{"metadataParts":[{"text":{"content":"@some"}},{"text":{"content":"1M subscribers"}},{"text":{"content":"257 videos"}}]},
+                "attribution":{"attributionViewModel":{"suffix":{"content":"and 3 more links"}}},"more":{"continuationCommand":{"token":"about"}}}}}},
+            "contents":[{"tabRenderer":{"title":"Home"}},{"tabRenderer":{"title":"Shorts","endpoint":{"browseEndpoint":{"params":"s"}}}},
+                {"tabRenderer":{"title":"Posts","endpoint":{"browseEndpoint":{"params":"p"}}}},
+                {"shelfRenderer":{"title":{"simpleText":"Playlists"},"content":{"lockupViewModel":$set}}},
+                {"shelfRenderer":{"title":{"simpleText":"Shorts"},"content":{}}},
+                {"shelfRenderer":{"title":{"simpleText":"Posts"},"content":{"postRenderer":$post}}}]}"""), "UCaaaaaaaaaaaaaaaaaaaaaa")!!
+        assertEquals(listOf("@some", "1M subscribers", "257 videos", "and 3 more links", "about"), listOf(p.channel.handle, p.channel.subscribers, p.count, p.links, p.more))
+        assertTrue(p.verified)
+        assertEquals(listOf(ChannelTab.Posts to "p"), p.tabs)
+        // what has nothing to show, like Shorts, isn't there
+        assertEquals(listOf("Playlists", "Posts"), p.shelves.map { it.title })
+        assertEquals(ClipSet("PLa", "Talks", "11 videos", "https://e.com/c.jpg"), p.shelves[0].sets[0])
+        val got = p.shelves[1].posts[0]
+        assertEquals("New one: watch", got.text)
+        assertEquals(listOf(9..13 to Link.Video("aaaaaaaaaaa")), got.links)
+        assertEquals(listOf("https://e.com/l.jpg" to 2f), got.pictures)
+
+        val a = parseAbout(JSONObject("""{"aboutChannelViewModel":{"description":"All of it","country":"Norway","joinedDateText":{"content":"Joined Aug 7, 2018"},
+            "links":[{"channelExternalLinkViewModel":{"title":{"content":"Site"},"link":{"content":"example.com"}}}]}}"""))!!
+        assertEquals(listOf("All of it", "Norway", "Joined Aug 7, 2018"), listOf(a.text, a.country, a.joined))
+        assertEquals(listOf(Triple("Site", "example.com", "https://example.com")), a.links)
+        assertEquals(Ic.X_LOGO, mark("https://www.x.com/someone"))
+    }
 }

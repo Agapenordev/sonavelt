@@ -149,12 +149,17 @@ sealed interface Listing {
     data object Feed : Listing
     data class Topic(val name: String) : Listing
     data class Search(val words: String, val filter: Filter = Filter()) : Listing
-    /** A channel's videos, in the order at this place among `ChannelPage.orders` */
+    /** A channel's videos, in the order at this place among those they come in */
     data class Of(val channel: String, val order: Int) : Listing
+    /** A channel's videos about some words */
+    data class Within(val channel: String, val words: String) : Listing
 }
 
 /** What a list holds so far, or why it holds nothing, and how far down it you were. */
-class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val problem: String? = null, val channels: List<Channel> = emptyList(), val scroll: LazyListState = LazyListState())
+class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val problem: String? = null, val channels: List<Channel> = emptyList(), val scroll: LazyListState = LazyListState(), val orders: List<Pair<String, String>> = emptyList())
+
+/** What a channel's page shows: one of its parts, the order of its videos, or those about some words. */
+data class Shown(val tab: ChannelTab, val order: Int = 0, val words: String = "")
 
 /** Whether a video may be offered to you. */
 fun wanted(lib: Library, c: Clip) = c.id !in lib.feedback.hiddenVideos && c.channelId !in lib.feedback.hiddenChannels && c.id !in lib.disliked
@@ -227,9 +232,14 @@ class Tube(private val app: AppState) {
         Listing.Search(query.trim(), f).let { if (it !in lists) find(it) }
     }
 
-    /** Channel pages by id, and the order each one's videos are in. */
-    val pages = mutableStateMapOf<String, ChannelPage>()
-    val orders = mutableStateMapOf<String, Int>()
+    /** Channel pages by id, or why there is none, and what each shows. */
+    val pages = mutableStateMapOf<String, Result<ChannelPage>>()
+    val showing = mutableStateMapOf<String, Shown>()
+    /** Their playlists and posts, as far as they were read, and all they say about themselves. */
+    val parts = mutableStateMapOf<Pair<String, ChannelTab>, Result<ChannelShelf>>()
+    val abouts = mutableStateMapOf<String, About>()
+    /** How far down each page you were. */
+    val scrolls = HashMap<String, LazyListState>()
     /** Videos the feed already went on from. */
     private val from = HashSet<String>()
 
@@ -240,7 +250,8 @@ class Tube(private val app: AppState) {
         if (further && next == null || list in asked) return
         asked[list] = Unit
         if (held?.problem != null) lists.remove(list)
-        val page = (list as? Listing.Of)?.let { pages[it.channel] }
+        val of = (list as? Listing.Of)?.let { l -> pages[l.channel]?.getOrNull()?.channel ?: Channel(l.channel) }
+        val order = (list as? Listing.Of)?.takeIf { it.order > 0 }?.let { lists[Listing.Of(it.channel, 0)]?.orders?.getOrNull(it.order)?.second }
         app.main.launch {
             var seeds = emptyList<String>()
             var own = emptyList<Clip>()
@@ -261,20 +272,15 @@ class Tube(private val app: AppState) {
                 own = newsFor(fresh.filter { it.id !in known && wanted(lib, it) }, close, unixNow())
                 from += seeds
             }
-            var got: ChannelPage? = null
             val r = app.io {
                 when (list) {
                     Listing.Feed -> Videos.feed(seeds, own, close)
-                    is Listing.Of -> when {
-                        page != null && further -> Videos.channelMore(next!!, page.channel)
-                        page != null && list.order > 0 -> Videos.channelMore(page.orders[list.order].second, page.channel)
-                        else -> Videos.channel(list.channel).also { got = it }.found
-                    }
+                    is Listing.Of -> (if (further) next else order)?.let { Videos.channelMore(it, of!!) } ?: Videos.videosOf(list.channel)
+                    is Listing.Within -> if (further) Videos.searchMore(next!!) else Videos.searchIn(list.channel, list.words)
                     else -> if (further) Videos.searchMore(next!!, (list as? Listing.Search)?.filter ?: Filter()) else if (list is Listing.Topic) Videos.topic(list.name) else (list as Listing.Search).let { Videos.search(it.words, it.filter) }
                 }
             }
             asked.remove(list)
-            got?.let { pages[it.channel.id] = it; named(listOf(it.channel)) }
             val had = lists[list]
             val f = r.getOrNull()
             val narrowed = (list as? Listing.Search)?.filter ?: Filter()
@@ -282,9 +288,9 @@ class Tube(private val app: AppState) {
                 .filter { c -> list != Listing.Feed && !narrowed.unwatched || app.lib.watched.none { it.id == c.id } }
             lists[list] = when {
                 // when it fails or brings nothing new, what's there stays, and the end of the list isn't asked for again
-                further && had != null -> (had.clips + clips).distinctBy { it.id }.let { all -> Held(all, f?.more?.takeIf { all.size > had.clips.size }, channels = had.channels, scroll = had.scroll) }
+                further && had != null -> (had.clips + clips).distinctBy { it.id }.let { all -> Held(all, f?.more?.takeIf { all.size > had.clips.size }, channels = had.channels, scroll = had.scroll, orders = had.orders) }
                 f == null -> if (had?.clips.isNullOrEmpty()) Held(problem = r.exceptionOrNull()?.message ?: "Couldn't reach YouTube") else had
-                else -> Held(clips, f.more, if (clips.isEmpty()) "No videos found" else null, f.channels)
+                else -> Held(clips, f.more, if (clips.isEmpty()) "No videos found" else null, f.channels, orders = f.orders)
             }
         }
     }
@@ -394,9 +400,53 @@ class Tube(private val app: AppState) {
 
     /** A channel's page was opened. */
     fun channel(id: String) {
-        val list = Listing.Of(id, orders[id] ?: 0)
-        if (lists[list]?.clips.isNullOrEmpty()) find(list)
         if (news?.saw(id, unixNow()) == true) newsRev++
+        if (pages[id]?.isSuccess == true || "channel-$id" in app.busy) return
+        pages.remove(id)
+        app.task("channel-$id") {
+            val page = app.io { Videos.channel(id) }
+            pages[id] = page
+            page.onSuccess {
+                named(listOf(it.channel))
+                // some have nothing on their Home
+                show(id, Shown(if (it.shelves.isEmpty()) ChannelTab.Videos else ChannelTab.Home))
+            }
+        }
+    }
+
+    /** Show a part of a channel's page, and ask for it the first time. */
+    fun show(id: String, what: Shown) {
+        showing[id] = what
+        if (what.words.isEmpty() && what.tab == ChannelTab.Home) return
+        if (what.words.isEmpty() && what.tab != ChannelTab.Videos) { if (parts[id to what.tab]?.isSuccess != true) more(id, what.tab); return }
+        val list = if (what.words.isEmpty()) Listing.Of(id, what.order) else Listing.Within(id, what.words)
+        if (lists[list]?.clips.isNullOrEmpty()) find(list)
+    }
+
+    /** A channel's playlists or posts, or the ones after those already there. */
+    fun more(id: String, tab: ChannelTab) {
+        val page = pages[id]?.getOrNull() ?: return
+        val key = id to tab
+        val had = parts[key]?.getOrNull()
+        val of = (if (had == null) page.tabs.firstOrNull { it.first == tab }?.second else had.more) ?: return
+        if ("part-$key" in app.busy) return
+        parts.keys.filter { it == key && had == null }.forEach(parts::remove)
+        app.task("part-$key") {
+            val got = app.io { Videos.partOf(page.channel, of, had != null) }
+            if (had == null) { parts[key] = got; return@task }
+            val s = got.getOrNull()
+            val sets = (had.sets + s?.sets.orEmpty()).distinctBy { it.id }
+            val posts = (had.posts + s?.posts.orEmpty()).distinctBy { it.id }
+            // nothing new came: that was the end
+            parts[key] = Result.success(ChannelShelf(sets = sets, posts = posts, more = s?.more?.takeIf { sets.size + posts.size > had.sets.size + had.posts.size }))
+        }
+    }
+
+    /** Open all a channel says about itself. */
+    fun about(id: String) {
+        app.aboutChannel = id
+        val more = pages[id]?.getOrNull()?.more ?: return
+        if (id !in abouts && "about" !in app.busy) app.task("about") { app.io { Videos.about(more) }.onSuccess { abouts[id] = it } }
     }
 
     /** Each second. */
@@ -764,6 +814,7 @@ fun linked(app: AppState, text: String, links: List<Pair<IntRange, Link>>): Anno
             when (link) {
                 is Link.Time -> app.tube.seek(link.at)
                 is Link.Video -> app.tube.open(Clip(link.id))
+                is Link.Channel -> app.go(View.Channel(link.id))
                 is Link.Web -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url))) }
             }
         }

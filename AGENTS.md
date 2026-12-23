@@ -46,7 +46,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/viz.rs` | Aura and blurred-cover backgrounds, palettes, the playing equalizer, fallback covers |
 | `src/tube.rs` | The YouTube side: which side is showing (`Side`), a video's page and player, its place and its sound (an `Engine` of its own, so the queue is never touched) |
 | `src/youtube.rs` | YouTube's own website, asked signed out: search, a video's page, channels, comments, the Home topics |
-| `src/clips.rs` | The YouTube side's lists: cards, Home, search, Subscriptions and channel pages |
+| `src/clips.rs` | The YouTube side's lists: cards, Home, search and Subscriptions |
+| `src/channel.rs` | A channel's page: who it is, its Home, videos, playlists and posts, a search in it, and its About window |
 | `src/history.rs` | The YouTube side's history: by day, with Shorts on a line of their own, a search, clearing and pausing |
 | `src/when.rs` | Days by the clock of this place, and reading times as YouTube and Google write them |
 | `src/lists.rs` | Playlists of videos: their pages (also Watch later and Liked videos), saving to them, playing them through, and the import window |

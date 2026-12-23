@@ -401,12 +401,12 @@ fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String,
     }
 }
 
-/** The round accent Play of a collection page. */
+/** The round Play of a collection page. */
 @Composable
-fun RoundPlay(app: AppState, size: Dp = 52.dp, onClick: () -> Unit) {
+fun RoundPlay(color: Color, size: Dp = 52.dp, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
-    Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(app.accent).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(size).scale(1f - 0.05f * h).clip(CircleShape).background(color).tap(src, onClick = onClick), contentAlignment = Alignment.Center) {
         PlayMark(false, size * 0.38f, INK)
     }
 }

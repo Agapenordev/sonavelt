@@ -153,6 +153,8 @@ fun Root(app: AppState) {
             app.savingClip?.let { c -> BackHandler { app.savingClip = null }; SaveSheet(app, c) }
             app.namingList?.let { id -> BackHandler { app.namingList = null }; NameListSheet(app, id) }
             if (app.filtering) FilterSheet(app)
+            app.aboutChannel?.let { id -> BackHandler { app.aboutChannel = null }; AboutSheet(app, id) }
+            app.orderingChannel?.let { id -> BackHandler { app.orderingChannel = null }; OrderSheet(app, id) }
             if (app.lineOpen) { BackHandler { app.lineOpen = false }; LineSheet(app) }
             if (app.bringing) { BackHandler { app.closeBring() }; BringSheet(app) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }

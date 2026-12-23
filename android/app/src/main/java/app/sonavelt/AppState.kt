@@ -301,6 +301,9 @@ class AppState(val ctx: Context) {
     var namingList by mutableStateOf<String?>(null)
     /** The playlist that's playing is shown as a list */
     var lineOpen by mutableStateOf(false)
+    /** The channel whose own words are open, and the one whose videos are getting another order. */
+    var aboutChannel by mutableStateOf<String?>(null)
+    var orderingChannel by mutableStateOf<String?>(null)
     /** The search filters are open. */
     var filtering by mutableStateOf(false)
     /** Import from YouTube is open, with what was found in the chosen file or what was wrong with it. */

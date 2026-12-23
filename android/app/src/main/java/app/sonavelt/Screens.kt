@@ -136,7 +136,7 @@ fun LazyListScope.cardGrid(app: AppState, list: List<Track>, view: View, wide: B
 @Composable
 fun PlayButtons(app: AppState, list: () -> List<Track>, extra: @Composable () -> Unit = {}) {
     Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        RoundPlay(app) { app.playList(list(), 0) }
+        RoundPlay(app.accent) { app.playList(list(), 0) }
         IconBtn(Ic.SHUFFLE, null, 44.dp, 22) { app.shufflePlay(list()) }
         extra()
     }

@@ -4,6 +4,7 @@ mod align;
 mod art;
 mod audio;
 mod awake;
+mod channel;
 mod channels;
 mod clips;
 mod comments;
@@ -219,6 +220,8 @@ enum Msg {
     VideoPage(String, Result<youtube::Page, String>),
     Dislikes(String, Option<String>),
     Channel(String, Result<youtube::ChannelPage, String>),
+    ChannelPart((String, youtube::Tab), bool, Result<youtube::Shelf, String>),
+    ChannelAbout(String, Result<youtube::About, String>),
     /// New videos by channel, and channels with their name and picture.
     News(Vec<(String, Vec<youtube::Clip>)>),
     Channels(Vec<youtube::Channel>),
@@ -2087,6 +2090,8 @@ impl App {
                 Msg::VideoPage(id, r) => self.video_page_ready(&id, r),
                 Msg::Dislikes(id, n) => self.dislikes_found(&id, n),
                 Msg::Channel(id, r) => self.channel_found(id, r),
+                Msg::ChannelPart(key, further, r) => self.channel_part_found(key, further, r),
+                Msg::ChannelAbout(id, r) => self.channel_about_found(id, r),
                 Msg::News(found) => self.news_found(found),
                 Msg::Channels(found) => self.named_channels(found),
                 Msg::Subtitles(id, key, cues) => self.subtitles_ready(&id, &key, cues),
