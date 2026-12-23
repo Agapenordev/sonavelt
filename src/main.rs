@@ -655,17 +655,7 @@ impl App {
         app.scan();
         if !app.lib.downloads.is_empty() {
             let saved = app.lib.downloads.clone();
-            app.spawn("check-downloads", move || {
-                let missing = saved
-                    .into_iter()
-                    .filter(|t| match &t.source {
-                        Source::YouTube(id) => sources::offline_path(id).is_none_or(|p| matches!(p.try_exists(), Ok(false))),
-                        _ => true,
-                    })
-                    .map(|t| t.key())
-                    .collect();
-                Msg::MissingDownloads(missing)
-            });
+            app.spawn("check-downloads", move || check_downloads(saved));
         }
         // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
         if (app.lib.profile.picture.is_empty() || app.lib.profile_dropped)
@@ -2618,12 +2608,22 @@ impl App {
                             self.sync_confirm = None;
                             self.sync_due = Instant::now();
                         }
+                        // an unreadable library is kept under its own name before the backup can take its place
+                        let kept = self.lib.load_failed;
+                        if kept && let Err(e) = self.lib.set_aside(|| Ok(())) {
+                            self.toast(format!("Couldn't keep your unreadable library, so the backup wasn't restored: {e}"));
+                            break 'restore;
+                        }
                         self.lib = lib;
                         self.lib.save();
+                        if !self.lib.downloads.is_empty() {
+                            let saved = self.lib.downloads.clone();
+                            self.spawn("check-downloads", move || check_downloads(saved));
+                        }
                         self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
                         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
                         self.apply_sound();
-                        self.toast("Library restored from backup");
+                        self.toast(if kept { "Library restored from backup, and the unreadable one was kept" } else { "Library restored from backup" });
                     }
                     Err(e) => self.toast(e),
                 }
@@ -4334,6 +4334,19 @@ fn playable(list: Vec<Track>, i: usize, ok: impl Fn(&Track) -> bool) -> Option<(
     let kept: Vec<Track> = list.into_iter().filter(|t| ok(t)).collect();
     let i = kept.iter().position(|t| t.key() == at)?;
     Some((kept, i))
+}
+
+/// Downloads whose files are not on this device, by key: a backup can list songs that were downloaded elsewhere.
+fn check_downloads(saved: Vec<Track>) -> Msg {
+    let missing = saved
+        .into_iter()
+        .filter(|t| match &t.source {
+            Source::YouTube(id) => sources::offline_path(id).is_none_or(|p| matches!(p.try_exists(), Ok(false))),
+            _ => true,
+        })
+        .map(|t| t.key())
+        .collect();
+    Msg::MissingDownloads(missing)
 }
 
 fn new_downloads<'a>(tracks: &[Track], saved: impl Iterator<Item = &'a Track>) -> Vec<Track> {

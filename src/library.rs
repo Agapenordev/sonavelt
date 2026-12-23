@@ -1,14 +1,28 @@
 //! Tracks and the persisted user library (favorites, playlists, play counts).
 
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Source {
-    Local(PathBuf),
+    // lossy, so a file name that isn't UTF-8 can't stop every save; the same text is already the track key
+    Local(#[serde(serialize_with = "serialize_path_lossy")] PathBuf),
     YouTube(String),
     Radio(String),
+}
+
+fn serialize_path_lossy<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
+}
+
+/// Identifies the bytes of a `library.json`, to tell when another copy of Sonavelt has written it.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 /// How many songs Recently played keeps, and as many of your files.
@@ -496,6 +510,10 @@ pub struct Library {
     /// `library.json` has no profile at all, not even an empty one: a Sonavelt from before profiles saved it.
     #[serde(skip)]
     pub profile_dropped: bool,
+    /// Hash of the `library.json` this copy last read or wrote. Saving refuses to replace a file that changed since,
+    /// so a second running copy's changes are not overwritten.
+    #[serde(skip)]
+    pub disk_hash: Cell<Option<u64>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
@@ -570,6 +588,7 @@ impl Default for Library {
             profile: Profile::default(),
             load_failed: false,
             profile_dropped: false,
+            disk_hash: Cell::new(None),
         }
     }
 }
@@ -580,6 +599,19 @@ fn path() -> PathBuf {
 
 /// Where a library.json that couldn't be read is kept.
 pub const UNREADABLE: &str = "library.unreadable.json";
+
+/// Where an unreadable library goes: the first free name, so an older kept copy is never replaced.
+fn unreadable_copy(file: &Path) -> std::io::Result<PathBuf> {
+    let free = |p: &Path| matches!(p.try_exists(), Ok(false));
+    let first = file.with_file_name(UNREADABLE);
+    if free(first.as_path()) {
+        return Ok(first);
+    }
+    (2..100)
+        .map(|n| file.with_file_name(format!("library.unreadable-{n}.json")))
+        .find(|p| free(p.as_path()))
+        .ok_or_else(|| std::io::Error::other("no free name to keep the unreadable library under"))
+}
 
 /// The app used to be called rustwave: carry its library and downloads over on first launch.
 pub fn migrate_from_rustwave() {
@@ -610,6 +642,9 @@ impl Library {
         let mut lib = parsed.unwrap_or_default();
         lib.load_failed = load_failed;
         lib.profile_dropped = !load_failed && serde_json::from_str::<Has>(&text).is_ok_and(|h| h.profile.is_none());
+        if !load_failed {
+            lib.disk_hash.set(Some(content_hash(text.as_bytes())));
+        }
         let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
         for t in lists.flatten() {
             t.title = plain_text(&t.title);
@@ -642,7 +677,7 @@ impl Library {
         reset()?;
         // a missing library needs only the reset
         if !self.setup_pending {
-            std::fs::rename(file, file.with_file_name(UNREADABLE))?;
+            std::fs::rename(file, unreadable_copy(file)?)?;
         }
         self.load_failed = false;
         Ok(())
@@ -652,13 +687,26 @@ impl Library {
         if self.load_failed {
             return Err(std::io::Error::other("your library couldn't be read"));
         }
+        // another running copy wrote the file since this one read it: writing now would drop its changes
+        if let Some(known) = self.disk_hash.get() {
+            match std::fs::read(p) {
+                Ok(bytes) if content_hash(&bytes) != known => {
+                    return Err(std::io::Error::other("your library was changed by another Sonavelt window; restart Sonavelt to load it"));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
         // write-then-rename so a crash mid-write never corrupts the library
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, p)
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, &data)?;
+        std::fs::rename(tmp, p)?;
+        self.disk_hash.set(Some(content_hash(&data)));
+        Ok(())
     }
 
     /// What a playlist's tile shows: its own picture, else its first four songs' covers.
@@ -1049,6 +1097,10 @@ mod tests {
         dir
     }
 
+    fn song(title: &str) -> Track {
+        Track { title: title.into(), artist: "Artist".into(), source: Source::YouTube(title.into()), duration: None, art: None, album: None }
+    }
+
     #[test]
     fn unreadable_library_is_set_aside_only_after_the_reset() {
         let dir = lib_dir();
@@ -1066,7 +1118,22 @@ mod tests {
         })
         .unwrap();
         assert!(!lib.load_failed && !file.exists());
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not json {");
+        // the older kept copy stays; this one goes beside it
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "an older unreadable copy");
+        assert_eq!(std::fs::read_to_string(dir.join("library.unreadable-2.json")).unwrap(), "not json {");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_unreadable_library_keeps_its_own_copy() {
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        for (n, text) in ["first", "second", "third"].into_iter().enumerate() {
+            std::fs::write(&file, format!("not json {text}")).unwrap();
+            Library::load_from(&file).set_aside_at(&file, || Ok(())).unwrap();
+            let name = if n == 0 { UNREADABLE.to_owned() } else { format!("library.unreadable-{}.json", n + 1) };
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), format!("not json {text}"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1075,12 +1142,45 @@ mod tests {
         let dir = lib_dir();
         let file = dir.join("library.json");
         std::fs::write(&file, "not json {").unwrap();
-        // a folder in the way, so the rename fails
-        std::fs::create_dir_all(dir.join(UNREADABLE).join("x")).unwrap();
         let mut lib = Library::load_from(&file);
+        // the file is gone before the move, so the rename fails
+        std::fs::remove_file(&file).unwrap();
         assert!(lib.set_aside_at(&file, || Ok(())).is_err());
-        assert!(lib.load_failed && lib.save_to(&file).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json {");
+        assert!(lib.load_failed && lib.save_to(&file).is_err() && !file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copy_does_not_overwrite_a_change_made_by_another_copy() {
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        let mut first = Library { favorites: vec![song("a")], ..Default::default() };
+        first.save_to(&file).unwrap();
+        let mut second = Library::load_from(&file);
+        first.favorites.push(song("b"));
+        first.save_to(&file).unwrap();
+        // the second copy still holds the old state: its save is refused, so "b" survives
+        second.recent.push(song("c"));
+        assert!(second.save_to(&file).is_err());
+        assert_eq!(Library::load_from(&file).favorites.len(), 2);
+        // a copy that wrote the file itself keeps saving
+        first.favorites.push(song("d"));
+        first.save_to(&file).unwrap();
+        assert_eq!(Library::load_from(&file).favorites.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_that_is_not_utf8_does_not_stop_saves() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        let name = std::ffi::OsStr::from_bytes(b"bad-\xff.mp3");
+        let track = Track { source: Source::Local(name.into()), ..song("a") };
+        let lib = Library { favorites: vec![track], ..Default::default() };
+        lib.save_to(&file).unwrap();
+        assert_eq!(Library::load_from(&file).favorites.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
