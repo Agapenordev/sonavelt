@@ -642,14 +642,25 @@ impl App {
             // one line: the wheel moves it where it doesn't fit
             ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal().id_salt("topics").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // in the middle of the page when they all fit
+                let id = ui.id().with("wide");
+                let wide = ui.data(|d| d.get_temp::<f32>(id));
+                let room = ui.clip_rect().width() - 12.0 - wide.unwrap_or(f32::INFINITY);
+                let line = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space((room / 2.0).max(0.0));
+                    let from = ui.cursor().left();
                     for (name, list) in std::iter::once(("All", List::Feed)).chain(youtube::TOPICS.iter().map(|t| (*t, List::Topic(t)))) {
                         if topic_chip(ui, name, self.tube.shelf.home == list) {
                             self.tube.shelf.home = list;
                         }
                     }
+                    ui.min_rect().right() - from
                 });
+                if wide.is_none_or(|w| (w - line.inner).abs() > 1.0) {
+                    ui.data_mut(|d| d.insert_temp(id, line.inner));
+                    ui.ctx().request_discard("topics in the middle");
+                }
             });
         });
         ui.add_space(16.0);
@@ -681,7 +692,13 @@ impl App {
         let end = grid(ui, &mut self.art, &self.lib, &salt, &held.found.clips, state, &mut act, |ui, art, act| {
             let found = &held.found.channels;
             if !found.is_empty() {
-                strip(ui, "channels", found.len(), vec2(172.0, 168.0), 58.0, |ui, i, r| channel_card(ui, art, &found[i], r, act));
+                ui.horizontal(|ui| {
+                    // a few stand in the middle
+                    let room = ui.available_width() - 12.0 - (found.len() as f32 * 188.0 - 16.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space((room / 2.0).max(0.0));
+                    strip(ui, "channels", found.len(), vec2(172.0, 168.0), 58.0, |ui, i, r| channel_card(ui, art, &found[i], r, act));
+                });
                 ui.add_space(20.0);
             }
             if let (List::Channel(_, n), Some(page)) = (&list, &page) {

@@ -71,7 +71,7 @@ fun VideosPage(app: AppState) {
         Page(tube.lists[list]?.scroll ?: rememberLazyListState()) { width ->
             item {
                 TopRow(app)
-                LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), chips, PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), chips, PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                     items(listOf(null) + TOPICS) { t -> Chip(t ?: "All", t == tube.topic) { tube.topic = t; t?.let(Listing::Topic)?.takeIf { it !in tube.lists }?.let { tube.find(it) } } }
                 }
             }
@@ -107,7 +107,7 @@ fun VideoSearchPage(app: AppState) {
                 LazyColumn(Modifier.fillMaxSize(), scroll ?: rememberLazyListState(), PaddingValues(20.dp)) {
                     val channels = tube.lists[list]?.channels.orEmpty()
                     if (channels.isNotEmpty()) item {
-                        LazyRow(Modifier.bleed(20.dp).padding(bottom = 28.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        LazyRow(Modifier.bleed(20.dp).padding(bottom = 28.dp), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.Center) {
                             items(channels, key = { it.id }) { ChannelCard(app, it) }
                         }
                     }

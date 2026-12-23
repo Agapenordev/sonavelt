@@ -342,12 +342,14 @@ fun BringSheet(app: AppState) {
         app.bringProblem?.let { T(it, 13, HEART_RED, lines = 3, modifier = Modifier.padding(top = 8.dp)) }
         if (app.bringOnly != null && app.bringOnly != "Playlists") return@Sheet Spacer(Modifier.height(12.dp))
         Box(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(1.dp).background(HAIR))
-        T("Or one playlist by its link", 14, TEXT2)
+        T("Or paste a link", 14, TEXT2)
         val id = playlistId(link)
-        fun open() { if (id != null) { app.closeBring(); app.go(View.LinkedList(id)) } }
+        val channel = channelLink(link)
+        val ok = id != null || channel != null && !reading
+        fun open() { if (id != null) { app.closeBring(); app.go(View.LinkedList(id)) } else if (channel != null && !reading) app.readChannel(channel) }
         Row(Modifier.padding(top = 10.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Input(link, "youtube.com/playlist?list=…", { link = it }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go) { open() }
-            Pill("Open", if (id == null) white(26) else TEXT, if (id == null) TEXT2 else INK) { open() }
+            Input(link, "A playlist, or a channel", { link = it }, Modifier.weight(1f), 15, Ic.LINK, ImeAction.Go) { open() }
+            Pill("Open", if (ok) TEXT else white(26), if (ok) INK else TEXT2) { open() }
         }
     }
 }
@@ -364,10 +366,13 @@ private fun Found(app: AppState, b: Brought) {
     val parts = parts(b.channels.size, b.lists.size, b.later.size, b.liked.size, b.watched.size).filter { it.third > 0 }
     val only = app.bringOnly
     var skip by remember { mutableStateOf(if (only == null) emptySet() else parts.mapTo(HashSet()) { it.second } - only) }
-    T("Found in your file", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
+    T("Found", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     for ((glyph, label, n) in parts) TickRow(label !in skip, glyph, label, grouped(n)) { skip = if (label in skip) skip - label else skip + label }
     if (only != null && parts.none { it.second == only }) T("Nothing for $only in this file", 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp))
-    if (b.lists.isEmpty()) T("No playlists in this file", 13, MUTED, modifier = Modifier.padding(top = 8.dp))
+    if (b.lists.isEmpty() && (only == null || only == "Playlists")) Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        T("No playlists in this file", 13, MUTED)
+        T("Get them by link", 13, LINK_BLUE, modifier = Modifier.tap { app.openBring("Playlists") })
+    }
     Spacer(Modifier.height(12.dp))
     val any = parts.any { it.second !in skip }
     Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

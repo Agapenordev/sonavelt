@@ -176,6 +176,8 @@ pub struct Page {
 
 /// Search for channels only.
 const CHANNELS_ONLY: &str = "EgIQAg==";
+/// A channel's playlists.
+const PLAYLISTS_TAB: &str = "EglwbGF5bGlzdHPyBgQKAkIA";
 /// Search for videos only, from the last month.
 const NEW_VIDEOS: &str = "EgQIBBAB";
 /// A channel's videos, newest first.
@@ -298,7 +300,7 @@ pub fn feed(seeds: &[String], own: Vec<Clip>, close: &HashMap<String, f64>) -> R
         seeds.iter().cloned().map(|id| std::thread::spawn(move || page(&id).map(|p| p.related))).collect()
     };
     let mut lists: Vec<_> = ask.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(String::new()))).collect();
-    if let Some(Err(e)) = lists.first().filter(|_| lists.iter().all(Result::is_err)) {
+    if let Some(Err(e)) = lists.first().filter(|_| own.is_empty() && lists.iter().all(Result::is_err)) {
         return Err(e.clone());
     }
     // it goes on from more of what you watched: see `App::find_videos`
@@ -415,6 +417,48 @@ pub fn playlist(id: &str) -> Result<(String, Vec<Clip>), String> {
         }
     }
     Ok((name, clips))
+}
+
+/// The address of the channel a pasted link or "@name" is of.
+pub fn channel_link(link: &str) -> Option<String> {
+    let link = link.trim();
+    let path = if link.starts_with('@') { link } else { link.split_once("youtube.com/").filter(|_| link.starts_with("http"))?.1 };
+    let mut parts = path.split(['/', '?', '#']).filter(|p| !p.is_empty());
+    let (kind, name) = (parts.next()?, parts.next());
+    let own = match (kind, name) {
+        ("channel" | "c" | "user", Some(name)) => format!("{kind}/{name}"),
+        _ if kind.len() > 1 && kind.starts_with('@') => kind.to_owned(),
+        _ => return None,
+    };
+    (!own.contains(char::is_whitespace)).then(|| format!("https://www.youtube.com/{own}"))
+}
+
+/// All public playlists of a channel by its address, with their videos.
+pub fn playlists_of(channel: &str) -> Result<Vec<(String, Vec<Clip>)>, String> {
+    let found = ask("navigation/resolve_url", json!({ "url": channel })).map_err(|_| "This channel isn't available")?;
+    let id = under(&found, "browseId").into_iter().filter_map(Value::as_str).find(|id| is_channel(id)).ok_or("This channel isn't available")?.to_owned();
+    let mut answer = ask("browse", json!({ "browseId": id, "params": PLAYLISTS_TAB }))?;
+    let mut ids: Vec<String> = vec![];
+    loop {
+        // the head of the page has more to ask for too, but of the channel's description
+        let list = if answer["contents"].is_object() { &answer["contents"] } else { &answer };
+        let before = ids.len();
+        for l in under(list, "lockupViewModel") {
+            let id = l["contentId"].as_str().filter(|id| l["contentType"] == "LOCKUP_CONTENT_TYPE_PLAYLIST" && id.starts_with("PL"));
+            ids.extend(id.filter(|id| !ids.iter().any(|i| i == id)).map(str::to_owned));
+        }
+        let Some(more) = next(list).filter(|_| ids.len() > before && ids.len() < 200) else { break };
+        answer = ask("browse", json!({ "continuation": more }))?;
+    }
+    if ids.is_empty() {
+        return Err("This channel has no public playlists".into());
+    }
+    let mut lists = vec![];
+    for some in ids.chunks(4) {
+        let asked: Vec<_> = some.iter().cloned().map(|id| std::thread::spawn(move || playlist(&id))).collect();
+        lists.extend(asked.into_iter().filter_map(|t| t.join().ok()?.ok()).filter(|(_, clips)| !clips.is_empty()));
+    }
+    if lists.is_empty() { Err("Couldn't reach YouTube".into()) } else { Ok(lists) }
 }
 
 /// The playlist a pasted link leads to, unless it leads to a video in one.
@@ -799,6 +843,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_channel_is_known_by_its_link() {
+        let own = |s: &str| channel_link(s).map(|l| l.trim_start_matches("https://www.youtube.com/").to_owned());
+        assert_eq!(own(" @name ").as_deref(), Some("@name"));
+        assert_eq!(own("https://youtube.com/@name/playlists?view=1").as_deref(), Some("@name"));
+        assert_eq!(own("https://www.youtube.com/channel/UCx/videos").as_deref(), Some("channel/UCx"));
+        for no in ["", "@", "@a b", "name", "https://www.youtube.com/", "https://www.youtube.com/watch?v=aaaaaaaaaaa", "https://example.com/@name"] {
+            assert_eq!(own(no), None, "{no}");
+        }
+    }
+
+    #[test]
     fn a_filter_is_written_as_youtube_reads_it() {
         assert_eq!(Filter::default().params(), "EgIQAQ==");
         assert_eq!(Filter { date: 3, ..Default::default() }.params(), NEW_VIDEOS);
@@ -984,6 +1039,9 @@ mod tests {
     #[test]
     #[ignore]
     fn youtube_live() {
+        let lists = playlists_of(&channel_link("https://www.youtube.com/@veritasium/videos").unwrap()).unwrap();
+        println!("{} playlists, {:?}", lists.len(), lists.iter().map(|(n, c)| (n, c.len())).collect::<Vec<_>>());
+        assert!(lists.len() > 5 && lists.iter().all(|(n, c)| !n.is_empty() && c.iter().all(|c| !c.title.is_empty())));
         let first = search("how a mechanical watch works", Filter::default()).unwrap();
         assert!(first.clips.len() >= 10 && first.clips.iter().all(|c| !c.title.is_empty() && !c.channel.is_empty()));
         let second = search_more(&first.more.unwrap(), Filter::default()).unwrap();

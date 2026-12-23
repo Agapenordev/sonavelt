@@ -723,12 +723,11 @@ impl App {
     /// Bringing what you have on YouTube: from a file, or a playlist by its link.
     fn import_window(&mut self, ctx: &egui::Context) {
         let Some(mut im) = self.tube.windows.import.take() else { return };
-        let (mut choose, mut add, mut take, mut cancel, mut web) = (false, false, false, false, false);
+        let (mut choose, mut add, mut take, mut cancel, mut web, mut link) = (false, false, false, false, false, false);
         let reading = self.busy.contains("import-file");
         let closed = window(ctx, "import-videos", 460.0, |ui| {
             let what = im.only.map(|i| parts(&Brought::default())[i].1);
-            let head =
-                if im.found.is_some() { "Found in your file".to_owned() } else { format!("Import {}", what.map_or("from YouTube".into(), str::to_lowercase)) };
+            let head = if im.found.is_some() { "Found".to_owned() } else { format!("Import {}", what.map_or("from YouTube".into(), str::to_lowercase)) };
             ui.label(RichText::new(head).font(FontId::new(22.0, semibold())).color(TEXT));
             if let Some(b) = &im.found {
                 ui.add_space(12.0);
@@ -742,9 +741,12 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(RichText::new(why).size(13.0).color(HEART_RED));
                 }
-                if b.lists.is_empty() {
+                if b.lists.is_empty() && im.only.is_none_or(|i| i == 1) {
                     ui.add_space(12.0);
-                    ui.label(RichText::new(NO_LISTS).size(13.0).color(MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(NO_LISTS).size(13.0).color(MUTED));
+                        link = ui.link(RichText::new("Get them by link").size(13.0).color(LINK_BLUE)).clicked();
+                    });
                 }
                 ui.add_space(20.0);
                 let any = parts(b).iter().zip(im.skip).any(|(p, skip)| p.2 > 0 && !skip);
@@ -782,12 +784,12 @@ impl App {
                 return;
             }
             line(ui);
-            ui.label(RichText::new("Or one playlist by its link").size(14.0).color(TEXT2));
+            ui.label(RichText::new("Or paste a link").size(14.0).color(TEXT2));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let r = ui.add(input(&mut im.link, "https://www.youtube.com/playlist?list=…", ui.available_width() - 72.0, 14.0));
-                let ok = youtube::playlist_id(&im.link).is_some();
+                let r = ui.add(input(&mut im.link, "A playlist, or a channel for all its playlists", ui.available_width() - 72.0, 14.0));
+                let ok = !reading && (youtube::playlist_id(&im.link).is_some() || youtube::channel_link(&im.link).is_some());
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 add = ui.add_enabled_ui(ok, |ui| pill(ui, "Open", white(26), TEXT).clicked()).inner || ok && enter;
             });
@@ -806,6 +808,13 @@ impl App {
         }
         if add && let Some(id) = youtube::playlist_id(&im.link) {
             return self.open_linked(id);
+        }
+        if add && let Some(channel) = youtube::channel_link(&im.link) {
+            (im.problem, im.only) = (None, None);
+            self.spawn("import-file", move || Msg::Brought(Some(youtube::playlists_of(&channel).map(|lists| Brought { lists, ..Default::default() }))));
+        }
+        if link {
+            (im.found, im.problem) = (None, None);
         }
         if take && let Some(mut b) = im.found.take() {
             let [channels, lists, later, liked, watched] = im.skip;
@@ -831,7 +840,7 @@ impl App {
             };
             bring(&mut self.lib, b);
             self.channels_changed();
-            self.toast("Imported from your file");
+            self.toast("Imported");
             return self.set_view(to);
         }
         if !closed && !cancel {

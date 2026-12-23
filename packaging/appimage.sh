@@ -27,10 +27,10 @@ cat > "$app/sonavelt.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Sonavelt
-Comment=Music from YouTube, radio and your files
+Comment=YouTube and music, radio and your files
 Exec=sonavelt
 Icon=sonavelt
-Categories=AudioVideo;Audio;Music;Player;
+Categories=AudioVideo;Audio;Video;Player;
 StartupWMClass=sonavelt
 EOF
 

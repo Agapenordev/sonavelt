@@ -555,6 +555,12 @@ class PortTest {
         assertTrue(close["often"]!! > close["sub"]!! && close["sub"]!! > close["once"]!!)
     }
 
+    @Test fun aChannelIsKnownByItsLink() {
+        fun own(s: String) = channelLink(s)?.removePrefix("https://www.youtube.com/")
+        assertEquals(listOf("@name", "@name", "channel/UCx"), listOf(" @name ", "https://youtube.com/@name/playlists?view=1", "https://www.youtube.com/channel/UCx/videos").map(::own))
+        for (no in listOf("", "@", "@a b", "name", "https://www.youtube.com/", "https://www.youtube.com/watch?v=aaaaaaaaaaa", "https://example.com/@name")) assertNull(no, own(no))
+    }
+
     @Test fun aFilterIsWrittenAsYouTubeReadsIt() {
         assertEquals(listOf("EgIQAQ==", "EgQIBBAB"), listOf(Filter().params(), Filter(date = 3).params()))
         assertEquals("CAMSCRABGAJwAcgBAQ==", Filter(length = 3, popular = true, features = 0b101).params())

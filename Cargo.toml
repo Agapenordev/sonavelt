@@ -3,7 +3,7 @@ name = "sonavelt"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A fast, native music player for Linux and Windows: YouTube, internet radio and your own files, with synced lyrics"
+description = "YouTube and music in one fast, native app for Linux and Windows: videos, songs, internet radio and your own files, in sync without an account"
 license = "MIT"
 repository = "https://github.com/Agapenordev/sonavelt"
 

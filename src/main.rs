@@ -5371,7 +5371,7 @@ fn install_desktop_entry() {
     }
     let entry = data.join("applications/sonavelt.desktop");
     let body = format!(
-        "[Desktop Entry]\nType=Application\nName=Sonavelt\nComment=Music from YouTube, radio and your files\nExec={}\nIcon=sonavelt\nCategories=Audio;Music;Player;\nStartupWMClass=sonavelt\n",
+        "[Desktop Entry]\nType=Application\nName=Sonavelt\nComment=YouTube and music, radio and your files\nExec={}\nIcon=sonavelt\nCategories=AudioVideo;Audio;Video;Player;\nStartupWMClass=sonavelt\n",
         desktop_exec(&exe.display().to_string())
     );
     if std::fs::read_to_string(&entry).ok().as_deref() != Some(body.as_str()) {
@@ -5676,7 +5676,7 @@ fn style(ctx: &egui::Context) {
         fonts.font_data.insert(name.clone(), egui::FontData { index: *index, ..egui::FontData::from_static(bytes) }.into());
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.clone());
     }
-    fonts.families.get_mut(&FontFamily::Proportional).unwrap().extend(["hebrew", "thai", "devanagari", "emoji", "symbols"].map(String::from));
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().extend(["hebrew", "thai", "devanagari", "emoji", "symbols", "Hack"].map(String::from));
     if cfg!(not(windows)) {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("east-asian".into());
     }

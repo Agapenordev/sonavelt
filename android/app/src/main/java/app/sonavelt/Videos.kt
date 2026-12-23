@@ -157,6 +157,8 @@ data class Filter(val date: Int = 0, val length: Int = 0, val popular: Boolean =
 object Videos {
     /** Search for channels only. */
     private const val CHANNELS_ONLY = "EgIQAg=="
+    /** A channel's playlists. */
+    private const val PLAYLISTS_TAB = "EglwbGF5bGlzdHPyBgQKAkIA"
     /** Search for videos only, from the last month. */
     private const val NEW_VIDEOS = "EgQIBBAB"
     /** A channel's videos, newest first. */
@@ -204,7 +206,7 @@ object Videos {
     fun feed(seeds: List<String>, own: List<Clip>, close: Map<String, Double>): Found {
         val asks: List<() -> List<Clip>> = if (seeds.isEmpty()) TOPICS.take(5).map { { topic(it).clips } } else seeds.map { { page(it).related } }
         val lists = asks.map { ask -> FutureTask { runCatching(ask) }.also { thread(block = it::run) } }.map { it.get() }
-        if (lists.all { it.isFailure }) lists.first().getOrThrow()
+        if (own.isEmpty() && lists.all { it.isFailure }) lists.first().getOrThrow()
         // it goes on from more of yours: see `Tube.find`
         return Found(blend(own, lists.mapNotNull { it.getOrNull() }, close), "feed")
     }
@@ -263,6 +265,27 @@ object Videos {
         return plainText(name) to clips
     }
 
+    /** All public playlists of a channel by its address, with their videos. */
+    fun playlistsOf(channel: String): List<Pair<String, List<Clip>>> {
+        val gone = java.io.IOException("This channel isn't available")
+        val page = runCatching { ask("navigation/resolve_url", JSONObject().put("url", channel)) }.getOrElse { throw gone }
+        val id = under(page, "browseId").firstNotNullOfOrNull { (it as? String)?.takeIf(::isChannel) } ?: throw gone
+        var answer = ask("browse", JSONObject().put("browseId", id).put("params", PLAYLISTS_TAB))
+        val ids = LinkedHashSet<String>()
+        while (true) {
+            // the head of the page has more to ask for too, but of the channel's description
+            val list = answer["contents"] ?: answer
+            val before = ids.size
+            under(list, "lockupViewModel").filter { it["contentType"] == "LOCKUP_CONTENT_TYPE_PLAYLIST" }.mapNotNullTo(ids) { l -> (l["contentId"] as? String)?.takeIf { it.startsWith("PL") } }
+            val more = next(list)?.takeIf { ids.size in before + 1..199 } ?: break
+            answer = ask("browse", JSONObject().put("continuation", more))
+        }
+        if (ids.isEmpty()) throw java.io.IOException("This channel has no public playlists")
+        return ids.chunked(4).flatMap { some ->
+            some.map { FutureTask { runCatching { playlist(it) }.getOrNull() }.also { t -> thread(block = t::run) } }.mapNotNull { it.get() }
+        }.filter { it.second.isNotEmpty() }.ifEmpty { throw java.io.IOException("Couldn't reach YouTube") }
+    }
+
     private fun listed(answer: JSONObject) = under(answer, "lockupViewModel").mapNotNull(::fromLockup).distinctBy { it.id }
 }
 
@@ -282,6 +305,16 @@ fun blend(own: List<Clip>, beside: List<List<Clip>>, close: Map<String, Double>)
     while (true) out += (if (out.size % 2 == 0) next(news) ?: next(picks) else next(picks) ?: next(news)) ?: break
     // all that's left is by the same few: only to fill the page
     return out + (picks + news).take(maxOf(24 - out.size, 0))
+}
+
+/** The address of the channel a pasted link or "@name" is of. */
+fun channelLink(pasted: String): String? {
+    val link = pasted.trim()
+    val path = if (link.startsWith("@")) link else link.takeIf { it.startsWith("http") }?.substringAfter("youtube.com/", "") ?: return null
+    val parts = path.split('/', '?', '#').filter { it.isNotEmpty() }
+    val kind = parts.firstOrNull() ?: return null
+    val own = if (kind in listOf("channel", "c", "user") && parts.size > 1) "$kind/${parts[1]}" else kind.takeIf { it.length > 1 && it.startsWith("@") } ?: return null
+    return "https://www.youtube.com/$own".takeIf { own.none(Char::isWhitespace) }
 }
 
 /** The playlist a pasted link leads to, unless it leads to a video in one. */

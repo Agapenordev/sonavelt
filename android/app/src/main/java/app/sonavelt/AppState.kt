@@ -798,7 +798,7 @@ class AppState(val ctx: Context) {
     }
 
     /** `only` one of what a file can hold, or all of it. */
-    fun openBring(only: String? = null) { bringOnly = only; bringing = true }
+    fun openBring(only: String? = null) { bringOnly = only; brought = null; bringing = true }
 
     fun closeBring() { bringing = false; brought = null; bringProblem = null }
 
@@ -811,12 +811,18 @@ class AppState(val ctx: Context) {
         }
     }
 
+    /** The playlists of a channel, by its address. */
+    fun readChannel(link: String) {
+        bringProblem = null; bringOnly = null
+        task("bring-file") { io { Brought(lists = Videos.playlistsOf(link)) }.onSuccess { if (bringing) brought = it }.onFailure { bringProblem = why(it) } }
+    }
+
     fun bring(b: Brought) {
         raw.bring(b)
         closeBring()
         changed()
         tube.channelsChanged()
-        toast("Imported from your file")
+        toast("Imported")
         go(if (b.lists.isNotEmpty()) View.VideoLists else if (b.channels.isNotEmpty()) View.Subscriptions else if (b.later.isNotEmpty()) View.Later else if (b.liked.isNotEmpty()) View.Liked else View.Watched)
     }
 
