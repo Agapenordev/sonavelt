@@ -91,7 +91,7 @@ fn unfold(ui: &mut Ui, id: &str, open: &mut bool, hidden: usize) {
     *open ^= resp.clicked();
 }
 
-fn step(ui: &mut Ui, ic: &str, label: &str) -> bool {
+pub(crate) fn step(ui: &mut Ui, ic: &str, label: &str) -> bool {
     let (r, resp, lit) = row(ui, label, 40.0, false, label);
     let color = lerp(TEXT2, TEXT, lit);
     ui.painter().text(r.left_center() + vec2(24.0, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::proportional(18.0), color);
@@ -256,9 +256,6 @@ impl App {
                     }
                 }) {
                     go = Some(View::VideoLists);
-                }
-                if lists.is_empty() && step(ui, icon::QUEUE, "Make a playlist") {
-                    act = Some(Do::NameList(None));
                 }
                 // one more isn't worth a row that says so
                 let shown = if drawer.lists || lists.len() == FEW + 1 { lists.len() } else { FEW };

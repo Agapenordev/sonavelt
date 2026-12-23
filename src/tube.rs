@@ -7,7 +7,7 @@ use comments::Talk;
 use egui_phosphor::fill;
 use std::ops::Range;
 use subtitles::{Caption, Cue};
-use youtube::{Channel, Chapter, Clip, Link, Page};
+use youtube::{Channel, Chapter, Clip, Filter, Link, Page};
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) enum Side {
@@ -24,7 +24,7 @@ const FIELD: &str = "video-search";
 pub(crate) enum List {
     Feed,
     Topic(&'static str),
-    Search(String),
+    Search(String, Filter),
     /// A channel's videos, in one of the orders its page has
     Channel(String, usize),
 }
@@ -34,6 +34,8 @@ pub(crate) struct Tube {
     /// The page the other side is on, and its pages to go back and forward to
     other: (View, Vec<View>, Vec<View>),
     pub(crate) query: String,
+    /// Which videos the search is for
+    pub(crate) filter: Filter,
     /// Your last searches are open under the field
     suggest: bool,
     pub(crate) shelf: Shelf,
@@ -50,6 +52,7 @@ pub(crate) struct Tube {
     pub(crate) line: Option<lists::Line>,
     pub(crate) windows: lists::Windows,
     pub(crate) drawer: side::Drawer,
+    pub(crate) past: history::Past,
 }
 
 impl Default for Tube {
@@ -58,6 +61,7 @@ impl Default for Tube {
             side: Side::Music,
             other: (View::Videos, vec![], vec![]),
             query: String::new(),
+            filter: Filter::default(),
             suggest: false,
             shelf: Shelf::default(),
             watch: None,
@@ -69,6 +73,7 @@ impl Default for Tube {
             line: None,
             windows: Default::default(),
             drawer: Default::default(),
+            past: Default::default(),
         }
     }
 }
@@ -155,6 +160,8 @@ pub(crate) enum Do {
     /// A name for a playlist, or for a new one
     NameList(Option<String>),
     DeleteList(String),
+    /// Take a video out of the list whose page this is
+    Remove(String),
     KeepLinked(String),
     Import,
     Hide(Clip),
@@ -199,7 +206,7 @@ fn resume_at(c: &Clip) -> f64 {
     if c.stopped < 10.0 || c.stopped > c.length * 0.97 || c.stopped > c.length - 15.0 { 0.0 } else { c.stopped }
 }
 
-fn take_out(clips: &mut Vec<Clip>, id: &str) -> bool {
+pub(crate) fn take_out(clips: &mut Vec<Clip>, id: &str) -> bool {
     let before = clips.len();
     clips.retain(|c| c.id != id);
     clips.len() < before
@@ -228,8 +235,8 @@ fn thumbs(ui: &mut Ui, likes: &str, dislikes: &str, liked: bool, disliked: bool)
         ui.painter().galley(pos2(part.left() + x + 16.0, r.center().y - words.size().y / 2.0), words, TEXT);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
         let tip = match (on, estimate) {
-            (true, _) => "Kept on your devices only. Press again to take it back",
-            (_, true) => "Dislike\nThe number is an estimate by Return YouTube Dislike",
+            (true, _) => "Take it back",
+            (_, true) => "Dislike (estimated)",
             _ => name,
         };
         if resp.on_hover_text(tip).clicked() {
@@ -286,9 +293,9 @@ impl App {
         let p = ui.painter();
         p.rect_filled(r, 10, white((18.0 * hov) as u8));
         // one turns into the other: the old mark shrinks away while the new one grows
-        for (ic, color, t) in [(fill::MUSIC_NOTES, TEXT, 1.0 - t), (fill::YOUTUBE_LOGO, VIDEO_RED, t)] {
+        for (ic, size, color, t) in [(fill::MUSIC_NOTES, 18.0, TEXT, 1.0 - t), (fill::YOUTUBE_LOGO, 21.0, VIDEO_RED, t)] {
             if t > 0.0 {
-                p.text(r.center(), egui::Align2::CENTER_CENTER, ic, FontId::new(21.0 * (0.4 + 0.6 * t), filled()), color.gamma_multiply(t));
+                p.text(r.center(), egui::Align2::CENTER_CENTER, ic, FontId::new(size * (0.4 + 0.6 * t), filled()), color.gamma_multiply(t));
             }
         }
         let tip = if video { "Switch to Music" } else { "Switch to YouTube" };
@@ -499,7 +506,7 @@ impl App {
         let Some(w) = &mut self.tube.watch else { return };
         w.kept = Instant::now();
         let (at, length) = (if w.ended { w.duration() } else { w.position() }, w.duration());
-        if self.private || w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
+        if self.private || self.lib.settings.pause_history || w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
             return;
         }
         if let Some(c) = self.lib.watched.iter_mut().find(|c| c.id == w.clip.id && (c.stopped - at).abs() > 1.0) {
@@ -743,6 +750,7 @@ impl App {
             Do::LeaveLine => self.tube.line = None,
             Do::NameList(id) => self.name_list(id),
             Do::DeleteList(id) => self.delete_list(&id),
+            Do::Remove(id) => self.remove_here(&id),
             Do::KeepLinked(id) => self.keep_linked(&id),
             Do::Import => self.open_import(Some(0)),
             Do::Hide(c) => self.hide_video(c, false),
@@ -781,6 +789,7 @@ impl App {
         if !self.private && library::remember_search(&mut self.lib.video_searches, &q) {
             self.lib.save();
         }
+        self.tube.filter = Filter::default();
         self.set_view(View::VideoSearch(q));
     }
 
@@ -797,7 +806,10 @@ impl App {
                 c.views = youtube::brief(&p.views);
             }
             c.stopped = self.lib.watched.iter().find(|old| old.id == c.id).map_or(0.0, |old| old.stopped);
-            if !self.private {
+            c.seen = unix_now();
+            // a trace of having opened it: one left at once says nothing about what you like
+            c.stopped = c.stopped.max(0.1);
+            if !self.private && !self.lib.settings.pause_history {
                 self.lib.watched.retain(|old| old.id != c.id);
                 self.lib.watched.insert(0, c.clone());
                 self.lib.watched.truncate(library::WATCHED);
@@ -927,7 +939,7 @@ impl App {
                         Some(Ok(p)) if !p.related.is_empty() => {
                             ui.label(RichText::new("Related").font(FontId::new(18.0, semibold())).color(TEXT));
                             for c in &p.related {
-                                clip_row(ui, &mut self.art, &self.lib, c, 156.0, &mut act);
+                                clip_row(ui, &mut self.art, &self.lib, c, 156.0, "", &mut act);
                             }
                         }
                         None => ghost_rows(ui, 6),

@@ -128,7 +128,11 @@ impl App {
         let Some((_, _, talk)) = self.tube.talk() else { return };
         let mut pick = (!talk.asked && near).then_some(Pick::Part(Part::Order(0)));
         ui.horizontal(|ui| {
-            let count = if talk.all.count.is_empty() { "Comments".into() } else { format!("{} comments", talk.all.count) };
+            let count = if talk.all.count.is_empty() {
+                "Comments".into()
+            } else {
+                format!("{} comment{}", talk.all.count, if talk.all.count == "1" { "" } else { "s" })
+            };
             ui.label(RichText::new(count).font(FontId::new(18.0, semibold())).color(TEXT));
             ui.add_space(16.0);
             for (i, (name, _)) in talk.all.orders.iter().enumerate() {

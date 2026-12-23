@@ -45,9 +45,11 @@ const SMALL_CAPS: [char; 26] =
     ['ᴀ', 'ʙ', 'ᴄ', 'ᴅ', 'ᴇ', 'ꜰ', 'ɢ', 'ʜ', 'ɪ', 'ᴊ', 'ᴋ', 'ʟ', 'ᴍ', 'ɴ', 'ᴏ', 'ᴘ', 'ǫ', 'ʀ', 'ꜱ', 'ᴛ', 'ᴜ', 'ᴠ', 'ᴡ', '\0', 'ʏ', 'ᴢ'];
 
 /// Map "fancy" Unicode letters (𝘴𝘭𝘰𝘸𝘦𝘥, 𝐁𝐎𝐋𝐃 …) that YouTube titles love back to plain ASCII,
-/// since no bundled font has glyphs for them.
+/// since no bundled font has glyphs for them. What only changes the emoji before it (its color, skin or flag) goes:
+/// they're drawn in one color, and it would be a box of its own.
 pub fn plain_text(s: &str) -> String {
     s.chars()
+        .filter(|c| !matches!(*c as u32, 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF | 0xE0000..=0xE007F | 0x2060..=0x2064))
         .map(|c| match c as u32 {
             cp @ 0x1D400..=0x1D6A3 => {
                 let i = (cp - 0x1D400) % 52;
@@ -407,6 +409,8 @@ pub struct Settings {
     pub keep_playing: bool,
     /// How many disliked a video, from Return YouTube Dislike.
     pub dislikes: bool,
+    /// Nothing you watch is added to the history of videos.
+    pub pause_history: bool,
 }
 
 impl Settings {
@@ -460,6 +464,7 @@ impl Default for Settings {
             suggest_every: 15.0,
             keep_playing: true,
             dislikes: true,
+            pause_history: false,
         }
     }
 }
@@ -1374,6 +1379,7 @@ mod tests {
     #[test]
     fn fancy_letters_become_ascii() {
         assert_eq!(plain_text("𝘴𝘭𝘰𝘸𝘦𝘥 + 𝐁𝐎𝐋𝐃 𝟐"), "slowed + BOLD 2");
+        assert_eq!(plain_text("\u{2764}\u{fe0f} \u{1f44d}\u{1f3fd}"), "\u{2764} \u{1f44d}");
         assert_eq!(plain_text("ʏ ᴀ ᴇ ꜱ ꜱ ɪ ꜰ ʏ · Ｌｏｆｉ x"), "Y A E S S I F Y · Lofi x");
     }
 }

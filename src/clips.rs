@@ -5,7 +5,10 @@ use channels::News;
 use empty::Ghost;
 use std::hash::Hash;
 use tube::{Do, List};
-use youtube::{Channel, ChannelPage, Clip, Found};
+use youtube::{Channel, ChannelPage, Clip, Filter, Found};
+
+/// A channel's picture among what a search found
+const FACE: f32 = 104.0;
 
 #[derive(Default)]
 pub(crate) struct Held {
@@ -114,7 +117,7 @@ fn still(p: &egui::Painter, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect
     // the history's own page draws while its list is out of the library
     let seen = lib.watched.iter().find(|w| w.id == c.id).or(Some(c)).filter(|w| w.length > 0.0).map(|w| (w.stopped / w.length).clamp(0.0, 1.0) as f32);
     let mut corner = r.max - vec2(6.0, 6.0);
-    if let Some(done) = seen.filter(|d| *d > 0.0) {
+    if let Some(done) = seen.filter(|d| *d > 0.005) {
         let line = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 9.0), pos2(r.right() - 8.0, r.bottom() - 6.0));
         p.rect_filled(line.expand2(vec2(0.0, 1.0)), 2, black(120));
         p.rect_filled(line, 2, white(110));
@@ -129,13 +132,17 @@ fn still(p: &egui::Painter, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect
     }
 }
 
-/// What can be done with a video besides watching it.
-fn clip_menu(ui: &mut Ui, lib: &Library, c: &Clip, act: &mut Option<Do>) {
+/// What can be done with a video besides watching it. `from` is the list whose page it's on, to take it out of.
+fn clip_menu(ui: &mut Ui, lib: &Library, c: &Clip, from: &str, act: &mut Option<Do>) {
     let mut item = |ui: &mut Ui, ic: &str, label: &str, what: Do| {
         if ui.button(format!("{ic}  {label}")).clicked() {
             *act = Some(what);
         }
     };
+    if !from.is_empty() {
+        item(ui, icon::TRASH, &format!("Remove from {from}"), Do::Remove(c.id.clone()));
+        ui.separator();
+    }
     let later = lib.watch_later.iter().any(|w| w.id == c.id);
     item(ui, icon::CLOCK, if later { "Remove from Watch later" } else { "Save to Watch later" }, Do::Later(c.clone()));
     item(ui, icon::LIST_PLUS, "Save to playlist", Do::Save(c.clone()));
@@ -152,8 +159,9 @@ fn clip_menu(ui: &mut Ui, lib: &Library, c: &Clip, act: &mut Option<Do>) {
 }
 
 /// The button and the right click that open a video's menu. `h` is how much the pointer is on the video.
-fn menu_button(ui: &Ui, lib: &Library, c: &Clip, at: egui::Pos2, on: &egui::Response, h: f32, act: &mut Option<Do>) {
-    on.context_menu(|ui| clip_menu(ui, lib, c, act));
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_button(ui: &Ui, lib: &Library, c: &Clip, at: egui::Pos2, on: &egui::Response, h: f32, from: &str, act: &mut Option<Do>) {
+    on.context_menu(|ui| clip_menu(ui, lib, c, from, act));
     let r = Rect::from_center_size(at, Vec2::splat(32.0));
     let resp = ui.interact(r, on.id.with("menu"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -161,7 +169,7 @@ fn menu_button(ui: &Ui, lib: &Library, c: &Clip, at: egui::Pos2, on: &egui::Resp
     ui.painter().circle_filled(at, 16.0, white((26.0 * own) as u8));
     ui.painter().text(at, egui::Align2::CENTER_CENTER, icon::DOTS_THREE_VERTICAL, FontId::proportional(20.0), TEXT.gamma_multiply(h.max(own)));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More"));
-    egui::Popup::menu(&resp).show(|ui| clip_menu(ui, lib, c, act));
+    egui::Popup::menu(&resp).show(|ui| clip_menu(ui, lib, c, from, act));
 }
 
 /// A video in a grid: its still, title, channel, views and age.
@@ -197,12 +205,12 @@ fn clip_card(ui: &Ui, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, act:
         }
     }
     text(p, pos2(top.x + left, y + 18.0), &dotted(&[&c.views, &c.aged(unix_now())]), 13.0, MUTED, w, FontFamily::Proportional);
-    menu_button(ui, lib, c, pos2(r.right() - 12.0, top.y + 9.0), &resp, h, act);
+    menu_button(ui, lib, c, pos2(r.right() - 12.0, top.y + 9.0), &resp, h, "", act);
     resp
 }
 
 /// A video in a narrow column: its still with the words beside it.
-pub(crate) fn clip_row(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Clip, w: f32, act: &mut Option<Do>) {
+pub(crate) fn clip_row(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Clip, w: f32, from: &str, act: &mut Option<Do>) {
     let pic = vec2(w, w * 9.0 / 16.0);
     let big = w > 200.0;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), pic.y), Sense::click());
@@ -222,14 +230,18 @@ pub(crate) fn clip_row(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Clip,
     let y = at.y + block(p, at, &c.title, FontId::new(title, semibold()), TEXT, w, 2) + 4.0;
     text(p, pos2(at.x, y), &c.channel, small, TEXT2, w, FontFamily::Proportional);
     text(p, pos2(at.x, y + small + 4.5), &dotted(&[&c.views, &c.aged(unix_now())]), small, MUTED, w, FontFamily::Proportional);
-    menu_button(ui, lib, c, pos2(r.right() - 14.0, r.top() + 12.0), &resp, h, act);
+    menu_button(ui, lib, c, pos2(r.right() - 14.0, r.top() + 12.0), &resp, h, from, act);
     if resp.clicked() {
         *act = Some(Do::Open(c.clone()));
     }
 }
 
 /// A choice above a list; the chosen one is lit.
-fn topic_chip(ui: &mut Ui, label: &str, on: bool) -> bool {
+pub(crate) fn topic_chip(ui: &mut Ui, label: &str, on: bool) -> bool {
+    chip(ui, label, on).clicked()
+}
+
+fn chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let g = ui.painter().layout_no_wrap(label.into(), FontId::new(13.5, semibold()), Color32::PLACEHOLDER);
     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 34.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
@@ -237,7 +249,50 @@ fn topic_chip(ui: &mut Ui, label: &str, on: bool) -> bool {
     ui.painter().rect_filled(r, 9, lerp(white((22.0 + 16.0 * h) as u8), TEXT, t));
     ui.painter().galley(r.center() - g.size() / 2.0, g, lerp(TEXT, INK, t));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One line of text around `at.x`.
+fn centered(p: &egui::Painter, at: egui::Pos2, s: &str, font: FontId, color: Color32, w: f32) {
+    let s = if rtl::has(s) { rtl::arranged(p, s, &font, w, 1) } else { s.to_owned() };
+    let mut job = egui::text::LayoutJob::single_section(s, egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+    let g = p.layout_job(job);
+    p.galley(pos2(at.x - g.size().x / 2.0, at.y), g, color);
+}
+
+/// Cards side by side on a line of its own that moves, with a button at each end there's more behind, `mid` down from the
+/// top. Only those in sight are drawn.
+pub(crate) fn strip(ui: &mut Ui, salt: impl Hash + std::fmt::Debug, n: usize, card: Vec2, mid: f32, mut draw: impl FnMut(&mut Ui, usize, Rect)) {
+    let id = ui.id().with(salt);
+    let step = card.x + 16.0;
+    let (band, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, card.y), Sense::hover());
+    let most = (n as f32 * step - 16.0 - band.width()).max(0.0);
+    let mut to = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    if ui.rect_contains_pointer(band) {
+        // sideways only: the wheel goes on moving the page
+        to -= ui.input(|i| i.smooth_scroll_delta().x);
+    }
+    let at = ui.ctx().animate_value_with_time(id.with("at"), to.clamp(0.0, most), 0.2);
+    let mut line = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(band));
+    line.shrink_clip_rect(band.expand2(vec2(6.0, 8.0)));
+    let first = (at / step) as usize;
+    for i in first..n.min(first + (band.width() / step) as usize + 2) {
+        draw(&mut line, i, Rect::from_min_size(band.min + vec2(i as f32 * step - at, 0.0), card));
+    }
+    for (dir, ic, x, name, there) in
+        [(-1.0, icon::CARET_LEFT, band.left() + 20.0, "Earlier", at > 1.0), (1.0, icon::CARET_RIGHT, band.right() - 20.0, "More", at < most - 1.0)]
+    {
+        if there {
+            let r = Rect::from_center_size(pos2(x, band.top() + mid), Vec2::splat(40.0));
+            line.painter().circle(r.center(), 20.0, MENU, Stroke::new(1.0, HAIR));
+            let button = icon_btn(&mut line.new_child(egui::UiBuilder::new().id_salt(name).max_rect(r)), ic, Some(TEXT), 40.0);
+            if button.on_hover_text(name).clicked() {
+                to += dir * ((band.width() / step).floor() - 1.0).max(1.0) * step;
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, to.clamp(0.0, most)));
 }
 
 /// Subscribe, or that you are.
@@ -317,10 +372,17 @@ pub(crate) fn title(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(FontId::new(24.0, semibold())).color(TEXT));
 }
 
+/// Whether a watched video says what you like: not a Short, which you're shown and don't choose, nor one you left at once.
+/// One without a length may be a Short: it doesn't count until that's known.
+fn telling(c: &Clip) -> bool {
+    let left = c.stopped > 0.0 && c.stopped < 30.0 && c.stopped < c.length * 0.1;
+    c.length > 0.0 && !c.is_short() && !left
+}
+
 /// How much of each channel you watch, up to 1; one you subscribed to starts higher.
 fn closeness(lib: &Library) -> HashMap<String, f64> {
     let mut close: HashMap<String, f64> = HashMap::new();
-    let watched = lib.watched.iter().take(300).chain(&lib.liked).map(|c| (&c.channel_id, 0.15));
+    let watched = lib.watched.iter().filter(|c| telling(c)).take(300).chain(&lib.liked).map(|c| (&c.channel_id, 0.15));
     for (id, much) in watched.chain(lib.channels.iter().map(|c| (&c.id, 0.4))).filter(|(id, _)| !id.is_empty()) {
         let of = close.entry(id.clone()).or_default();
         *of = (*of + much).min(1.0);
@@ -331,9 +393,10 @@ fn closeness(lib: &Library) -> HashMap<String, f64> {
 /// The videos to look around for the feed, those in `from` left out: the one you watched last, others from lately and from
 /// long ago, one you liked and new ones of your channels, a different few each time.
 fn seeds(lib: &Library, new: &[Clip], from: &HashSet<String>, seed: u64) -> Vec<String> {
-    let (lately, before) = lib.watched.split_at(lib.watched.len().min(15));
+    let watched: Vec<Clip> = lib.watched.iter().filter(|c| telling(c)).cloned().collect();
+    let (lately, before) = watched.split_at(watched.len().min(15));
     // what's kept to watch later is what you're after too
-    let kept: Vec<Clip> = lib.liked.iter().chain(&lib.watch_later).take(100).cloned().collect();
+    let kept: Vec<Clip> = lib.liked.iter().chain(&lib.watch_later).filter(|c| !c.is_short()).take(100).cloned().collect();
     let mut lists = [lately, before, &kept, new].map(|l| {
         let mut ids: Vec<&String> = l.iter().map(|c| &c.id).filter(|id| !from.contains(*id) && !lib.disliked.contains(id)).collect();
         let last = lately.first().map(|c| &c.id).filter(|last| ids.first() == Some(last));
@@ -356,6 +419,16 @@ fn seeds(lib: &Library, new: &[Clip], from: &HashSet<String>, seed: u64) -> Vec<
         }
     }
     out
+}
+
+/// The new videos of your channels for the start of the feed: the newest, those of channels you watch most sooner.
+fn news_for(new: &[Clip], close: &HashMap<String, f64>, now: u64) -> Vec<Clip> {
+    let days = |c: &Clip| now.saturating_sub(c.published) as f64 / 86400.0;
+    let late = |c: &Clip| (days(c) + 1.0) / (0.2 + close.get(&c.channel_id).unwrap_or(&0.0));
+    let mut own: Vec<Clip> = new.iter().filter(|c| !c.is_short() && days(c) < 60.0).cloned().collect();
+    own.sort_by(|a, b| late(a).total_cmp(&late(b)));
+    own.truncate(16);
+    own
 }
 
 /// Whether a video may be offered to you.
@@ -395,8 +468,9 @@ impl App {
                 seeds = there.iter().filter(|c| !shelf.from.contains(&c.id)).step_by(4).take(5).map(|c| c.id.clone()).collect();
             }
             let known: HashSet<&String> = there.iter().chain(&self.lib.watched).map(|c| &c.id).collect();
-            own = shelf.new.iter().filter(|c| wanted(&self.lib, c) && !known.contains(&c.id)).take(12).cloned().collect();
+            let new: Vec<Clip> = shelf.new.iter().filter(|c| wanted(&self.lib, c) && !known.contains(&c.id)).cloned().collect();
             close = closeness(&self.lib);
+            own = news_for(&new, &close, unix_now());
             shelf.from.extend(seeds.iter().cloned());
         }
         let (list, page) = (list.clone(), if let List::Channel(id, _) = list { shelf.pages.get(id).and_then(|p| p.as_ref().ok()).cloned() } else { None });
@@ -410,7 +484,7 @@ impl App {
                 },
                 (_, Some(next)) => youtube::search_more(&next),
                 (List::Topic(t), None) => youtube::topic(t),
-                (List::Search(q), None) => youtube::search(q),
+                (List::Search(q, f), None) => youtube::search(q, *f),
             };
             Msg::Videos(list, more, r)
         });
@@ -434,7 +508,9 @@ impl App {
             if picks {
                 f.clips.retain(|c| wanted(&self.lib, c));
             }
-            if list == List::Feed {
+            let filter = if let List::Search(_, filter) = list { filter } else { Filter::default() };
+            f.clips.retain(|c| filter.fits(c));
+            if list == List::Feed || filter.unwatched {
                 f.clips.retain(|c| !self.lib.watched.iter().any(|w| w.id == c.id));
             }
             f
@@ -608,11 +684,10 @@ impl App {
         let salt = if let List::Channel(id, _) = &list { List::Channel(id.clone(), 0) } else { list.clone() };
         let state = (held.loading || page.is_none(), held.found.more.is_some());
         let end = grid(ui, &mut self.art, &self.lib, &salt, &held.found.clips, state, &mut act, |ui, art, act| {
-            for c in held.found.channels.iter().take(3) {
-                channel_row(ui, art, &self.lib, c, act);
-            }
-            if !held.found.channels.is_empty() {
-                ui.add_space(16.0);
+            let found = &held.found.channels;
+            if !found.is_empty() {
+                strip(ui, "channels", found.len(), vec2(172.0, 210.0), 58.0, |ui, i, r| channel_card(ui, art, &self.lib, &found[i], r, act));
+                ui.add_space(20.0);
             }
             if let (List::Channel(_, n), Some(page)) = (&list, &page) {
                 channel_head(ui, art, &self.lib, page, act);
@@ -641,6 +716,33 @@ impl App {
         }
     }
 
+    /// What a search found, under what it can be narrowed by.
+    pub(crate) fn search_page(&mut self, ui: &mut Ui, q: String) {
+        let f = &mut self.tube.filter;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+            choice(ui, "Upload date", &youtube::DATES, &mut f.date);
+            choice(ui, "Length", &youtube::LENGTHS, &mut f.length);
+            let n = f.features.count_ones();
+            let label = if n == 0 { "Features".to_owned() } else { format!("Features: {n}") };
+            let resp = chip(ui, &format!("{label}  {}", icon::CARET_DOWN), n > 0);
+            egui::Popup::menu(&resp).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                for (i, (name, _)) in youtube::FEATURES.iter().enumerate() {
+                    if ticked(ui, name, f.features >> i & 1 == 1) {
+                        f.features ^= 1 << i;
+                    }
+                }
+            });
+            f.popular ^= topic_chip(ui, "Most viewed", f.popular);
+            f.unwatched ^= topic_chip(ui, "Not watched yet", f.unwatched);
+            if *f != Filter::default() && icon_btn(ui, icon::X, None, 34.0).on_hover_text("Clear filters").clicked() {
+                *f = Filter::default();
+            }
+        });
+        ui.add_space(16.0);
+        self.list_page(ui, List::Search(q, self.tube.filter));
+    }
+
     pub(crate) fn channel_page(&mut self, ui: &mut Ui, id: &str) {
         let n = self.tube.shelf.order.get(id).copied().unwrap_or(0);
         self.list_page(ui, List::Channel(id.to_owned(), n));
@@ -650,7 +752,7 @@ impl App {
     pub(crate) fn subscriptions_page(&mut self, ui: &mut Ui) {
         if self.lib.channels.is_empty() {
             ui.add_space(24.0);
-            let words = "Subscribe to channels, or bring yours from YouTube";
+            let words = "Subscribe to channels, or import yours";
             return self.empty_state(ui, Ghost::Faces, "Your channels' new videos", words, &[empty::Go::Bring]);
         }
         ui.horizontal(|ui| {
@@ -674,24 +776,53 @@ impl App {
     }
 }
 
-/// A channel a search found.
-fn channel_row(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Channel, act: &mut Option<Do>) {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 92.0), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
-    let p = ui.painter().clone();
-    p.rect_filled(r, 12, white((12.0 + 8.0 * h) as u8));
-    face(&p, art, &c.id, &c.name, &c.avatar, Rect::from_center_size(r.left_center() + vec2(50.0, 0.0), Vec2::splat(64.0)));
-    let at = r.left_center() + vec2(98.0, 0.0);
-    let w = r.width() - 98.0 - 170.0;
-    text(&p, at - vec2(0.0, 22.0), &c.name, 17.0, TEXT, w, semibold());
-    text(&p, at + vec2(0.0, 4.0), &dotted(&[&c.handle, &c.subscribers]), 13.5, TEXT2, w, FontFamily::Proportional);
+/// A channel a search found: its picture, round and large, over its name.
+fn channel_card(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Channel, r: Rect, act: &mut Option<Do>) {
+    let resp = ui.interact(r, ui.id().with(&c.id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = ui.ctx().animate_bool_with_time(resp.id, ui.rect_contains_pointer(r) || resp.has_focus(), 0.15);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.name));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
-        subscribe_button(ui, lib, c, act)
-    });
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let p = ui.painter();
+    let round = Rect::from_center_size(pos2(r.center().x, r.top() + 58.0), Vec2::splat(FACE));
+    p.circle_stroke(round.center(), FACE / 2.0 + 4.0, Stroke::new(2.0, TEXT.gamma_multiply(h)));
+    match picture(&c.id, &c.avatar).and_then(|who| art.get_hi(&who)) {
+        Some(a) => draw_art(p, a, round, (FACE / 2.0) as u8),
+        None => face(p, art, &c.id, &c.name, &c.avatar, round),
+    }
+    centered(p, pos2(r.center().x, round.bottom() + 14.0), &c.name, FontId::new(15.0, semibold()), TEXT, r.width() - 8.0);
+    centered(p, pos2(r.center().x, round.bottom() + 35.0), &c.subscribers, FontId::proportional(12.5), TEXT2, r.width() - 8.0);
+    let on = lib.channels.iter().any(|s| s.id == c.id);
+    let (label, fill, color) = if on { ("Subscribed", white(26), TEXT2) } else { ("Subscribe", TEXT, INK) };
+    let g = p.layout_no_wrap(label.into(), FontId::new(13.0, semibold()), color);
+    let button = Rect::from_center_size(pos2(r.center().x, r.bottom() - 17.0), vec2(g.size().x + 28.0, 30.0));
+    let own = ui.interact(button, resp.id.with("subscribe"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let lit = ui.ctx().animate_bool_with_time(own.id, own.hovered() || own.has_focus(), 0.15);
+    p.rect_filled(button, 15, fill);
+    p.rect_filled(button, 15, if on { white((16.0 * lit) as u8) } else { black((36.0 * lit) as u8) });
+    p.galley(button.center() - g.size() / 2.0, g, color);
+    own.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
+    if own.clicked() {
+        *act = Some(Do::Subscribe(c.clone()));
+    } else if resp.clicked() {
         *act = Some(Do::Channel(c.id.clone()));
     }
+}
+
+/// A choice of the filters: what's chosen, or what it's about; its menu ticks the one that is.
+fn choice(ui: &mut Ui, name: &str, all: &[&str], at: &mut usize) {
+    let resp = chip(ui, &format!("{}  {}", if *at == 0 { name } else { all[*at] }, icon::CARET_DOWN), *at > 0);
+    egui::Popup::menu(&resp).gap(4.0).show(|ui| {
+        for (i, label) in all.iter().enumerate() {
+            if ticked(ui, label, i == *at) {
+                *at = i;
+            }
+        }
+    });
+}
+
+fn ticked(ui: &mut Ui, label: &str, on: bool) -> bool {
+    ui.set_min_width(172.0);
+    let mark = RichText::new(icon::CHECK).color(if on { TEXT } else { Color32::TRANSPARENT });
+    ui.add(egui::Button::new((mark, label))).clicked()
 }
 
 /// The top of a channel's page: its banner, who it is, and what it says about itself.
@@ -732,17 +863,35 @@ mod tests {
 
     #[test]
     fn the_feed_starts_from_your_history_likes_and_channels() {
-        let clip = |id: String| Clip { id, ..Default::default() };
+        let clip = |id: String| Clip { id, length: 600.0, ..Default::default() };
         let mut lib = Library { watched: (0..40).map(|i| clip(format!("w{i}"))).collect(), liked: vec![clip("l".into())], ..Default::default() };
         let new = [clip("n".into())];
         let first = seeds(&lib, &new, &HashSet::new(), 7);
         assert!(first.len() == 5 && first[0] == "w0" && first.contains(&"l".into()) && first.contains(&"n".into()), "{first:?}");
         let next = seeds(&lib, &new, &first.iter().cloned().collect(), 7);
         assert!(next.len() == 5 && next.iter().all(|id| !first.contains(id)), "{next:?}");
+        // Shorts, what you left at once, and what may be either say nothing
+        lib.watched = vec![
+            Clip { short: true, length: 170.0, ..clip("s".into()) },
+            Clip { length: 45.0, ..clip("t".into()) },
+            Clip { length: 0.0, ..clip("u".into()) },
+            Clip { stopped: 8.0, ..clip("v".into()) },
+            clip("w".into()),
+        ];
+        assert_eq!((seeds(&lib, &[], &HashSet::new(), 7), closeness(&lib).len()), (vec!["w".to_owned(), "l".to_owned()], 0));
         // with nothing watched yet your channels do
         (lib.watched, lib.liked) = (vec![], vec![]);
         assert_eq!(seeds(&lib, &new, &HashSet::new(), 7), ["n"]);
         assert!(seeds(&lib, &[], &HashSet::new(), 7).is_empty());
+    }
+
+    #[test]
+    fn new_videos_of_channels_you_watch_come_sooner() {
+        let day = 86400;
+        let clip = |id: &str, of: &str, age: u64| Clip { id: id.into(), channel_id: of.into(), published: 100 * day - age * day, ..Default::default() };
+        let new = [clip("a", "A", 1), clip("b", "B", 3), clip("old", "B", 70), Clip { short: true, ..clip("s", "B", 0) }];
+        let own = news_for(&new, &HashMap::from([("B".into(), 1.0), ("A".into(), 0.1)]), 100 * day);
+        assert_eq!(own.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
     }
 
     #[test]

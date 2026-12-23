@@ -165,7 +165,7 @@ impl App {
                 ui.add_space(76.0);
                 return ghost_cards(ui, 2, false);
             }
-            let sub = "Play a few songs and new ones picked from them show up here";
+            let sub = "Play a few songs first";
             return self.empty_state(
                 ui,
                 crate::empty::Ghost::Covers(icon::MUSIC_NOTES),
@@ -210,7 +210,7 @@ impl App {
                 if yours.is_empty() && self.busy.contains("photos") {
                     ghost_cards(ui, 1, true);
                 } else if yours.is_empty() {
-                    let sub = "Play a few songs and the people behind them show up here";
+                    let sub = "Play a few songs first";
                     self.empty_state(ui, crate::empty::Ghost::Faces, "No artists yet", sub, &[crate::empty::Go::Search, crate::empty::Go::Import]);
                 } else {
                     open = self.group_grid(ui, &yours, true, "");
@@ -315,7 +315,7 @@ impl App {
                     ghost_heading(ui);
                     ghost_cards(ui, 2, false);
                 } else if sections.is_empty() {
-                    let sub = "Albums, EPs and singles by the artists you play show up here";
+                    let sub = "Play a few songs first";
                     self.empty_state(ui, crate::empty::Ghost::Covers(icon::VINYL_RECORD), "No albums yet", sub, &[crate::empty::Go::Search]);
                 }
                 for (i, (title, sub, groups)) in sections.iter().enumerate() {

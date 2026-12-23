@@ -9,7 +9,7 @@ use takeout::Brought;
 use tube::Do;
 use youtube::Clip;
 
-const NO_LISTS: &str = "No playlists in this file. Google leaves out those of another channel or account: get a file there too";
+const NO_LISTS: &str = "No playlists in this file";
 
 /// The videos that play one after another, from a playlist's page.
 pub(crate) struct Line {
@@ -101,11 +101,16 @@ fn bring(lib: &mut Library, b: Brought) {
     }
     join(&mut lib.watch_later, b.later);
     join(&mut lib.liked, b.liked);
+    let when: HashMap<String, u64> = b.watched.iter().filter(|c| c.seen > 0).map(|c| (c.id.clone(), c.seen)).collect();
+    for c in lib.watched.iter_mut().filter(|c| c.seen == 0) {
+        c.seen = when.get(&c.id).copied().unwrap_or(0);
+    }
     join(&mut lib.watched, b.watched);
+    history::by_time(&mut lib.watched);
     lib.watched.truncate(library::WATCHED);
 }
 
-fn window(ctx: &egui::Context, id: &str, w: f32, add: impl FnOnce(&mut Ui)) -> bool {
+pub(crate) fn window(ctx: &egui::Context, id: &str, w: f32, add: impl FnOnce(&mut Ui)) -> bool {
     let frame = egui::Frame::new().fill(MENU).corner_radius(20).inner_margin(24).stroke(Stroke::new(1.0, HAIR));
     let m = egui::Modal::new(egui::Id::new(id)).frame(frame).show(ctx, |ui| {
         ui.set_width(w);
@@ -150,7 +155,7 @@ fn stack(p: &egui::Painter, art: &mut ArtCache, clips: &[Clip], r: Rect, radius:
 impl App {
     // ---------- what's in them ----------
 
-    fn clips_of(&mut self, v: &View) -> Option<&mut Vec<Clip>> {
+    pub(crate) fn clips_of(&mut self, v: &View) -> Option<&mut Vec<Clip>> {
         match v {
             View::Later => Some(&mut self.lib.watch_later),
             View::Liked => Some(&mut self.lib.liked),
@@ -168,6 +173,14 @@ impl App {
             View::VideoList(id) => self.lib.video_lists.iter().find(|l| l.id == *id).map(|l| l.name.clone()).unwrap_or_default(),
             View::LinkedList(id) => self.tube.shelf.linked.get(id).and_then(|l| Some(l.as_ref().ok()?.name.clone())).unwrap_or_default(),
             _ => "History".into(),
+        }
+    }
+
+    /// Take a video out of the list whose page is open.
+    pub(crate) fn remove_here(&mut self, id: &str) {
+        let view = self.view.clone();
+        if self.clips_of(&view).is_some_and(|clips| tube::take_out(clips, id)) {
+            self.lib.save();
         }
     }
 
@@ -196,8 +209,10 @@ impl App {
         };
         let lists = &self.lib.video_lists;
         let all = here.map(|i| &lists[i].clips).into_iter().chain([&self.lib.watch_later, &self.lib.liked]).chain(lists.iter().map(|l| &l.clips));
+        // a history from Google has names, but not how long the videos are
+        let seen = self.lib.watched.iter().filter(|c| c.length <= 0.0);
         let mut some = HashSet::new();
-        for c in all.flatten().filter(|c| c.title.is_empty() && !self.tube.shelf.asked.contains(&c.id)) {
+        for c in all.flatten().filter(|c| c.title.is_empty()).chain(seen).filter(|c| !self.tube.shelf.asked.contains(&c.id)) {
             some.insert(c.id.clone());
             if some.len() == 50 {
                 break;
@@ -225,6 +240,13 @@ impl App {
         for c in lib.video_lists.iter_mut().flat_map(|l| &mut l.clips).chain(&mut lib.watch_later).chain(&mut lib.liked) {
             if let Some(f) = by_id.get(c.id.as_str()).filter(|_| c.title.is_empty()) {
                 *c = Clip { stopped: c.stopped, ..(*f).clone() };
+            }
+        }
+        for c in lib.watched.iter_mut().filter(|c| c.length <= 0.0) {
+            if let Some(f) = by_id.get(c.id.as_str()) {
+                *c = Clip { stopped: c.stopped, seen: c.seen, ..(*f).clone() };
+                // it says now what you like: the next feed is made with it
+                self.tube.shelf.fed = None;
             }
         }
         lib.save();
@@ -283,7 +305,7 @@ impl App {
     pub(crate) fn lists_page(&mut self, ui: &mut Ui) {
         if self.lib.video_lists.is_empty() {
             ui.add_space(24.0);
-            let words = "Put videos together to watch one after another, or bring your playlists from YouTube";
+            let words = "Make one, or import yours";
             return self.empty_state(ui, Ghost::Covers(icon::QUEUE), "Your playlists", words, &[Go::NewList, Go::Bring]);
         }
         ui.horizontal(|ui| {
@@ -353,59 +375,45 @@ impl App {
                 None => return ghost_rows(ui, 6),
             }
         }
+        if *view == View::Watched && !self.lib.watched.is_empty() {
+            return self.history_page(ui);
+        }
         // taken out while it's drawn, and back when that's done
         let Some(mut clips) = self.clips_of(view).map(std::mem::take) else { return self.set_view(View::VideoLists) };
         let mut act = None;
-        let mut change = None;
+        let mut moved = None;
         if clips.is_empty() && !matches!(view, View::VideoList(_) | View::LinkedList(_)) {
             let (ic, what, words) = match view {
-                View::Later => (icon::CLOCK, "Nothing saved yet", "Save a video from its menu, to watch it when you have time"),
-                View::Liked => (icon::THUMBS_UP, "No liked videos yet", "Like a video under its picture and it's kept here"),
-                _ => (icon::CLOCK_COUNTER_CLOCKWISE, "No videos watched yet", "What you watch is listed here, with where you stopped"),
+                View::Later => (icon::CLOCK, "Nothing saved yet", "Save videos from their menu"),
+                View::Liked => (icon::THUMBS_UP, "No liked videos yet", "Videos you like are kept here"),
+                _ => (icon::CLOCK_COUNTER_CLOCKWISE, "No videos watched yet", "What you watch is listed here"),
             };
             ui.add_space(24.0);
             return self.empty_state(ui, Ghost::Covers(ic), what, words, &[Go::Bring]);
         }
         egui::ScrollArea::vertical().id_salt(self.name_of(view)).auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(980.0);
-            if *view == View::Watched {
-                ui.horizontal(|ui| {
-                    title(ui, "History");
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, "Clear history", white(26), TEXT).clicked() {
-                            change = Some(Change::Clear);
-                        }
-                    });
-                });
-            } else {
-                self.list_head(ui, view, &clips, &mut act);
-            }
+            self.list_head(ui, view, &clips, &mut act);
             ui.add_space(20.0);
             if clips.is_empty() {
-                ui.label(RichText::new("No videos in it yet. Choose Save to playlist in a video's menu").size(15.0).color(TEXT2));
+                ui.label(RichText::new("No videos yet").size(15.0).color(TEXT2));
             }
-            self.rows(ui, view, &clips, &mut act, &mut change);
+            self.rows(ui, view, &clips, &mut act, &mut moved);
             ui.add_space(24.0 + self.under_mini());
         });
-        let edited = change.is_some();
-        match change {
-            Some(Change::Clear) => clips.clear(),
-            Some(Change::Remove(i)) => drop(clips.remove(i)),
-            Some(Change::Move(from, to)) => {
-                let c = clips.remove(from);
-                clips.insert(to.min(clips.len()), c);
-            }
-            None => {}
+        if let Some((from, to)) = moved {
+            let c = clips.remove(from);
+            clips.insert(to.min(clips.len()), c);
         }
         if let Some(own) = self.clips_of(view) {
             *own = clips;
         }
-        if edited {
+        if moved.is_some() {
             self.lib.save();
         }
         match act {
-            // from its page a playlist plays on with the next one; the history doesn't
-            Some(Do::Open(c)) if *view != View::Watched => self.play_through(view, Some(c), false),
+            // from its page a playlist plays on with the next one
+            Some(Do::Open(c)) => self.play_through(view, Some(c), false),
             Some(what) => self.act(what),
             None => {}
         }
@@ -457,16 +465,18 @@ impl App {
     }
 
     /// The videos, drawn only where you look: an imported playlist can hold thousands.
-    fn rows(&mut self, ui: &mut Ui, view: &View, clips: &[Clip], act: &mut Option<Do>, change: &mut Option<Change>) {
+    fn rows(&mut self, ui: &mut Ui, view: &View, clips: &[Clip], act: &mut Option<Do>, moved: &mut Option<(usize, usize)>) {
         const TALL: f32 = 128.0;
         let ordered = matches!(view, View::VideoList(_));
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), TALL * clips.len() as f32), Sense::hover());
         let place = |y: f32| ((y - area.top()) / TALL).max(0.0);
         let seen = place(ui.clip_rect().top()) as usize..(place(ui.clip_rect().bottom()) as usize + 1).min(clips.len());
         let lead = if ordered { 32.0 } else { 0.0 };
+        // Watch later has its own line for that in every video's menu
+        let from = if matches!(view, View::LinkedList(_) | View::Later) { String::new() } else { self.name_of(view) };
         for (i, c) in clips.iter().enumerate().take(seen.end).skip(seen.start) {
             let r = Rect::from_min_size(area.min + vec2(0.0, i as f32 * TALL), vec2(area.width(), TALL - 12.0));
-            let child = |rect| egui::UiBuilder::new().id_salt((&c.id, rect == r)).max_rect(rect);
+            let child = |rect| egui::UiBuilder::new().id_salt(&c.id).max_rect(rect);
             if ordered {
                 let hold = Rect::from_min_size(r.min, vec2(24.0, r.height()));
                 let resp = ui.interact(hold, ui.id().with(("hold", &c.id)), Sense::click_and_drag());
@@ -481,21 +491,21 @@ impl App {
                     let y = area.top() + gap as f32 * TALL - 6.0;
                     p.hline(area.left() + lead..=area.right() - 44.0, y, Stroke::new(2.0, TEXT));
                     if resp.drag_stopped() && gap != i && gap != i + 1 {
-                        *change = Some(Change::Move(i, if gap > i { gap - 1 } else { gap }));
+                        *moved = Some((i, if gap > i { gap - 1 } else { gap }));
                     }
                     ui.scroll_to_rect(Rect::from_center_size(at, vec2(1.0, 120.0)), None);
                 }
                 resp.context_menu(|ui| {
                     if ui.button(format!("{}  Move to the top", icon::ARROW_LINE_UP)).clicked() {
-                        *change = Some(Change::Move(i, 0));
+                        *moved = Some((i, 0));
                     }
                     if ui.button(format!("{}  Move to the end", icon::ARROW_LINE_DOWN)).clicked() {
-                        *change = Some(Change::Move(i, clips.len()));
+                        *moved = Some((i, clips.len()));
                     }
                 });
                 resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move");
             }
-            let row = Rect::from_min_max(r.min + vec2(lead, 0.0), r.max - vec2(48.0, 0.0));
+            let row = Rect::from_min_max(r.min + vec2(lead, 0.0), r.max);
             let unnamed;
             let c = if c.title.is_empty() {
                 let title = if self.tube.shelf.asked.contains(&c.id) { "This video isn't available anymore" } else { "Loading…" };
@@ -504,14 +514,7 @@ impl App {
             } else {
                 c
             };
-            clip_row(&mut ui.new_child(child(row)), &mut self.art, &self.lib, c, 206.0, act);
-            if !matches!(view, View::LinkedList(_)) {
-                let x = Rect::from_center_size(pos2(r.right() - 20.0, r.top() + 12.0), Vec2::splat(32.0));
-                let tip = format!("Remove from {}", if *view == View::Watched { "history".into() } else { self.name_of(view) });
-                if icon_btn(&mut ui.new_child(child(x)), icon::X, None, 32.0).on_hover_text(tip).clicked() {
-                    *change = Some(Change::Remove(i));
-                }
-            }
+            clip_row(&mut ui.new_child(child(row)), &mut self.art, &self.lib, c, 206.0, &from, act);
         }
     }
 
@@ -685,12 +688,12 @@ impl App {
     pub(crate) fn video_settings(&mut self, ui: &mut Ui) {
         group(ui, "Import from YouTube", |ui| {
             let mut open = None;
-            row(ui, "Everything", "All of what's below, from one file", |ui| {
+            row(ui, "Everything", "", |ui| {
                 if ui.button("Import").clicked() {
                     open = Some(None);
                 }
             });
-            let (lib, have) = (&self.lib, |n: usize, what: &str| if n == 0 { "None yet".to_owned() } else { format!("{} {what} here", grouped(n)) });
+            let (lib, have) = (&self.lib, |n: usize, what: &str| if n == 0 { String::new() } else { format!("{} {what}", grouped(n)) });
             for (i, (name, n, what)) in [
                 ("Subscriptions", lib.channels.len(), "channels"),
                 ("Playlists", lib.video_lists.len(), "playlists"),
@@ -712,7 +715,7 @@ impl App {
             }
         });
         group(ui, "Watching", |ui| {
-            let words = "An estimate by returnyoutubedislike.com, which sees the videos you open";
+            let words = "An estimate by returnyoutubedislike.com";
             row(ui, "Show dislikes", words, |ui| toggle(ui, &mut self.lib.settings.dislikes));
         });
     }
@@ -723,8 +726,9 @@ impl App {
         let (mut choose, mut add, mut take, mut cancel, mut web) = (false, false, false, false, false);
         let reading = self.busy.contains("import-file");
         let closed = window(ctx, "import-videos", 460.0, |ui| {
-            let head = if im.found.is_some() { "Found in your file" } else { "Import from YouTube" };
             let what = im.only.map(|i| parts(&Brought::default())[i].1);
+            let head =
+                if im.found.is_some() { "Found in your file".to_owned() } else { format!("Import {}", what.map_or("from YouTube".into(), str::to_lowercase)) };
             ui.label(RichText::new(head).font(FontId::new(22.0, semibold())).color(TEXT));
             if let Some(b) = &im.found {
                 ui.add_space(12.0);
@@ -738,11 +742,8 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(RichText::new(why).size(13.0).color(HEART_RED));
                 }
-                ui.add_space(12.0);
-                let note = "What you already have stays. Names and pictures fill in over the next minutes";
-                ui.label(RichText::new(note).size(13.0).color(MUTED));
                 if b.lists.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(12.0);
                     ui.label(RichText::new(NO_LISTS).size(13.0).color(MUTED));
                 }
                 ui.add_space(20.0);
@@ -754,23 +755,14 @@ impl App {
                 });
                 return;
             }
-            let step = |ui: &mut Ui, name: &str, words: &str| {
-                ui.label(RichText::new(name).font(FontId::new(15.0, semibold())).color(TEXT));
-                ui.add_space(2.0);
-                ui.label(RichText::new(words).size(13.0).color(TEXT2));
-                ui.add_space(10.0);
-            };
             let line = |ui: &mut Ui| {
                 ui.add_space(18.0);
                 ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, HAIR));
                 ui.add_space(18.0);
             };
+            ui.add_space(6.0);
+            ui.label(RichText::new("The zip from Google, or a file from FreeTube, NewPipe, LibreTube or Invidious").size(14.0).color(TEXT2));
             ui.add_space(16.0);
-            step(
-                ui,
-                &format!("{}, from a file", what.unwrap_or("Everything")),
-                "Google makes a file with your subscriptions, playlists, Watch later, likes and history. Choose the zip as it is, no need to unpack it",
-            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if reading {
@@ -784,15 +776,14 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(RichText::new(why).size(13.0).color(HEART_RED));
             }
-            ui.add_space(10.0);
-            ui.label(RichText::new("Files from FreeTube, NewPipe, LibreTube and Invidious work too").size(13.0).color(MUTED));
             if !matches!(what, None | Some("Playlists")) {
                 ui.add_space(20.0);
                 ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| cancel = pill(ui, "Close", white(26), TEXT).clicked());
                 return;
             }
             line(ui);
-            step(ui, "One playlist, by its link", "It has to be public or unlisted");
+            ui.label(RichText::new("Or one playlist by its link").size(14.0).color(TEXT2));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let r = ui.add(input(&mut im.link, "https://www.youtube.com/playlist?list=…", ui.available_width() - 72.0, 14.0));
@@ -861,12 +852,6 @@ impl App {
             None => {}
         }
     }
-}
-
-enum Change {
-    Clear,
-    Remove(usize),
-    Move(usize, usize),
 }
 
 /// What can be done with a playlist without opening it.

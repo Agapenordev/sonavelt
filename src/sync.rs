@@ -109,8 +109,13 @@ pub struct ClipEntry {
     pub avatar: Option<String>,
     /// Whole seconds, like `stopped`
     pub length: u64,
-    /// Where you stopped watching; only the history has it
+    /// Where you stopped watching; only the history has it, and the next two
     pub stopped: u64,
+    /// When you watched it: an import knows, where `at` is when it came in. 0 when it's `at`
+    #[serde(skip_serializing_if = "crate::youtube::is_zero")]
+    pub seen: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
 }
 
 /// What you chose on YouTube's side, but for the channels
@@ -321,7 +326,7 @@ impl Entry for ClipEntry {
         self.at = at;
     }
     fn wins_tie(&self, o: &Self) -> bool {
-        let of = |e: &Self| (e.stopped, e.length, e.title.clone(), e.channel.clone(), e.channel_id.clone(), e.avatar.clone());
+        let of = |e: &Self| (e.stopped, e.length, e.title.clone(), e.channel.clone(), e.channel_id.clone(), e.avatar.clone(), e.seen, e.short);
         of(self) > of(o)
     }
 }
@@ -390,6 +395,8 @@ fn clip_set(clips: &[Clip], places: bool) -> Set<ClipEntry> {
         avatar: c.avatar.clone(),
         length: c.length.round() as u64,
         stopped: if places { c.stopped.round() as u64 } else { 0 },
+        seen: if places { c.seen } else { 0 },
+        short: places && c.short,
     };
     Set { items: clips.iter().filter(|c| seen.insert(&c.id)).map(entry).collect(), gone: Vec::new() }
 }
@@ -403,6 +410,8 @@ fn clip(e: &ClipEntry) -> Clip {
         avatar: e.avatar.clone(),
         length: e.length as f64,
         stopped: e.stopped as f64,
+        seen: e.seen,
+        short: e.short,
         ..Default::default()
     }
 }
@@ -621,7 +630,7 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
                 hidden_channels: diff_set(&v.hidden_channels, &s.hidden_channels, now, same, Entry::at),
             }
         },
-        watched: diff_recent(&view.watched, &snapshot.watched, now, WATCHED, |v, s| v.stopped != s.stopped),
+        watched: diff_recent(&view.watched, &snapshot.watched, now, WATCHED, |v, s| v.stopped != s.stopped || v.seen != s.seen),
         video_index,
         video_lists,
     }
@@ -848,8 +857,13 @@ fn apply_videos(merged: &Docs, lib: &mut Library) {
     seen.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
     let whole = |e: &ClipEntry| match own.remove(&e.id) {
         // what this device knows of it says more; the place only when it's another
-        Some(c) if c.stopped.round() as u64 == e.stopped => c,
-        Some(c) => Clip { stopped: e.stopped as f64, length: if c.length > 0.0 { c.length } else { e.length as f64 }, ..c },
+        Some(c) => Clip {
+            stopped: if c.stopped.round() as u64 == e.stopped { c.stopped } else { e.stopped as f64 },
+            length: if c.length > 0.0 { c.length } else { e.length as f64 },
+            seen: if e.seen > 0 { e.seen } else { c.seen },
+            short: c.short || e.short,
+            ..c
+        },
         None => clip(e),
     };
     lib.watched = seen.into_iter().map(whole).collect();
@@ -1700,6 +1714,12 @@ mod tests {
         let relay = through(&mut a, &mut sa, &relay, 50);
         assert_eq!(a.watched.iter().map(|c| c.stopped).collect::<Vec<_>>(), [300.0, 50.0]);
         assert_eq!(ids(&a.channels), ids(&b.channels));
+        // an import on one device knows when a video was watched, and that it's a Short
+        (b.watched[1].seen, b.watched[1].short) = (7, true);
+        let relay = through(&mut b, &mut sb, &relay, 54);
+        let relay = through(&mut a, &mut sa, &relay, 56);
+        assert!(a.watched.iter().any(|c| c.seen == 7 && c.short && !c.views.is_empty()));
+        assert_eq!(through(&mut b, &mut sb, &relay, 58), relay);
         a.watched.clear();
         let relay = through(&mut a, &mut sa, &relay, 60);
         let relay = through(&mut b, &mut sb, &relay, 70);

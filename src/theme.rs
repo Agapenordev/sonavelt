@@ -40,14 +40,14 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-/// Fonts already on the system for scripts the bundled ones lack (Korean, Arabic, Thai...), so
-/// a channel named in Hangul isn't a row of boxes. Read once; a new window reuses them.
+/// Fonts already on the system for Korean, Japanese and Chinese: nicer than the bundled one, which knows only the common
+/// characters. Read once; a new window reuses them.
 pub fn system_fonts() -> &'static [(String, Vec<u8>, u32)] {
     static FONTS: std::sync::OnceLock<Vec<(String, Vec<u8>, u32)>> = std::sync::OnceLock::new();
     FONTS.get_or_init(|| {
         let mut files: Vec<String> = vec![];
         #[cfg(target_os = "linux")]
-        for lang in ["ko", "ja", "zh-cn", "ar", "he", "hi", "th"] {
+        for lang in ["ko", "ja", "zh-cn"] {
             // the regular weight of the first family that covers the language
             let out = std::process::Command::new("fc-list").args([&format!(":lang={lang}:style=Regular"), "file"]).output();
             let list = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();

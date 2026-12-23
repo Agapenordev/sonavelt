@@ -25,9 +25,15 @@ pub struct Clip {
     /// Where you stopped watching, in seconds
     #[serde(skip_serializing_if = "is_nothing")]
     pub stopped: f64,
+    /// When you watched it last, in seconds since 1970; 0 when that isn't known
+    #[serde(skip_serializing_if = "is_zero")]
+    pub seen: u64,
+    /// YouTube says it's a Short
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
 }
 
-fn is_zero(n: &u64) -> bool {
+pub fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 fn is_nothing(n: &f64) -> bool {
@@ -38,6 +44,11 @@ impl Clip {
     /// How old it is at `now`, in words.
     pub fn aged(&self, now: u64) -> String {
         if self.published == 0 { self.age.clone() } else { ago(now.saturating_sub(self.published)) }
+    }
+
+    /// A Short, by its mark, its length or what its title says: not every list marks them.
+    pub fn is_short(&self) -> bool {
+        self.short || self.length > 0.0 && self.length <= 60.0 || self.title.to_lowercase().contains("#short")
     }
 }
 
@@ -163,9 +174,9 @@ pub struct Page {
     pub comments: Option<String>,
 }
 
-/// Search for videos only, without channels, playlists and films.
-const VIDEOS_ONLY: &str = "EgIQAQ==";
-/// The same, from the last month.
+/// Search for channels only.
+const CHANNELS_ONLY: &str = "EgIQAg==";
+/// Search for videos only, from the last month.
 const NEW_VIDEOS: &str = "EgQIBBAB";
 /// A channel's videos, newest first.
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
@@ -184,12 +195,71 @@ fn ask(endpoint: &str, mut body: Value) -> Result<Value, String> {
         .map_err(|_| "YouTube's answer couldn't be read".into())
 }
 
-pub fn search(query: &str) -> Result<Found, String> {
-    // a search for everything names the channels meant, but soon runs out of videos
+/// What a video can have, and its place in YouTube's filter.
+pub const FEATURES: [(&str, u8); 6] = [("4K", 14), ("HD", 4), ("HDR", 25), ("Subtitles", 5), ("Creative Commons", 6), ("360°", 15)];
+pub const DATES: [&str; 5] = ["Any time", "Today", "This week", "This month", "This year"];
+pub const LENGTHS: [&str; 5] = ["Any length", "Under 3 min", "3 to 20 min", "Over 20 min", "Over an hour"];
+
+/// Which videos a search is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Filter {
+    /// The place in `DATES` and in `LENGTHS`
+    pub date: usize,
+    pub length: usize,
+    /// The most viewed first, not the closest
+    pub popular: bool,
+    /// A bit for each of `FEATURES`
+    pub features: u8,
+    /// Without what you watched
+    pub unwatched: bool,
+}
+
+impl Filter {
+    /// As YouTube takes it: a small protobuf in base64.
+    fn params(&self) -> String {
+        use base64::Engine as _;
+        let mut own = vec![];
+        if self.date > 0 {
+            own.extend([0x08, self.date as u8 + 1]);
+        }
+        own.extend([0x10, 1]);
+        if self.length > 0 {
+            own.extend([0x18, [4, 5, 2, 2][self.length - 1]]);
+        }
+        for (_, (_, field)) in FEATURES.into_iter().enumerate().filter(|(i, _)| self.features >> i & 1 == 1) {
+            let key = (field as u16) << 3;
+            // a number over 127 takes two bytes
+            if key < 128 { own.extend([key as u8, 1]) } else { own.extend([(key & 127) as u8 | 128, (key >> 7) as u8, 1]) }
+        }
+        let mut all = if self.popular { vec![0x08, 3] } else { vec![] };
+        all.extend([0x12, own.len() as u8]);
+        all.extend(own);
+        base64::engine::general_purpose::STANDARD.encode(all)
+    }
+
+    /// The part YouTube doesn't do itself.
+    pub fn fits(&self, c: &Clip) -> bool {
+        self.length != 4 || c.length >= 3600.0
+    }
+}
+
+pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
     let q = query.to_owned();
-    let everything = std::thread::spawn(move || ask("search", json!({ "query": q })));
-    let videos = ask("search", json!({ "query": query, "params": VIDEOS_ONLY })).map(|a| found(&a));
-    let channels = everything.join().ok().and_then(Result::ok).map(|a| found(&a).channels).unwrap_or_default();
+    let ask_channels = std::thread::spawn(move || {
+        if filter != Filter::default() {
+            return vec![];
+        }
+        // a search for everything says whether a channel is meant; then there are more like it
+        let of = |body| ask("search", body).map(|a| found(&a).channels).unwrap_or_default();
+        let meant = of(json!({ "query": q }));
+        let more = if meant.is_empty() { vec![] } else { of(json!({ "query": q, "params": CHANNELS_ONLY })) };
+        // the ones after it only when somebody watches them
+        let known = |c: &Channel| c.subscribers.contains(['K', 'M', 'B']);
+        let mut seen = std::collections::HashSet::new();
+        meant.into_iter().chain(more.into_iter().filter(known)).filter(|c| seen.insert(c.id.clone())).take(12).collect()
+    });
+    let videos = ask("search", json!({ "query": query, "params": filter.params() })).map(|a| found(&a));
+    let channels = ask_channels.join().unwrap_or_default();
     videos.map(|f| Found { channels, ..f })
 }
 
@@ -221,9 +291,19 @@ pub fn feed(seeds: &[String], own: Vec<Clip>, close: &HashMap<String, f64>) -> R
     Ok(Found { clips: blend(own, related, close), more: Some("feed".into()), ..Default::default() })
 }
 
+/// How far down the videos beside one of yours are still about the same: after that YouTube fills up with what's popular.
+const NEAR: usize = 12;
+
 /// One list of several: first what YouTube puts high beside your videos, beside more than one of them, or by channels you
-/// watch, with one of your channels' new videos in every three. Every video once, and no channel twice in nine.
-fn blend(own: Vec<Clip>, related: Vec<Vec<Clip>>, close: &HashMap<String, f64>) -> Vec<Clip> {
+/// watch, with one of your channels' new videos in every two. Every video once, no channel twice in nine, and no Shorts.
+fn blend(own: Vec<Clip>, mut related: Vec<Vec<Clip>>, close: &HashMap<String, f64>) -> Vec<Clip> {
+    for l in &mut related {
+        let mut i = 0;
+        l.retain(|c| {
+            i += 1;
+            !c.is_short() && (i <= NEAR || close.contains_key(&c.channel_id))
+        });
+    }
     let mut score: HashMap<String, f64> = HashMap::new();
     for (i, c) in related.iter().flat_map(|l| l.iter().enumerate()) {
         *score.entry(c.id.clone()).or_insert_with(|| 0.15 * close.get(&c.channel_id).unwrap_or(&0.0)) += 1.0 / (4.0 + i as f64);
@@ -234,7 +314,7 @@ fn blend(own: Vec<Clip>, related: Vec<Vec<Clip>>, close: &HashMap<String, f64>) 
     let (mut own, mut out) = (own, Vec::<Clip>::new());
     loop {
         let apart = |c: &Clip| c.channel_id.is_empty() || out.iter().rev().take(8).all(|o| o.channel_id != c.channel_id);
-        let order = if out.len().is_multiple_of(3) { [&mut own, &mut picks] } else { [&mut picks, &mut own] };
+        let order = if out.len().is_multiple_of(2) { [&mut own, &mut picks] } else { [&mut picks, &mut own] };
         let Some(c) = order.into_iter().find_map(|l| l.iter().position(apart).map(|i| l.remove(i))) else { break };
         out.push(c);
     }
@@ -528,7 +608,7 @@ fn parse_feed(xml: &str) -> Vec<Clip> {
             channel: plain(&tag("name").unwrap_or_default()),
             channel_id: tag("yt:channelId").filter(|id| is_channel(id))?,
             views: views.map(|n| format!("{} view{}", short(n), if n == 1 { "" } else { "s" })).unwrap_or_default(),
-            published: unix_time(&tag("published")?)?,
+            published: crate::when::unix_time(&tag("published")?)?,
             ..Default::default()
         })
     };
@@ -553,17 +633,6 @@ pub fn brief(views: &str) -> String {
         Some((n, what)) => format!("{} {what}", short(n)),
         None => views.to_owned(),
     }
-}
-
-/// "2026-12-15T14:00:01+00:00" in seconds since 1970. YouTube's feeds are always in UTC.
-fn unix_time(s: &str) -> Option<u64> {
-    let mut n = s.split(|c: char| !c.is_ascii_digit()).map(|p| p.parse::<i64>().ok());
-    let mut part = || n.next().flatten();
-    let (y, m, d, h, min, sec) = (part()?, part()?, part()?, part()?, part()?, part()?);
-    // days since 1970, counting years from March so the leap day comes last
-    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 1 - 719_468;
-    u64::try_from(days * 86400 + h * 3600 + min * 60 + sec).ok()
 }
 
 fn unique(clips: impl Iterator<Item = Clip>) -> Vec<Clip> {
@@ -599,6 +668,8 @@ fn from_lockup(v: &Value) -> Option<Clip> {
         channel_id: channel_id(meta),
         avatar: under(&meta["image"], "sources").first().and_then(|s| picture(s)),
         length,
+        // the still of a Short has bars at its sides, and its address says so
+        short: under(&v["contentImage"], "url").iter().filter_map(|u| u.as_str()).any(|u| u.contains("sqp=-oaymwF")),
         ..Default::default()
     };
     for part in under(&meta["metadata"], "metadataParts").into_iter().filter_map(Value::as_array).flatten() {
@@ -711,6 +782,15 @@ fn decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_is_written_as_youtube_reads_it() {
+        assert_eq!(Filter::default().params(), "EgIQAQ==");
+        assert_eq!(Filter { date: 3, ..Default::default() }.params(), NEW_VIDEOS);
+        // 4K and HDR, most viewed first
+        let all = Filter { length: 3, popular: true, features: 0b101, ..Default::default() }.params();
+        assert_eq!(all, "CAMSCRABGAJwAcgBAQ==");
+    }
 
     #[test]
     fn a_page_s_views_are_worded_as_in_lists() {
@@ -832,9 +912,6 @@ mod tests {
 
     #[test]
     fn times_and_counts_in_words() {
-        assert_eq!(unix_time("1970-01-01T00:00:00+00:00"), Some(0));
-        assert_eq!(unix_time("2024-02-29T12:00:00+00:00"), Some(1_709_208_000));
-        assert_eq!(unix_time("yesterday"), None);
         let words: Vec<_> = [5, 60, 86_400, 86_400 * 8, 86_400 * 400].map(ago).into();
         assert_eq!(words, ["just now", "1 minute ago", "1 day ago", "1 week ago", "1 year ago"]);
         let counts: Vec<_> = [999, 1000, 1499, 23_456, 2_000_000, 34_567_890].map(short).into();
@@ -877,19 +954,22 @@ mod tests {
         let clip = |id: &str, of: &str| Clip { id: id.into(), channel_id: of.into(), ..Default::default() };
         let ids = |v: Vec<Clip>| v.into_iter().map(|c| c.id).collect::<Vec<_>>().join(" ");
         let near = || vec![vec![clip("a", "A"), clip("b", "B"), clip("c", "C")], vec![clip("d", "D"), clip("b", "B")]];
-        // b is beside two of your videos, and new ones come first and fourth
-        assert_eq!(ids(blend(vec![clip("n", "N"), clip("m", "M")], near(), &HashMap::new())), "n b a m d c");
+        // b is beside two of your videos, and new ones come first and third
+        assert_eq!(ids(blend(vec![clip("n", "N"), clip("m", "M")], near(), &HashMap::new())), "n b m a d c");
         // c's channel is one you watch a lot
         assert_eq!(ids(blend(vec![], near(), &HashMap::from([("C".into(), 1.0)]))), "b c a d");
-        let same = (0..40).map(|i| clip(&i.to_string(), "A")).collect();
-        let mixed = blend(vec![], vec![same, vec![clip("x", "X")]], &HashMap::new());
+        let same = || (0..40).map(|i| clip(&i.to_string(), "A")).collect();
+        assert_eq!(blend(vec![], vec![same()], &HashMap::new()).len(), NEAR, "far down it's about something else");
+        let tiny = Clip { length: 20.0, ..clip("s", "S") };
+        assert_eq!(ids(blend(vec![], vec![vec![tiny, Clip { short: true, ..clip("t", "T") }, clip("a", "A")]], &HashMap::new())), "a");
+        let mixed = blend(vec![], vec![same(), vec![clip("x", "X")]], &HashMap::from([("A".into(), 0.1)]));
         assert!(mixed.len() == 24 && mixed[..2].iter().any(|c| c.id == "x"), "one channel doesn't fill the start");
     }
 
     #[test]
     #[ignore]
     fn youtube_live() {
-        let first = search("how a mechanical watch works").unwrap();
+        let first = search("how a mechanical watch works", Filter::default()).unwrap();
         assert!(first.clips.len() >= 10 && first.clips.iter().all(|c| !c.title.is_empty() && !c.channel.is_empty()));
         let second = search_more(&first.more.unwrap()).unwrap();
         assert!(second.clips.len() >= 10 && second.clips[0].id != first.clips[0].id);
@@ -916,7 +996,10 @@ mod tests {
         let new = newest(&p.channel_id).or_else(|e| latest(&p.channel_id, 1 << 31).inspect(|_| println!("feed: {e}"))).unwrap();
         assert!(new.len() == 15 && new.iter().all(|c| c.published > 0));
         assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
-        assert_eq!(search("practical engineering").unwrap().channels[0].id, "UCMOqf8ab-42UUQIdVoKwjlQ");
+        let found = search("practical engineering", Filter::default()).unwrap();
+        assert!(found.channels[0].id == "UCMOqf8ab-42UUQIdVoKwjlQ" && found.channels.len() > 3);
+        let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1, unwatched: false }).unwrap();
+        assert!(long.clips.len() >= 5 && long.clips.iter().all(|c| c.length > 1190.0), "{:?}", long.clips);
         assert!(topic("Science").unwrap().clips.len() >= 10);
         assert!(
             feed(&[], vec![], &HashMap::new()).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()], vec![], &HashMap::new()).unwrap().clips.len() >= 10

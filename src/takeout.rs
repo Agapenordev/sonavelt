@@ -3,6 +3,7 @@
 
 use crate::library::{WATCHED, parse_csv_row, plain_text};
 use crate::tools;
+use crate::when;
 use crate::youtube::{self, Channel, Clip};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,6 +11,8 @@ use std::path::Path;
 
 /// The most that's read of one file.
 const MOST: usize = 256 << 20;
+
+const ONLY_NAMES: &str = "This file only has the names of your playlists. Choose the zip from Google, or a playlist's own file";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Brought {
@@ -61,11 +64,20 @@ pub fn read(path: &Path) -> Result<Brought, String> {
             return Err("This file is too large".into());
         }
         take(&path.to_string_lossy(), &std::fs::read(path).map_err(|_| "Couldn't open the file")?, &mut out, &mut tables);
+        // the list of playlists has only their names: what's in them lies beside it
+        if tables.found.is_empty() && !tables.names.is_empty() {
+            for file in path.parent().and_then(|dir| dir.read_dir().ok()).into_iter().flatten().flatten().map(|f| f.path()) {
+                if file != path && file.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) && file.metadata().is_ok_and(|m| m.len() <= MOST as u64) {
+                    take(&file.to_string_lossy(), &std::fs::read(&file).unwrap_or_default(), &mut out, &mut tables);
+                }
+            }
+        }
     }
+    let named = !tables.names.is_empty();
     out.name_tables(tables);
     out.tidy();
     if out == Brought::default() {
-        return Err("Nothing from YouTube in this file".into());
+        return Err(if named { ONLY_NAMES } else { "Nothing from YouTube in this file" }.into());
     }
     Ok(out)
 }
@@ -90,7 +102,8 @@ fn take(name: &str, bytes: &[u8], out: &mut Brought, tables: &mut Tables) {
             }
         }
     } else if text.starts_with('<') {
-        out.watched.extend(text.split("outer-cell").skip(1).filter_map(seen_in));
+        let offset = when::offset();
+        out.watched.extend(text.split("outer-cell").skip(1).filter_map(|cell| seen_in(cell, offset)));
     } else {
         table(name.rsplit(['/', '\\']).next().unwrap_or(name), text, out, tables);
     }
@@ -192,6 +205,7 @@ fn clip(v: &Value) -> Option<Clip> {
         channel_id: channel_in(by).unwrap_or_default().to_owned(),
         length: ["lengthSeconds", "duration"].iter().find_map(|k| v[*k].as_f64()).unwrap_or(0.0).max(0.0),
         stopped: v["watchProgress"].as_f64().unwrap_or(0.0).max(0.0),
+        seen: v["timeWatched"].as_f64().map_or(0, |ms| (ms / 1000.0) as u64),
         ..Default::default()
     })
 }
@@ -209,12 +223,13 @@ fn seen(v: &Value) -> Option<Clip> {
         title: plain_text(title),
         channel: plain_text(by["name"].as_str().unwrap_or_default()),
         channel_id: by["url"].as_str().and_then(channel_in).unwrap_or_default().to_owned(),
+        seen: v["time"].as_str().and_then(when::unix_time).unwrap_or(0),
         ..Default::default()
     })
 }
 
 /// The same from the page Takeout writes unless asked for JSON.
-fn seen_in(cell: &str) -> Option<Clip> {
+fn seen_in(cell: &str, offset: i64) -> Option<Clip> {
     if cell.contains("Google Ads") || cell.split_once("--title\">").is_some_and(|(_, t)| t.starts_with("YouTube Music")) {
         return None;
     }
@@ -225,7 +240,8 @@ fn seen_in(cell: &str) -> Option<Clip> {
     let (url, title) = links.next()?;
     let (by, channel) = links.next().unwrap_or_default();
     (!title.contains("youtube.com/watch")).then_some(())?;
-    Some(Clip { id: youtube::video_id(&url)?, title, channel, channel_id: channel_in(&by).unwrap_or_default().to_owned(), ..Default::default() })
+    let seen = cell.split("<br>").find_map(|s| when::written(s.split('<').next()?, offset)).unwrap_or(0);
+    Some(Clip { id: youtube::video_id(&url)?, title, channel, channel_id: channel_in(&by).unwrap_or_default().to_owned(), seen, ..Default::default() })
 }
 
 /// The JSON says "Watched" with every title, in the language of the account: what they all begin or end with goes.
@@ -261,7 +277,7 @@ fn walk(v: &Value, key: &str, out: &mut Brought) {
         Value::Object(o) => {
             let name = ["playlistName", "name", "title"].iter().find_map(|k| o.get(*k)?.as_str()).or_else(|| v["playlist"]["name"].as_str());
             if let (Some(name), Some(videos)) = (name, v["videos"].as_array().or(v["relatedStreams"].as_array())) {
-                let clips: Vec<Clip> = videos.iter().filter_map(clip).map(|c| Clip { stopped: 0.0, ..c }).collect();
+                let clips: Vec<Clip> = videos.iter().filter_map(clip).map(|c| Clip { stopped: 0.0, seen: 0, ..c }).collect();
                 if LATER.contains(&name.to_lowercase().as_str()) { out.later.extend(clips) } else { out.lists.push((name.to_owned(), clips)) }
             } else if o.contains_key("titleUrl") {
                 out.watched.extend(seen(v));
@@ -364,9 +380,22 @@ mod tests {
     }
 
     #[test]
+    fn the_list_of_playlists_brings_what_lies_beside_it() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-takeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("playlists.csv");
+        std::fs::write(&list, "Playlist ID,Add new videos to top,Playlist Title (Original),Language,Created,Updated,Order,Visibility\nPLabc,False,Trips,,2023-01-01,2023-01-01,Manual,Private\n").unwrap();
+        assert_eq!(read(&list), Err(ONLY_NAMES.into()));
+        std::fs::write(dir.join("Trips-videos.csv"), "Video ID,Playlist Video Creation Timestamp\naaaaaaaaaaa,2023-07-17T17:52:49+00:00\n").unwrap();
+        let b = read(&list);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(b.unwrap().lists.iter().map(|(n, c)| (n.as_str(), ids(c))).collect::<Vec<_>>(), [("Trips", vec!["aaaaaaaaaaa"])]);
+    }
+
+    #[test]
     fn history_is_read_as_a_page_and_as_json() {
         let page = format!(
-            r#"<html><div class="outer-cell mdl-cell"><p class="mdl-typography--title">YouTube<br></p><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=aaaaaaaaaaa">Tom &amp; Jerry</a><br><a href="https://www.youtube.com/channel/{A}">Toons</a><br>Jan 1</div></div>
+            r#"<html><div class="outer-cell mdl-cell"><p class="mdl-typography--title">YouTube<br></p><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=aaaaaaaaaaa">Tom &amp; Jerry</a><br><a href="https://www.youtube.com/channel/{A}">Toons</a><br>Jan 1, 2026, 3:00:00 PM CET<br></div></div>
             <div class="outer-cell"><p class="mdl-typography--title">YouTube Music<br></p>Watched <a href="https://www.youtube.com/watch?v=bbbbbbbbbbb">Song</a></div>
             <div class="outer-cell"><p>YouTube</p>Watched <a href="https://www.youtube.com/watch?v=ccccccccccc">Buy</a> From Google Ads</div>
             <div class="outer-cell"><p>YouTube</p>Watched <a href="https://www.youtube.com/watch?v=ddddddddddd">https://www.youtube.com/watch?v=ddddddddddd</a></div></html>"#
@@ -374,12 +403,22 @@ mod tests {
         let watched = from(&[("watch-history.html", &page)]).watched;
         assert_eq!(
             watched,
-            [Clip { id: "aaaaaaaaaaa".into(), title: "Tom & Jerry".into(), channel: "Toons".into(), channel_id: A.into(), ..Default::default() }]
+            [Clip {
+                seen: when::unix_time("2026-01-01T15:00:00Z").unwrap().wrapping_add_signed(-when::offset()),
+                id: "aaaaaaaaaaa".into(),
+                title: "Tom & Jerry".into(),
+                channel: "Toons".into(),
+                channel_id: A.into(),
+                ..Default::default()
+            }]
         );
         let line = |id: &str, title: &str| serde_json::json!({"header": "YouTube", "title": title, "titleUrl": format!("https://www.youtube.com/watch?v={id}"), "subtitles": [{"name": "Toons", "url": format!("https://www.youtube.com/channel/{A}")}]});
         let json = |all: Vec<Value>| from(&[("watch-history.json", &Value::Array(all).to_string())]).watched;
         let few = json(vec![line("aaaaaaaaaaa", "Watched One"), line("bbbbbbbbbbb", "Watched One two")]);
         assert_eq!((few[0].title.as_str(), few[1].title.as_str(), few[0].channel_id.as_str()), ("One", "One two", A));
+        let mut dated = line("aaaaaaaaaaa", "Watched One");
+        dated["time"] = "2026-01-01T14:00:00.123Z".into();
+        assert_eq!(Some(json(vec![dated])[0].seen), when::unix_time("2026-01-01T14:00:00Z"));
         let german = json((0..30).map(|i| line(&format!("aaaaaaaaa{i:02}"), &format!("{} mal angesehen", if i % 2 == 0 { "Eins" } else { "Zwei" }))).collect());
         assert_eq!((german.len(), german[0].title.as_str(), german[1].title.as_str()), (30, "Eins", "Zwei"));
     }

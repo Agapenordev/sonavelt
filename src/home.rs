@@ -62,7 +62,7 @@ impl App {
         let recent: Vec<Track> = self.lib.recent.iter().filter(|t| seen.insert(t.key())).take(12).cloned().collect();
         section(ui, "Jump back in", "What you played lately", rise(ui, since, 0));
         if recent.is_empty() {
-            let sub = "Every song you play lands here, ready to pick up where you left off";
+            let sub = "What you play lands here";
             self.empty_state(
                 ui,
                 crate::empty::Ghost::Records,

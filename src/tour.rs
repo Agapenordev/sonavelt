@@ -5,14 +5,14 @@ use super::*;
 
 /// One stop: the place it lights up (as recorded in `App::marks`), its title and what it says.
 const STEPS: [(Option<&str>, &str, &str); 8] = [
-    (None, "Welcome to Sonavelt", "A quick look around before you start. It takes half a minute, and you can skip it"),
-    (Some("sides"), "Music and YouTube", "This button turns Sonavelt into a place for YouTube videos, and back. Each keeps its own pages and history"),
-    (Some("search"), "Find any song", "Search YouTube for songs, artists and albums. Pick one and it plays in a second or two"),
-    (Some("radio"), "Tune in to radio", "Thousands of stations from around the world, with the song on air when the station shares it"),
-    (Some("discover"), "Your music, sorted", "Artists, songs and albums from what you play, with new ones picked for you"),
-    (Some("library"), "Your library", "Favorites, playlists and what you played. Press + to make a playlist or import one from Spotify, YouTube or a file"),
-    (Some("dock"), "The player", "Play, skip, shuffle and repeat. Click the song to open Now playing, with lyrics in time with the music"),
-    (Some("settings"), "Make it yours", "Your picture, the sound and the background are in Settings. Press ? any time for the shortcuts"),
+    (None, "Welcome to Sonavelt", "A quick look around"),
+    (Some("sides"), "Music and YouTube", "Switch between the two here"),
+    (Some("search"), "Find any song", "Songs, artists and albums from YouTube"),
+    (Some("radio"), "Tune in to radio", "Thousands of stations from around the world"),
+    (Some("discover"), "Your music, sorted", "Your artists, songs and albums, and new ones picked for you"),
+    (Some("library"), "Your library", "Press + to make a playlist or import one"),
+    (Some("dock"), "The player", "Click the song for the lyrics"),
+    (Some("settings"), "Make it yours", "Sound, background and more. Press ? for the shortcuts"),
 ];
 
 pub(crate) struct Tour {

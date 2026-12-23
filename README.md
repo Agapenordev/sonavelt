@@ -161,7 +161,7 @@ for SDK requirements, Gradle commands and signing.
 - **Desktop playback** — [FFmpeg](https://ffmpeg.org/), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://deno.com/) and [cpal](https://github.com/RustAudio/cpal)
 - **Android playback** — Media3 and [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)
 - **Music data** — [Radio Browser](https://www.radio-browser.info/) for stations, [LRCLIB](https://lrclib.net/) for lyrics, [Deezer](https://www.deezer.com/) for artist and release information, [SponsorBlock](https://sponsor.ajay.app/) for segment markers, and [Return YouTube Dislike](https://returnyoutubedislike.com/) for dislike counts
-- **Type and icons** — [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), [Instrument Serif](https://github.com/Instrument/instrument-serif) and [DM Mono](https://github.com/googlefonts/dm-mono) under the SIL Open Font License, with [Phosphor](https://phosphoricons.com/) icons under MIT
+- **Type and icons** — [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), [Instrument Serif](https://github.com/Instrument/instrument-serif) and [DM Mono](https://github.com/googlefonts/dm-mono) under the SIL Open Font License, with parts of [IBM Plex](https://github.com/IBM/plex) and [Noto](https://github.com/notofonts) (also OFL) and Droid Sans Fallback (Apache 2.0) for other scripts and emoji, with [Phosphor](https://phosphoricons.com/) icons under MIT
 
 </details>
 

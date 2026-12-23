@@ -10,6 +10,7 @@ mod comments;
 mod discord;
 mod discover;
 mod empty;
+mod history;
 mod home;
 mod library;
 mod lists;
@@ -32,6 +33,7 @@ mod tube;
 mod updater;
 mod video;
 mod viz;
+mod when;
 mod youtube;
 
 use art::ArtCache;
@@ -1265,6 +1267,10 @@ impl App {
             self.back.push(std::mem::replace(&mut self.view, v));
             if self.back.len() > 50 {
                 self.back.remove(0);
+            }
+            // videos lead back one by one to where they started; at Home that's done
+            if self.view == View::Videos {
+                self.back.clear();
             }
             self.entered();
         }
@@ -4169,7 +4175,7 @@ impl App {
             }
             View::Found => self.set_view(View::YouTube),
             View::Videos => self.videos_page(ui),
-            View::VideoSearch(q) => self.list_page(ui, tube::List::Search(q)),
+            View::VideoSearch(q) => self.search_page(ui, q),
             View::Channel(id) => self.channel_page(ui, &id),
             View::Subscriptions => self.subscriptions_page(ui),
             View::VideoLists => self.lists_page(ui),
@@ -5650,6 +5656,19 @@ fn style(ctx: &egui::Context) {
         ("bricolage-sb", &include_bytes!("../assets/fonts/Bricolage-SemiBold.ttf")[..]),
         ("instrument", &include_bytes!("../assets/fonts/InstrumentSerif.ttf")[..]),
         ("dmmono", &include_bytes!("../assets/fonts/DMMono.ttf")[..]),
+        ("european", &include_bytes!("../assets/fonts/European-Regular.ttf")[..]),
+        ("european-sb", &include_bytes!("../assets/fonts/European-SemiBold.ttf")[..]),
+        ("arabic", &include_bytes!("../assets/fonts/Arabic-Regular.ttf")[..]),
+        ("arabic-sb", &include_bytes!("../assets/fonts/Arabic-SemiBold.ttf")[..]),
+        ("hebrew", &include_bytes!("../assets/fonts/Hebrew.ttf")[..]),
+        ("thai", &include_bytes!("../assets/fonts/Thai.ttf")[..]),
+        ("devanagari", &include_bytes!("../assets/fonts/Devanagari.ttf")[..]),
+        // the ones egui's own don't have
+        ("emoji", &include_bytes!("../assets/fonts/Emoji.ttf")[..]),
+        ("symbols", &include_bytes!("../assets/fonts/Symbols.ttf")[..]),
+        // Windows always has fonts for these
+        #[cfg(not(windows))]
+        ("east-asian", &include_bytes!("../assets/fonts/EastAsian.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
     }
@@ -5657,11 +5676,17 @@ fn style(ctx: &egui::Context) {
         fonts.font_data.insert(name.clone(), egui::FontData { index: *index, ..egui::FontData::from_static(bytes) }.into());
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.clone());
     }
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().extend(["hebrew", "thai", "devanagari", "emoji", "symbols"].map(String::from));
+    if cfg!(not(windows)) {
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("east-asian".into());
+    }
+    // before egui's own, which is thin and has Greek and Cyrillic too
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "bricolage".into());
+    let after = |own: &[&str]| [own.iter().map(|s| s.to_string()).collect(), fallback.clone()].concat();
+    fonts.families.insert(FontFamily::Proportional, after(&["bricolage", "european", "arabic"]));
+    fonts.families.insert(semibold(), after(&["bricolage-sb", "european-sb", "arabic-sb"]));
+    fonts.families.insert(serif(), after(&["instrument", "european", "arabic"]));
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "dmmono".into());
-    fonts.families.insert(semibold(), [vec!["bricolage-sb".into()], fallback.clone()].concat());
-    fonts.families.insert(serif(), [vec!["instrument".into()], fallback].concat());
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     fonts.font_data.insert("phosphor-fill".into(), egui::FontData::from_static(egui_phosphor::Variant::Fill.font_bytes()).into());
     fonts.families.insert(filled(), vec!["phosphor-fill".into()]);
@@ -6163,11 +6188,11 @@ impl App {
                 }
             });
             ui.add_space(12.0);
-            row(ui, "Sound profile", "Choose an equalizer preset", |ui| {
+            row(ui, "Sound profile", "", |ui| {
                 segmented(ui, &mut settings.eq, &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright")]);
             });
-            row(ui, "Even out loudness", "Keep song volumes similar", |ui| toggle(ui, &mut settings.level));
-            row(ui, "Moving background", "Let colors drift slowly", |ui| toggle(ui, &mut settings.motion));
+            row(ui, "Even out loudness", "", |ui| toggle(ui, &mut settings.level));
+            row(ui, "Moving background", "", |ui| toggle(ui, &mut settings.motion));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let start = pill(ui, "Start listening", accent, INK).clicked();
@@ -6200,12 +6225,7 @@ impl App {
                 ui.set_width(520.0);
                 ui.label(RichText::new("One more step").font(FontId::new(24.0, semibold())).color(TEXT));
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Sonavelt plays music through a few free, open-source programs. Sonavelt can download them for you from their official releases, about 200 MB",
-                    )
-                    .color(TEXT2),
-                );
+                ui.label(RichText::new("Sonavelt needs a few free programs to play music, about 200 MB").color(TEXT2));
                 ui.add_space(16.0);
                 for name in NEEDED_TOOLS.iter().filter(|(n, _)| missing.contains(n)) {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
@@ -6290,7 +6310,6 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(600.0);
                 ui.label(RichText::new(format!("Add to {name}")).font(FontId::new(24.0, semibold())).color(TEXT));
-                ui.label(RichText::new("From your favorites, history, files and YouTube").color(TEXT2));
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     let r = ui.add(input(&mut self.pick_query, &format!("{}  Filter, or search YouTube", icon::MAGNIFYING_GLASS), 420.0, 15.0));
@@ -6443,14 +6462,14 @@ impl App {
                             Category::Appearance => {
                                 let s = &mut self.lib.settings;
                                 group(ui, "Background", |ui| {
-                                    row(ui, "Style", "What fills the window behind everything", |ui| {
+                                    row(ui, "Style", "", |ui| {
                                         segmented(
                                             ui,
                                             &mut s.background,
                                             &[(Background::Aura, "Aura"), (Background::BlurredCover, "Blurred cover"), (Background::Solid, "Solid")],
                                         );
                                     });
-                                    row(ui, "Colors", "Follow each song's artwork, or keep one mood", |ui| {
+                                    row(ui, "Colors", "", |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             for (pal, label) in [
                                                 (Palette::Artwork, "Artwork"),
@@ -6467,16 +6486,16 @@ impl App {
                                             }
                                         });
                                     });
-                                    row(ui, "Brightness", "Adjust the background intensity", |ui| {
+                                    row(ui, "Brightness", "", |ui| {
                                         if let (_, Some(v)) = slider(ui, 220.0, (s.brightness - 0.2) / 0.8, true, accent) {
                                             s.brightness = 0.2 + v * 0.8;
                                         }
                                     });
-                                    row(ui, "Movement", "Let the colors drift slowly", |ui| toggle(ui, &mut s.motion));
+                                    row(ui, "Movement", "", |ui| toggle(ui, &mut s.motion));
                                 });
                                 group(ui, "Interface", |ui| {
-                                    row(ui, "Search animations", "Animate the prompt and loading indicator", |ui| toggle(ui, &mut s.search_motion));
-                                    row(ui, "Interface size", "Scale everything up or down", |ui| {
+                                    row(ui, "Search animations", "", |ui| toggle(ui, &mut s.search_motion));
+                                    row(ui, "Interface size", "", |ui| {
                                         segmented(ui, &mut s.ui_scale, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
                                     });
                                 });
@@ -6484,11 +6503,11 @@ impl App {
                             Category::Music => {
                                 let s = &mut self.lib.settings;
                                 group(ui, "Sound", |ui| {
-                                    row(ui, "Even out loudness", "Loud and quiet songs play at a similar level", |ui| toggle(ui, &mut s.level));
-                                    row(ui, "Crossfade", "The end of a song overlaps the start of the next", |ui| {
+                                    row(ui, "Even out loudness", "", |ui| toggle(ui, &mut s.level));
+                                    row(ui, "Crossfade", "", |ui| {
                                         segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
                                     });
-                                    row(ui, "Equalizer", "Shape the sound", |ui| {
+                                    row(ui, "Equalizer", "", |ui| {
                                         segmented(
                                             ui,
                                             &mut s.eq,
@@ -6496,7 +6515,7 @@ impl App {
                                         );
                                     });
                                     if s.eq == Eq::Custom {
-                                        row(ui, "Custom bands", "Adjust five bands from -12 to +12 dB", |ui| {
+                                        row(ui, "Custom bands", "", |ui| {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 6.0;
                                                 for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
@@ -6525,18 +6544,15 @@ impl App {
                                     }
                                 });
                                 group(ui, "Listening", |ui| {
-                                    row(ui, "Keep playing", "When the queue ends, similar songs follow", |ui| toggle(ui, &mut s.keep_playing));
-                                    row(
-                                        ui,
-                                        "Skip non-music parts",
-                                        "Jump over intros, skits and outros a music video adds to the song, where SponsorBlock users marked them",
-                                        |ui| toggle(ui, &mut s.skip_offtopic),
-                                    );
-                                    row(ui, "Private session", "Nothing you play is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
+                                    row(ui, "Keep playing", "Similar songs follow the queue", |ui| toggle(ui, &mut s.keep_playing));
+                                    row(ui, "Skip non-music parts", "Intros and outros of music videos, from SponsorBlock", |ui| {
+                                        toggle(ui, &mut s.skip_offtopic)
+                                    });
+                                    row(ui, "Private session", "Nothing is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
                                 });
                                 group(ui, "Recommendations", |ui| {
                                     let s = &mut self.lib.settings;
-                                    row(ui, "New playlist suggestions", "How often the songs recommended under a playlist change", |ui| {
+                                    row(ui, "New playlist suggestions", "", |ui| {
                                         segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
                                     });
                                     let fb = &self.lib.feedback;
@@ -6563,7 +6579,7 @@ impl App {
                                         self.toast("Recommendations reset");
                                     }
                                     let mut genres_changed = false;
-                                    row(ui, "Blocked genres", "Never recommended, and hidden from radio lists", |ui| {
+                                    row(ui, "Blocked genres", "", |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             let mut remove = None;
                                             for (i, g) in self.lib.feedback.hidden_genres.iter().enumerate() {
@@ -6596,7 +6612,7 @@ impl App {
                             Category::General => {
                                 group(ui, "Files", |ui| {
                                     let mut rescan = false;
-                                    row(ui, "Music folder", "Where Your files looks for songs", |ui| {
+                                    row(ui, "Music folder", "", |ui| {
                                         ui.horizontal(|ui| {
                                             let r = ui.add(input(
                                                 &mut self.lib.music_dir,
@@ -6617,19 +6633,19 @@ impl App {
                                         self.spawn("cache", || Msg::Cache(Ok(sources::playback_cache_size())));
                                     }
                                     let size = self.cache_size.unwrap_or(0);
-                                    row(ui, "Old playback cache", &format!("{:.1} MB · Offline downloads are kept", size as f64 / 1e6), |ui| {
+                                    row(ui, "Old playback cache", &format!("{:.1} MB", size as f64 / 1e6), |ui| {
                                         if ui.add_enabled(size > 0 && !self.busy.contains("cache"), egui::Button::new("Clear")).clicked() {
                                             self.spawn("cache", || Msg::Cache(sources::clear_playback_cache()));
                                         }
                                     });
                                 });
                                 group(ui, "Playlists and backup", |ui| {
-                                    row(ui, "Import playlist", "From an .m3u, .m3u8, or Spotify export .csv file", |ui| {
+                                    row(ui, "Import playlist", "M3U or Spotify CSV", |ui| {
                                         if ui.button("Import file").clicked() {
                                             self.import_modal = Some((String::new(), true));
                                         }
                                     });
-                                    row(ui, "Backup", "Save or load your playlists, favorites, settings and shortcuts", |ui| {
+                                    row(ui, "Backup", "", |ui| {
                                         ui.horizontal(|ui| {
                                             if ui.button("Back up library").clicked() {
                                                 let dir = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_default();
@@ -6653,25 +6669,21 @@ impl App {
 
                                 let tray = self.tray.is_some();
                                 let s = &mut self.lib.settings;
-                                let desc = if tray {
-                                    "Closing the window keeps the music going. Quit from the tray"
-                                } else {
-                                    "No tray found on your desktop, so closing quits"
-                                };
+                                let desc = if tray { "" } else { "No tray found, so closing quits" };
                                 group(ui, "Desktop", |ui| {
                                     row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
-                                    row(ui, "Show on Discord", "Friends see the song you're listening to on your profile", |ui| toggle(ui, &mut s.discord));
+                                    row(ui, "Show on Discord", "", |ui| toggle(ui, &mut s.discord));
                                 });
                                 group(ui, "About", |ui| {
                                     let mut tour = false;
-                                    row(ui, "Tour", "A short look around the app, as on the first day", |ui| tour = ui.button("Show the tour").clicked());
+                                    row(ui, "Tour", "", |ui| tour = ui.button("Show the tour").clicked());
                                     if tour {
                                         self.start_tour();
                                     }
                                     let mut action = None;
                                     let desc = match &self.update {
                                         Update::Idle => format!("You're on {}", updater::VERSION),
-                                        Update::Checking => "Checking GitHub for a new release".into(),
+                                        Update::Checking => "Checking for a new version".into(),
                                         Update::UpToDate => format!("{} is the latest version", updater::VERSION),
                                         Update::Available(r) => format!("{} is out. You're on {}", r.version, updater::VERSION),
                                         Update::Installing(v) => format!("Downloading {v}"),
@@ -6716,7 +6728,7 @@ impl App {
                                 let col_w = if cols == 2 { (total_w - gap) / 2.0 } else { total_w };
                                 ui.allocate_ui_with_layout(vec2(total_w, 28.0), egui::Layout::left_to_right(Align::Center), |ui| {
                                     ui.set_min_width(total_w);
-                                    ui.label(RichText::new("Click a shortcut, then press a new key. Esc cancels").size(13.0).color(TEXT2));
+                                    ui.label(RichText::new("Click a shortcut, then press a new key").size(13.0).color(TEXT2));
                                     if !is_default {
                                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                             if ui.button("Reset all").clicked() {
@@ -6942,7 +6954,7 @@ impl App {
 
     /// Turn sync on or join; once on, how it's going, pairing another device, the relays, turning it off.
     fn sync_settings(&mut self, ui: &mut Ui, accent: Color32) {
-        const ABOUT: &str = "Keep your profile, liked songs, playlists and history the same on all your devices. Encrypted, no account";
+        const ABOUT: &str = "The same library on all your devices. Encrypted, no account";
         let settling = self.busy.contains("sync");
         let Some(st) = &self.sync else {
             let mut on = false;
@@ -6953,7 +6965,7 @@ impl App {
                     on = pill(ui, "Turn on sync", accent, INK).clicked();
                 }
             });
-            self.sync_join_row(ui, "Already syncing another device?", "Choose Add a device there, copy its link and paste it here");
+            self.sync_join_row(ui, "Already syncing another device?", "Paste the link from Add a device there");
             if on {
                 let relays = relay::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
                 if let Err(e) = self.sync_begin(relay::Identity::generate().nsec(), relays) {
@@ -6978,8 +6990,8 @@ impl App {
             });
         });
         let desc = match uri {
-            Some(_) => "On your phone, tap your picture in Sonavelt, then Scan code. Keep the code private: anyone with it can read your library",
-            None => "Show a code to scan on your phone, or a link to paste on another device",
+            Some(_) => "On your phone, tap your picture, then Scan code. Keep it private: anyone with it can read your library",
+            None => "",
         };
         row(ui, "Add a device", desc, |ui| match &uri {
             Some(uri) => {
@@ -7001,10 +7013,10 @@ impl App {
                 }
             }
         });
-        self.sync_join_row(ui, "Join another device instead", "Paste its link to sync with that device. Your songs here are added to its library");
+        self.sync_join_row(ui, "Join another device instead", "Your songs here are added to its library");
         let desc = match &self.sync_relays {
-            Some(_) => "Public Nostr servers that hold your encrypted library. One address per line".to_owned(),
-            None => format!("Your encrypted library is kept on {}", saved.replace("wss://", "").replace('\n', ", ")),
+            Some(_) => "Nostr servers, one address per line".to_owned(),
+            None => saved.replace("wss://", "").replace('\n', ", "),
         };
         row(ui, "Relays", &desc, |ui| {
             let Some(text) = &mut self.sync_relays else {
@@ -7152,7 +7164,9 @@ fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(title).font(title_font).color(TEXT));
-            ui.label(RichText::new(desc).size(13.0).color(TEXT2));
+            if !desc.is_empty() {
+                ui.label(RichText::new(desc).size(13.0).color(TEXT2));
+            }
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             control(ui);
@@ -7168,11 +7182,11 @@ fn row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     let label_w = (full - size.x - 32.0).clamp(120.0, 480.0);
     let head = ui.painter().layout_no_wrap(title.to_owned(), title_font, TEXT);
     let body = ui.painter().layout(desc.to_owned(), FontId::proportional(13.0), TEXT2, label_w);
-    let label_h = head.size().y + 2.0 + body.size().y;
+    let label_h = head.size().y + if desc.is_empty() { 0.0 } else { 2.0 + body.size().y };
     let height = (label_h.max(size.y) + 28.0).round();
     let (r, resp) = ui.allocate_exact_size(vec2(full, height), Sense::hover());
     // painted below, so a screen reader is told here
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{title}. {desc}")));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, if desc.is_empty() { title.to_owned() } else { format!("{title}. {desc}") }));
     if !first {
         ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, HAIR));
     }

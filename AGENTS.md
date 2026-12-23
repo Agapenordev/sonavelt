@@ -47,7 +47,9 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/tube.rs` | The YouTube side: which side is showing (`Side`), a video's page and player, its place and its sound (an `Engine` of its own, so the queue is never touched) |
 | `src/youtube.rs` | YouTube's own website, asked signed out: search, a video's page, channels, comments, the Home topics |
 | `src/clips.rs` | The YouTube side's lists: cards, Home, search, Subscriptions and channel pages |
-| `src/lists.rs` | Playlists of videos: their pages (also History, Watch later and Liked videos), saving to them, playing them through, and the import window |
+| `src/history.rs` | The YouTube side's history: by day, with Shorts on a line of their own, a search, clearing and pausing |
+| `src/when.rs` | Days by the clock of this place, and reading times as YouTube and Google write them |
+| `src/lists.rs` | Playlists of videos: their pages (also Watch later and Liked videos), saving to them, playing them through, and the import window |
 | `src/side.rs` | The YouTube side's sidebar: places, yours, playlists and channels; full, folded to icons, or sliding out over a video |
 | `src/takeout.rs` | Reading what you kept elsewhere: Google Takeout, FreeTube, NewPipe, LibreTube, Invidious and OPML files |
 | `src/channels.rs` | New videos of the channels you subscribed to (`~/.cache/sonavelt/new-videos.json`) |
@@ -140,7 +142,10 @@ The look is deliberate. Keep it.
   Collection pages open with `cover_header`; song lists have no column header.
 - The YouTube side has a plain background, without the cover's colors; red (`VIDEO_RED`) only for the time bar and the mark on
   the switch, `LINK_BLUE` for links and new videos. The button beside the wordmark shows the side you're on.
+- Other scripts and newer emoji have fonts of their own in `assets/fonts`, only the characters the main ones lack: Arabic, European
+  (Greek, Cyrillic), Hebrew, Thai, Devanagari, EastAsian, Emoji and Symbols.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
+- No line of explanation under a setting or a title that says it all; longer help belongs in the wiki.
 - Copy is plain and short: sentence case, no exclamation marks, no trailing period on labels,
   buttons and headings. Say what happens ("Pausing in 30 min"), not how great it is.
 - No glows, gradients between hues, or looping animation that doesn't mean something (the playing
