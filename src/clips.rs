@@ -55,6 +55,11 @@ pub(crate) fn track(c: &Clip) -> Track {
     Track { title: c.title.clone(), artist: c.channel.clone(), source: Source::YouTube(c.id.clone()), duration: Some(c.length), art: None, album: None }
 }
 
+/// A video's still, as a track the artwork cache can load: whole, where a song's cover loses its bars.
+pub(crate) fn frame(c: &Clip) -> Track {
+    Track { source: Source::YouTube(format!("video:{}", c.id)), ..track(c) }
+}
+
 /// A picture that isn't a video's, as a track the artwork cache can load.
 pub(crate) fn picture(id: &str, url: &Option<String>) -> Option<Track> {
     let art = Some(url.clone()?);
@@ -94,7 +99,7 @@ pub(crate) fn block(p: &egui::Painter, pos: egui::Pos2, s: &str, font: FontId, c
 
 /// A video's still with its length in the corner, and how far you got.
 fn still(p: &egui::Painter, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, radius: u8) {
-    art_img(p, art, &track(c), r, radius);
+    art_img(p, art, &frame(c), r, radius);
     let seen = lib.watched.iter().find(|w| w.id == c.id && w.length > 0.0).map(|w| (w.stopped / w.length).clamp(0.0, 1.0) as f32);
     let mut corner = r.max - vec2(6.0, 6.0);
     if let Some(done) = seen.filter(|d| *d > 0.0) {

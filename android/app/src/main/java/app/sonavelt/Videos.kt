@@ -70,6 +70,8 @@ data class Comment(
     val channelId: String = "",
     val avatar: String? = null,
     val text: String = "",
+    /** Links in the text, by the characters they cover */
+    val links: List<Pair<IntRange, Link>> = emptyList(),
     val age: String = "",
     val likes: String = "",
     /** "3 replies", and what to ask for them */
@@ -155,7 +157,7 @@ object Videos {
     /** A channel's videos in another order, or the ones after those already there. */
     fun channelMore(token: String, of: Channel) = uploads(ask("browse", JSONObject().put("continuation", token)), of)
 
-    fun comments(token: String) = parseComments(ask("next", JSONObject().put("continuation", token)))
+    fun comments(token: String, id: String) = parseComments(ask("next", JSONObject().put("continuation", token)), id)
 
     /** A channel's newest long videos with the times they came out, from the feed YouTube keeps for readers. Without lengths. */
     fun newest(channelId: String): List<Clip> {
@@ -271,7 +273,7 @@ fun parseChannel(answer: JSONObject, id: String): ChannelPage? {
     )
 }
 
-fun parseComments(answer: JSONObject): Comments {
+fun parseComments(answer: JSONObject, id: String): Comments {
     val header = under(answer, "commentsHeaderRenderer").firstOrNull()
     val bodies = under(answer, "commentEntityPayload").associateBy { it["properties"]["commentId"] as? String }
     val hearts = under(answer, "engagementToolbarStateEntityPayload").filter { it["heartState"] == "TOOLBAR_HEART_STATE_HEARTED" }.mapNotNull { it["key"] as? String }.toSet()
@@ -282,12 +284,14 @@ fun parseComments(answer: JSONObject): Comments {
         val body = bodies[view["commentId"] as? String ?: return@mapNotNull null] ?: return@mapNotNull null
         val author = body["author"]
         val replies = t["replies"]["commentRepliesRenderer"]
+        val (text, links) = described(body["properties"]["content"], id)
         Comment(
             id = body["properties"]["commentId"] as String,
             author = (author["displayName"] as? String).orEmpty(),
             channelId = (author["channelId"] as? String).orEmpty(),
             avatar = (author["avatarThumbnailUrl"] as? String)?.takeIf { it.startsWith("https://") },
-            text = plainText((body["properties"]["content"]["content"] as? String).orEmpty()),
+            text = text,
+            links = links,
             age = (body["properties"]["publishedTime"] as? String).orEmpty(),
             likes = (body["toolbar"]["likeCountNotliked"] as? String).orEmpty().trim(),
             replies = next(replies)?.let { words(replies["viewReplies"]["buttonRenderer"]["text"]) to it },
@@ -398,7 +402,7 @@ fun parsePage(answer: JSONObject, id: String): VideoPage? {
     )
 }
 
-/** The description and its links, which YouTube places the way Kotlin counts characters. */
+/** A description or a comment, and its links, which YouTube places the way Kotlin counts characters. */
 fun described(v: Any?, id: String): Pair<String, List<Pair<IntRange, Link>>> {
     val text = v["content"] as? String ?: ""
     val links = items(v["commandRuns"]).mapNotNull { run ->

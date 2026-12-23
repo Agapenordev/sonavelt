@@ -44,16 +44,32 @@ impl Drop for Decoder {
 
 type Found = Arc<OnceLock<Looks>>;
 
+/// What there is to show of a video: looked up quickly, and as yt-dlp finds it once those addresses are refused.
+#[derive(Clone, Default)]
+struct Sources {
+    quick: Found,
+    slow: Option<Arc<OnceLock<Vec<VideoFormat>>>>,
+}
+
+impl Sources {
+    fn formats(&self) -> &[VideoFormat] {
+        self.slow.as_ref().map_or_else(|| self.quick.get().map_or(&[][..], |l| &l.formats), |s| s.get().map_or(&[], Vec::as_slice))
+    }
+}
+
 impl Decoder {
-    fn start(id: &str, looks: &Found, height: u32, from: f64) -> Self {
+    fn start(id: &str, looks: &Sources, height: u32, from: f64) -> Self {
         let shared = Arc::new(Shared::default());
         shared.clock.store(from.to_bits(), Relaxed);
         shared.decoded.store(from.to_bits(), Relaxed);
         let (sh, id, looks) = (shared.clone(), id.to_owned(), looks.clone());
         thread::spawn(move || {
-            let looks = looks.get_or_init(|| sources::video_looks(&id));
+            match &looks.slow {
+                Some(s) => drop(s.get_or_init(|| sources::slow_formats(&id))),
+                None => drop(looks.quick.get_or_init(|| sources::video_looks(&id))),
+            }
             // when an address is refused the next best may not be
-            let ok = sources::video_choices(&looks.formats, height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
+            let ok = sources::video_choices(looks.formats(), height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
             sh.broken.store(!ok, Relaxed);
             sh.ended.store(true, Relaxed);
         });
@@ -66,6 +82,11 @@ impl Decoder {
         let mut frames = self.shared.frames.lock().unwrap();
         let due = frames.iter().take_while(|(t, _)| *t <= at).count();
         frames.drain(..due).next_back().map(|(_, f)| f)
+    }
+
+    /// It ended without a single frame.
+    fn refused(&self) -> bool {
+        self.shared.broken.load(Relaxed) && f64::from_bits(self.shared.decoded.load(Relaxed)) <= self.from
     }
 
     fn jumped(&self, at: f64) -> bool {
@@ -148,7 +169,7 @@ fn rgb(yuv: &[u8], w: usize, h: usize) -> ColorImage {
 /// The picture of one video, at the size it's shown.
 pub struct Video {
     pub id: String,
-    looks: Found,
+    looks: Sources,
     now: Decoder,
     /// The same picture at another size, taking over once it has caught up.
     next: Option<Decoder>,
@@ -158,18 +179,18 @@ pub struct Video {
 
 impl Video {
     pub fn new(id: &str, height: u32, at: f64) -> Self {
-        let looks = Found::default();
+        let looks = Sources::default();
         Self { id: id.to_owned(), now: Decoder::start(id, &looks, height, at), looks, next: None, tries: 1, tex: None }
     }
 
     /// The languages it has subtitles in, once that's known.
     pub fn captions(&self) -> &[Caption] {
-        self.looks.get().map_or(&[], |l| &l.captions)
+        self.looks.quick.get().map_or(&[], |l| &l.captions)
     }
 
     /// The qualities there are up to 1440p (a larger picture takes too long to decode here), best first.
     pub fn qualities(&self) -> Vec<u32> {
-        let mut all: Vec<u32> = self.looks.get().map_or(&[][..], |l| &l.formats).iter().map(|f| f.quality() as u32).filter(|q| *q <= 1440).collect();
+        let mut all: Vec<u32> = self.looks.formats().iter().map(|f| f.quality() as u32).filter(|q| *q <= 1440).collect();
         all.sort_by_key(|q| std::cmp::Reverse(*q));
         all.dedup();
         all
@@ -200,8 +221,8 @@ impl Video {
             self.tries = 1;
         } else if self.now.shared.broken.load(Relaxed) && self.tries < TRIES {
             self.tries += 1;
-            if self.looks.get().is_none_or(|l| l.formats.is_empty()) {
-                self.looks = Found::default(); // the lookup itself failed
+            if self.now.refused() {
+                self.looks.slow = Some(Default::default());
             }
             self.now = Decoder::start(&self.id, &self.looks, height, at);
             self.next = None;
@@ -283,9 +304,10 @@ mod tests {
         let (yuv, start) = (vec![90; 1920 * 1080 * 3 / 2], std::time::Instant::now());
         (0..20).for_each(|_| drop(std::hint::black_box(rgb(&yuv, 1920, 1080))));
         println!("1080p to screen colors: {:.1} ms", start.elapsed().as_secs_f64() * 50.0);
-        for (height, at) in [(720, 0.0), (1080, 0.0), (720, 100.0)] {
+        for (height, at, slow) in [(720, 0.0, false), (1080, 0.0, false), (720, 100.0, false), (720, 100.0, true)] {
+            let looks = Sources { slow: slow.then(Default::default), ..Default::default() };
             let start = std::time::Instant::now();
-            let d = Decoder::start("djV11Xbc914", &Found::default(), height, at);
+            let d = Decoder::start("djV11Xbc914", &looks, height, at);
             let mut first = None;
             let mut shown = 0;
             while start.elapsed().as_secs_f64() < first.unwrap_or(12.0) + 4.0 {
@@ -298,7 +320,7 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(8));
             }
-            println!("{height}p from {at} s: first picture after {:.2} s, {shown} in 4 s", first.unwrap_or(f64::NAN));
+            println!("{height}p from {at} s, by yt-dlp {slow}: first picture after {:.2} s, {shown} in 4 s", first.unwrap_or(f64::NAN));
             assert!(shown > 80);
         }
     }

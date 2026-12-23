@@ -46,7 +46,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-fun still(c: Clip) = Track(c.title, c.channel, "y:${c.id}")
+/** A video's picture: whole, where a song's cover loses its bars. */
+fun still(c: Clip) = Track(c.title, c.channel, "v:${c.id}")
 
 /** Parts of a line. An Arabic or Hebrew name is set apart, or it takes the number after it to its other side. */
 fun dotted(vararg parts: String) = parts.filter { it.isNotEmpty() }.joinToString(" · ") { p ->

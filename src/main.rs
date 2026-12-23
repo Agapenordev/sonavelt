@@ -970,6 +970,9 @@ impl App {
     /// top search results, the next in the queue, the one under the pointer), so they start at once.
     fn warm_up<'a>(&mut self, tracks: impl IntoIterator<Item = &'a Track>) {
         self.warm.retain(|_, (url, at)| at.elapsed().as_secs() < if url.failed() { 60 } else { 3600 });
+        if sources::refused_lately() {
+            return;
+        }
         let mut slots = 2usize.saturating_sub(self.warm.values().filter(|(url, _)| url.resolving()).count());
         for t in tracks {
             if slots == 0 {

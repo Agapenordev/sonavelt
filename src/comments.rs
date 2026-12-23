@@ -1,8 +1,8 @@
 //! The comments under a video, to read: YouTube takes new ones only from an account.
 
 use super::*;
-use clips::{block, dotted, face};
-use tube::Do;
+use clips::{dotted, face};
+use tube::{Do, linked};
 use youtube::{Comment, Comments};
 
 /// Which comments an answer holds.
@@ -109,7 +109,10 @@ impl App {
     fn read_comments(&mut self, part: Part) {
         let Some((id, first, talk)) = self.tube.talk() else { return };
         let Some(token) = talk.ask(&part, &first) else { return };
-        self.spawn("comments", move || Msg::Comments(id, part, youtube::comments(&token)));
+        self.spawn("comments", move || {
+            let r = youtube::comments(&token, &id);
+            Msg::Comments(id, part, r)
+        });
     }
 
     /// The comments, read once they're nearly on screen. `first` is what to ask for them; none when they're turned off.
@@ -241,10 +244,14 @@ fn comment(ui: &mut Ui, art: &mut ArtCache, c: &Comment, side: f32, whole: bool,
     let font = FontId::proportional(14.0);
     let lines = p.layout(c.text.clone(), font.clone(), TEXT, w);
     let long = lines.rows.len() > ROWS;
-    y += block(&p, pos2(x, y), &c.text, font, white(220), w, if whole { usize::MAX } else { ROWS }) + 2.0;
-    let who = ui.interact(pic.union(line), ui.id().with((&c.id, "who")), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let place = Rect::from_min_size(pos2(x, y), vec2(w, f32::INFINITY));
+    let said = &mut ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt((&c.id, "text")));
+    linked(said, &c.text, &c.links, if whole { usize::MAX } else { ROWS }, white(220), act);
+    y += said.min_rect().height() + 2.0;
+    let who = |part: Rect, of: &str| ui.interact(part, ui.id().with((&c.id, of)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let who = who(pic, "face") | who(line, "name");
     face(&p, art, &c.channel_id, &c.author, &c.avatar, pic);
-    if who.clicked() && !c.channel_id.is_empty() {
+    if who && !c.channel_id.is_empty() {
         *act = Some(Do::Channel(c.channel_id.clone()));
     }
     let row = Rect::from_min_size(pos2(x, y), vec2(w, 28.0));

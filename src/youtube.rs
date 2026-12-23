@@ -96,6 +96,8 @@ pub struct Comment {
     pub channel_id: String,
     pub avatar: Option<String>,
     pub text: String,
+    /// Links in the text, by the characters they cover
+    pub links: Vec<(Range<usize>, Link)>,
     pub age: String,
     pub likes: String,
     /// "3 replies", and what to ask for them
@@ -227,8 +229,8 @@ pub fn channel_more(token: &str, of: &Channel) -> Result<Found, String> {
     ask("browse", json!({ "continuation": token })).map(|a| uploads(&a, of))
 }
 
-pub fn comments(token: &str) -> Result<Comments, String> {
-    ask("next", json!({ "continuation": token })).map(|a| parse_comments(&a))
+pub fn comments(token: &str, id: &str) -> Result<Comments, String> {
+    ask("next", json!({ "continuation": token })).map(|a| parse_comments(&a, id))
 }
 
 /// A channel's newest long videos with the times they came out, from the feed YouTube keeps for readers. Without lengths.
@@ -382,7 +384,7 @@ fn parse_channel(answer: &Value, id: &str) -> Option<ChannelPage> {
     })
 }
 
-fn parse_comments(answer: &Value) -> Comments {
+fn parse_comments(answer: &Value, id: &str) -> Comments {
     let header = under(answer, "commentsHeaderRenderer").into_iter().next().unwrap_or(&Value::Null);
     let count: String = words(&header["countText"]).chars().take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | 'K' | 'M')).collect();
     let orders = under(header, "subMenuItems").into_iter().filter_map(Value::as_array).flatten();
@@ -402,12 +404,14 @@ fn parse_comments(answer: &Value) -> Comments {
         let Some(body) = view["commentId"].as_str().and_then(|id| bodies.get(id)) else { continue };
         let (props, author, bar) = (&body["properties"], &body["author"], &body["toolbar"]);
         let replies = &t["replies"]["commentRepliesRenderer"];
+        let (text, links) = described(&props["content"], id);
         list.push(Comment {
             id: props["commentId"].as_str().unwrap_or_default().to_owned(),
             author: author["displayName"].as_str().unwrap_or_default().to_owned(),
             channel_id: author["channelId"].as_str().unwrap_or_default().to_owned(),
             avatar: author["avatarThumbnailUrl"].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned),
-            text: crate::library::plain_text(props["content"]["content"].as_str().unwrap_or_default()),
+            text: crate::library::plain_text(&text),
+            links,
             age: props["publishedTime"].as_str().unwrap_or_default().to_owned(),
             likes: bar["likeCountNotliked"].as_str().unwrap_or_default().trim().to_owned(),
             replies: next(replies).map(|t| (words(&replies["viewReplies"]["buttonRenderer"]["text"]), t)),
@@ -570,7 +574,13 @@ fn parse_page(answer: &Value, id: &str) -> Option<Page> {
 
 /// Whose a video is; the first of them when several channels made it together.
 fn maker(v: &Value) -> Channel {
-    let channel = |name: &Value, avatar: &Value, subscribers| Channel { id: channel_id(v), name: words(name), avatar: picture(avatar), subscribers, ..Default::default() };
+    let channel = |name: &Value, avatar: &Value, subscribers| Channel {
+        id: channel_id(v),
+        name: words(name),
+        avatar: picture(avatar),
+        subscribers,
+        ..Default::default()
+    };
     let Some(first) = under(v, "listItemViewModel").into_iter().next() else {
         return channel(&v["title"], &v["thumbnail"]["thumbnails"], words(&v["subscriberCountText"]));
     };
@@ -580,7 +590,7 @@ fn maker(v: &Value) -> Channel {
     channel(&first["title"], &first["leadingAccessory"]["avatarViewModel"]["image"]["sources"], subscribers)
 }
 
-/// The description and its links. YouTube counts their places in UTF-16 units; here they're characters.
+/// A description or a comment, and its links. YouTube counts their places in UTF-16 units; here they're characters.
 fn described(v: &Value, id: &str) -> (String, Vec<(Range<usize>, Link)>) {
     let text = v["content"].as_str().unwrap_or_default();
     let units: Vec<usize> = text.chars().enumerate().flat_map(|(i, c)| std::iter::repeat_n(i, c.len_utf16())).chain([text.chars().count()]).collect();
@@ -759,22 +769,26 @@ mod tests {
         };
         let more = |t: &str| json!({ "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": t } } } });
         let body = |id: &str| {
-            json!({ "payload": { "commentEntityPayload": { "properties": { "commentId": id, "content": { "content": "Hi" }, "publishedTime": "1 day ago" },
+            json!({ "payload": { "commentEntityPayload": { "properties": { "commentId": id, "content": { "content": "At 1:02", "commandRuns": [{ "startIndex": 3, "length": 4, "onTap": { "innertubeCommand": { "watchEndpoint": { "videoId": "abcdefghijk", "startTimeSeconds": 62 } } } }] }, "publishedTime": "1 day ago" },
             "author": { "displayName": "@me", "channelId": "UCx", "isCreator": true }, "toolbar": { "likeCountNotliked": "12" } } } })
         };
-        let c = parse_comments(&json!({
-            "items": [{ "continuationItems": [{ "commentsHeaderRenderer": { "countText": { "runs": [{ "text": "1,946" }, { "text": " Comments" }] },
-                "sortMenu": { "subMenuItems": [{ "title": "Top", "serviceEndpoint": { "continuationCommand": { "token": "top" } } }] } } }] },
-                { "continuationItems": [thread("a", json!({ "commentRepliesRenderer": { "contents": [more("replies")],
-                    "viewReplies": { "buttonRenderer": { "text": { "runs": [{ "text": "3 replies" }] } } } } })), more("next")] }],
-            "mutations": [body("a"), { "payload": { "engagementToolbarStateEntityPayload": { "key": "ka", "heartState": "TOOLBAR_HEART_STATE_HEARTED" } } }]
-        }));
+        let c = parse_comments(
+            &json!({
+                "items": [{ "continuationItems": [{ "commentsHeaderRenderer": { "countText": { "runs": [{ "text": "1,946" }, { "text": " Comments" }] },
+                    "sortMenu": { "subMenuItems": [{ "title": "Top", "serviceEndpoint": { "continuationCommand": { "token": "top" } } }] } } }] },
+                    { "continuationItems": [thread("a", json!({ "commentRepliesRenderer": { "contents": [more("replies")],
+                        "viewReplies": { "buttonRenderer": { "text": { "runs": [{ "text": "3 replies" }] } } } } })), more("next")] }],
+                "mutations": [body("a"), { "payload": { "engagementToolbarStateEntityPayload": { "key": "ka", "heartState": "TOOLBAR_HEART_STATE_HEARTED" } } }]
+            }),
+            "abcdefghijk",
+        );
         assert_eq!((c.count.as_str(), c.more.as_deref(), c.orders.len(), c.list.len()), ("1,946", Some("next"), 1, 1));
         let a = &c.list[0];
-        assert_eq!((a.author.as_str(), a.text.as_str(), a.likes.as_str()), ("@me", "Hi", "12"));
+        assert_eq!((a.author.as_str(), a.text.as_str(), a.likes.as_str()), ("@me", "At 1:02", "12"));
+        assert_eq!(a.links, [(3..7, Link::Time(62.0))]);
         assert_eq!(a.replies, Some(("3 replies".into(), "replies".into())));
         assert!(a.pinned && a.creator && a.heart);
-        let replies = parse_comments(&json!({ "continuationItems": [{ "commentViewModel": { "commentId": "b" } }], "mutations": [body("b")] }));
+        let replies = parse_comments(&json!({ "continuationItems": [{ "commentViewModel": { "commentId": "b" } }], "mutations": [body("b")] }), "abcdefghijk");
         assert_eq!((replies.list.len(), replies.more), (1, None));
     }
 
@@ -799,12 +813,12 @@ mod tests {
         assert!(p.related.len() >= 10 && p.related.iter().all(|c| !c.channel.is_empty() && !c.views.is_empty()), "{:?}", p.related);
         assert!(page("aaaaaaaaaaa").is_err());
         assert!(p.comments.is_some());
-        let c = comments(&p.comments.unwrap()).unwrap();
+        let c = comments(&p.comments.unwrap(), "9_QsCLYs2mY").unwrap();
         println!("{} comments, {:?}", c.count, c.list.first());
         assert!(!c.count.is_empty() && c.list.len() >= 10 && c.more.is_some() && c.orders.len() == 2 && c.list.iter().all(|c| !c.author.is_empty()));
-        let replies = comments(&c.list.iter().find_map(|c| c.replies.clone()).unwrap().1).unwrap();
+        let replies = comments(&c.list.iter().find_map(|c| c.replies.clone()).unwrap().1, "").unwrap();
         assert!(!replies.list.is_empty());
-        assert!(comments(&c.more.unwrap()).unwrap().list[0].id != c.list[0].id);
+        assert!(comments(&c.more.unwrap(), "").unwrap().list[0].id != c.list[0].id);
         assert!(page("8jLOx1hD3_o").unwrap().chapters.len() > 5);
         let c = channel(&p.channel_id).unwrap();
         println!("{:?} {} {:?} {:?}", c.channel, c.count, c.banner, c.orders.iter().map(|o| &o.0).collect::<Vec<_>>());

@@ -678,6 +678,8 @@ pub struct VideoFormat {
     pub height: usize,
     pub fps: u32,
     vp9: bool,
+    /// In pieces from a list (HLS), which YouTube still sends when it refuses the plain files.
+    pieces: bool,
 }
 
 impl VideoFormat {
@@ -726,19 +728,49 @@ fn parse_video_formats(data: &Value, id: &str) -> Vec<VideoFormat> {
             }
             let side = |k: &str| f[k].as_u64().filter(|n| (16..=8192).contains(n)).map(|n| n as usize);
             let fps = f["fps"].as_u64().unwrap_or(30).clamp(1, 60) as u32;
-            Some(VideoFormat { url: media_url(f)?, width: side("width")?, height: side("height")?, fps, vp9 })
+            Some(VideoFormat { url: media_url(f)?, width: side("width")?, height: side("height")?, fps, vp9, pieces: false })
         })
         .collect()
 }
 
-/// Best first for a picture shown `height` pixels tall: the largest that isn't larger, VP9 before H.264
-/// (smaller, so a jump shows sooner, and in every ffmpeg).
+/// The pictures as yt-dlp finds them: it takes a few seconds, but works when YouTube refuses `video_looks`.
+pub fn slow_formats(id: &str) -> Vec<VideoFormat> {
+    let Ok(mut cmd) = audio_command(id, false) else { return vec![] };
+    let list = "%(formats.:.{url,width,height,fps,vcodec,protocol,dynamic_range})j";
+    let Ok(out) = cmd.args(["--extractor-retries", "0", "--retries", "1", "-O", list]).output() else { return vec![] };
+    parse_slow_formats(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+fn parse_slow_formats(list: &Value) -> Vec<VideoFormat> {
+    let formats = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    formats
+        .iter()
+        .filter_map(|f| {
+            let codec = f["vcodec"].as_str()?;
+            let vp9 = codec == "vp9" || codec.starts_with("vp09.00");
+            let pieces = match f["protocol"].as_str()? {
+                "https" => false,
+                "m3u8_native" | "m3u8" => true,
+                _ => return None,
+            };
+            if !(vp9 || codec.starts_with("avc1")) || f["dynamic_range"].as_str().is_some_and(|r| r != "SDR") {
+                return None;
+            }
+            let side = |k: &str| f[k].as_u64().filter(|n| (16..=8192).contains(n)).map(|n| n as usize);
+            let fps = f["fps"].as_f64().unwrap_or(30.0).round().clamp(1.0, 60.0) as u32;
+            Some(VideoFormat { url: media_url(f)?, width: side("width")?, height: side("height")?, fps, vp9, pieces })
+        })
+        .collect()
+}
+
+/// Best first for a picture shown `height` pixels tall: the largest that isn't larger, whole files first, VP9 before
+/// H.264 (smaller, so a jump shows sooner, and in every ffmpeg).
 pub fn video_choices(formats: &[VideoFormat], height: u32) -> Vec<&VideoFormat> {
     let mut fit: Vec<_> = formats.iter().filter(|f| f.quality() <= height as usize).collect();
     if fit.is_empty() {
         fit.extend(formats.iter().min_by_key(|f| f.quality()));
     }
-    fit.sort_by_key(|f| std::cmp::Reverse((f.quality(), f.vp9)));
+    fit.sort_by_key(|f| std::cmp::Reverse((f.quality(), !f.pieces, f.vp9)));
     fit
 }
 
@@ -788,7 +820,30 @@ pub fn recording(artist: &str, title: &str, length: f64) -> Result<Option<(Strin
     }
 }
 
+/// What YouTube's player says of a video. Its sound, its picture and a look ahead share one answer: asked too often,
+/// YouTube refuses.
 fn player_answer(id: &str) -> Option<Value> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Answer = Arc<OnceLock<Option<Value>>>;
+    static LAST: Mutex<Vec<(String, std::time::Instant, Answer)>> = Mutex::new(Vec::new());
+    let answer = {
+        let mut last = LAST.lock().ok()?;
+        // a refusal isn't kept: the next try may do better
+        last.retain(|(_, at, a)| at.elapsed().as_secs() < 600 && a.get().is_none_or(|a| a.as_ref().is_some_and(|a| a["streamingData"].is_object())));
+        match last.iter().find(|(of, ..)| of == id) {
+            Some((.., a)) => a.clone(),
+            None => {
+                let excess = last.len().saturating_sub(5);
+                last.drain(..excess);
+                last.push((id.to_owned(), std::time::Instant::now(), Answer::default()));
+                last.last()?.2.clone()
+            }
+        }
+    };
+    answer.get_or_init(|| ask_player(id)).clone()
+}
+
+fn ask_player(id: &str) -> Option<Value> {
     let visitor = visitor()?;
     let body = serde_json::json!({
         "videoId": id,
@@ -806,7 +861,19 @@ fn player_answer(id: &str) -> Option<Value> {
         .set("X-Goog-Visitor-Id", &visitor)
         .send_json(body)
         .ok()?;
-    response.into_json().ok()
+    let answer: Value = response.into_json().ok()?;
+    if answer["playabilityStatus"]["status"] == "LOGIN_REQUIRED" {
+        *REFUSED.lock().ok()? = Some(std::time::Instant::now());
+    }
+    Some(answer)
+}
+
+static REFUSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// YouTube just asked to confirm you're not a bot, which it does after many questions in a short time: nothing is looked
+/// up ahead for a while, so what you pick has the better chance.
+pub fn refused_lately() -> bool {
+    REFUSED.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed().as_secs() < 300))
 }
 
 pub fn youtube_urls<'a>(id: &str, address: &'a Address) -> &'a [String] {
@@ -1709,6 +1776,23 @@ mod tests {
         assert_eq!(names(2000), ["vp1080", "avc1080", "vp720", "avc720"]);
         assert_eq!(names(240).len(), 1, "the smallest there is");
         assert!(parse_video_formats(&data, "other").is_empty());
+    }
+
+    #[test]
+    fn a_refused_picture_is_one_yt_dlp_finds() {
+        let f = |url: &str, codec: &str, protocol: &str, range: &str| serde_json::json!({ "url": format!("https://a.googlevideo.com/{url}"), "width": 1280, "height": 720, "fps": 23.976, "vcodec": codec, "protocol": protocol, "dynamic_range": range });
+        let formats = parse_slow_formats(&serde_json::json!([
+            f("list", "vp09.00.31.08", "m3u8_native", "SDR"),
+            f("avc", "avc1.4D401F", "https", "SDR"),
+            f("vp9", "vp9", "https", "SDR"),
+            f("hdr", "vp9", "https", "HDR10"),
+            f("av1", "av01.0.05M.08", "https", "SDR"),
+            { "url": "https://a.googlevideo.com/sound", "vcodec": "none", "protocol": "https" },
+            { "url": "https://elsewhere.com/x", "width": 1280, "height": 720, "vcodec": "vp9", "protocol": "https" },
+        ]));
+        assert_eq!(formats[0].fps, 24);
+        assert_eq!(video_choices(&formats, 720).iter().map(|f| f.url.rsplit('/').next().unwrap()).collect::<Vec<_>>(), ["vp9", "avc", "list"]);
+        assert!(parse_slow_formats(&Value::Null).is_empty());
     }
 
     #[test]

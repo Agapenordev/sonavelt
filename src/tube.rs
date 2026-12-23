@@ -2,7 +2,7 @@
 //! of its own, so the queue and the song's place are as you left them. Starting one side pauses the other.
 
 use super::*;
-use clips::{Shelf, block, clip_row, dotted, face, subscribe_button, track, web};
+use clips::{Shelf, block, clip_row, dotted, face, frame, subscribe_button, track, web};
 use comments::Talk;
 use egui_phosphor::fill;
 use std::ops::Range;
@@ -78,6 +78,8 @@ struct Watch {
     error: Option<String>,
     /// The whole description is showing
     open: bool,
+    /// The page goes back up to the picture
+    up: bool,
     talk: Talk,
     /// When where you stopped was last kept
     kept: Instant,
@@ -116,6 +118,8 @@ impl Tube {
 pub(crate) enum Do {
     Toggle,
     Seek(f64),
+    /// A time read on the page: there, with the picture in view
+    Show(f64),
     Full(bool),
     Speed(f64),
     /// The language of the subtitles, empty for none
@@ -378,7 +382,7 @@ impl App {
             let resp = ui.interact(pic, ui.id().with("open"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             ui.painter().rect_filled(pic, 8, Color32::BLACK);
             if !self.paint_video(ui, &mut w, pic, 8) {
-                art_img(ui.painter(), &mut self.art, &track(&w.clip), pic, 8);
+                art_img(ui.painter(), &mut self.art, &frame(&w.clip), pic, 8);
             }
             if resp.on_hover_text("Open the video").clicked() {
                 act = Some(Do::Open(w.clip.clone()));
@@ -483,6 +487,7 @@ impl App {
             ended: false,
             error,
             open: false,
+            up: false,
             talk: Talk::default(),
             kept: Instant::now(),
             subtitles: None,
@@ -495,7 +500,7 @@ impl App {
         let Some(w) = &mut self.tube.watch else { return };
         w.kept = Instant::now();
         let (at, length) = (if w.ended { w.duration() } else { w.position() }, w.duration());
-        if w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
+        if self.private || w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
             return;
         }
         if let Some(c) = self.lib.watched.iter_mut().find(|c| c.id == w.clip.id && (c.stopped - at).abs() > 1.0) {
@@ -654,6 +659,12 @@ impl App {
         match what {
             Do::Toggle => self.toggle_video(),
             Do::Seek(to) => self.seek_video(to),
+            Do::Show(at) => {
+                self.seek_video(at);
+                if let Some(w) = &mut self.tube.watch {
+                    w.up = true;
+                }
+            }
             Do::Full(on) => self.set_video_full(on),
             Do::Close => self.close_video(),
             Do::Open(clip) => self.open_clip(clip),
@@ -832,11 +843,15 @@ impl App {
     // ---------- a video's page ----------
 
     pub(crate) fn watch_page(&mut self, ui: &mut Ui) {
-        let Some(w) = &self.tube.watch else { return self.set_view(View::Videos) };
-        let (clip, page) = (w.clip.clone(), w.page.clone());
+        let Some(w) = &mut self.tube.watch else { return self.set_view(View::Videos) };
+        let (clip, page, up) = (w.clip.clone(), w.page.clone(), std::mem::take(&mut w.up));
         let mut act = None;
         let tall = ui.available_height();
-        egui::ScrollArea::vertical().id_salt(&clip.id).auto_shrink(false).show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().id_salt(&clip.id).auto_shrink(false);
+        if up {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
             let width = ui.available_width() - 12.0;
             let side = (width * 0.3).clamp(300.0, 400.0);
             let main = width - side - 28.0;
@@ -939,7 +954,7 @@ impl App {
                 return;
             }
             ui.add_space(8.0);
-            let more = self.description(ui, page, open, act);
+            let more = linked(ui, &page.description, &page.links, if open { usize::MAX } else { 3 }, TEXT2, act);
             if open || more {
                 ui.add_space(8.0);
                 let label = RichText::new(if open { "Show less" } else { "Show more" }).font(FontId::new(13.5, semibold())).color(TEXT);
@@ -949,88 +964,6 @@ impl App {
         if toggle && let Some(w) = &mut self.tube.watch {
             w.open = !open;
         }
-    }
-
-    /// The description with links that work; a time in it jumps there. True when it's cut short.
-    fn description(&self, ui: &mut Ui, page: &Page, open: bool, act: &mut Option<Do>) -> bool {
-        let font = FontId::proportional(14.0);
-        let rows = if open { usize::MAX } else { 3 };
-        let chars: Vec<char> = library::plain_text(&page.description).chars().collect();
-        let piece = |a: usize, b: usize| chars[a.min(chars.len())..b.min(chars.len())].iter().collect::<String>();
-        // the text as it's drawn, with the link each piece belongs to
-        let mut pieces: Vec<(String, Option<usize>)> = vec![];
-        let mut cut = false;
-        if rtl::has(&page.description) {
-            let (mut start, mut left) = (0, rows);
-            for para in chars.split(|c| *c == '\n') {
-                if left == 0 {
-                    cut = true;
-                    break;
-                }
-                let mut words: Vec<(String, usize)> = vec![];
-                for (i, c) in para.iter().enumerate().filter(|(_, c)| !c.is_whitespace()) {
-                    match words.last_mut().filter(|_| i > 0 && !para[i - 1].is_whitespace()) {
-                        Some((w, _)) => w.push(*c),
-                        None => words.push((c.to_string(), start + i)),
-                    }
-                }
-                let texts: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
-                let lines = rtl::fit(ui.painter(), &texts, &font, ui.available_width(), left);
-                left -= lines.len().max(1).min(left);
-                for line in &lines {
-                    for &i in line {
-                        cut |= i == rtl::CUT;
-                        let link = words.get(i).and_then(|w| page.links.iter().position(|(r, _)| r.contains(&w.1)));
-                        pieces.push((words.get(i).map_or("…".into(), |w| rtl::turned(&w.0)), link));
-                        pieces.push((" ".into(), None));
-                    }
-                    pieces.push(("\n".into(), None));
-                }
-                if lines.is_empty() {
-                    pieces.push(("\n".into(), None));
-                }
-                start += para.len() + 1;
-            }
-            pieces.pop();
-        } else {
-            let mut at = 0;
-            for (n, (r, _)) in page.links.iter().enumerate().filter(|(_, (r, _))| r.start < r.end) {
-                if r.start >= at {
-                    pieces.push((piece(at, r.start), None));
-                    pieces.push((piece(r.start, r.end), Some(n)));
-                    at = r.end;
-                }
-            }
-            pieces.push((piece(at, chars.len()), None));
-        }
-        let mut job = egui::text::LayoutJob::default();
-        let mut links: Vec<(Range<usize>, &Link)> = vec![];
-        let mut at = 0;
-        for (s, link) in &pieces {
-            job.append(s, 0.0, egui::TextFormat::simple(font.clone(), if link.is_some() { LINK_BLUE } else { TEXT2 }));
-            let end = at + s.chars().count();
-            links.extend(link.map(|n| (at..end, &page.links[n].1)));
-            at = end;
-        }
-        job.wrap = egui::text::TextWrapping { max_width: ui.available_width(), max_rows: rows, ..Default::default() };
-        let g = ui.painter().layout_job(job);
-        let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
-        ui.painter().galley(r.min, g.clone(), TEXT2);
-        let under = resp.hover_pos().and_then(|p| {
-            let on = g.cursor_from_pos(p - r.min).index;
-            links.iter().find(|(r, _)| r.contains(&usize::from(on)))
-        });
-        if let Some((_, link)) = under {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
-                *act = Some(match link {
-                    Link::Time(s) => Do::Seek(*s),
-                    Link::Video(id) => Do::Open(Clip { id: id.clone(), ..Default::default() }),
-                    Link::Web(url) => Do::Web(url.clone()),
-                });
-            }
-        }
-        g.elided || cut
     }
 
     // ---------- the player ----------
@@ -1043,7 +976,7 @@ impl App {
         let resp = ui.interact(area, egui::Id::new("video"), Sense::click());
         ui.painter().rect_filled(area, radius, Color32::BLACK);
         let picture = w.error.is_none() && self.paint_video(ui, &mut w, area, radius);
-        if !picture && let Some(a) = self.art.get_hi(&track(&w.clip)) {
+        if !picture && let Some(a) = self.art.get_hi(&frame(&w.clip)) {
             draw_art(ui.painter(), a, area, radius);
             ui.painter().rect_filled(area, radius, black(90));
         }
@@ -1287,7 +1220,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             let r = Rect::from_center_size(pos2(left.left() + 44.0, left.center().y), vec2(88.0, 50.0));
             let resp = ui.interact(left, egui::Id::new("dock-video"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            art_img(ui.painter(), &mut self.art, &track(&clip), r, 8);
+            art_img(ui.painter(), &mut self.art, &frame(&clip), r, 8);
             let x = r.right() + 12.0;
             text(ui.painter(), pos2(x, r.top() + 6.0), &clip.title, 14.0, TEXT, left.right() - x, semibold());
             text(ui.painter(), pos2(x, r.top() + 26.0), &clip.channel, 13.0, TEXT2, left.right() - x, FontFamily::Proportional);
@@ -1331,6 +1264,87 @@ impl App {
             self.act(what);
         }
     }
+}
+
+/// A description or a comment with links that work; a time in it jumps there. True when it's cut short.
+pub(crate) fn linked(ui: &mut Ui, s: &str, links: &[(Range<usize>, Link)], rows: usize, color: Color32, act: &mut Option<Do>) -> bool {
+    let font = FontId::proportional(14.0);
+    let chars: Vec<char> = library::plain_text(s).chars().collect();
+    let piece = |a: usize, b: usize| chars[a.min(chars.len())..b.min(chars.len())].iter().collect::<String>();
+    // the text as it's drawn, with the link each piece belongs to
+    let mut pieces: Vec<(String, Option<usize>)> = vec![];
+    let mut cut = false;
+    if rtl::has(s) {
+        let (mut start, mut left) = (0, rows);
+        for para in chars.split(|c| *c == '\n') {
+            if left == 0 {
+                cut = true;
+                break;
+            }
+            let mut words: Vec<(String, usize)> = vec![];
+            for (i, c) in para.iter().enumerate().filter(|(_, c)| !c.is_whitespace()) {
+                match words.last_mut().filter(|_| i > 0 && !para[i - 1].is_whitespace()) {
+                    Some((w, _)) => w.push(*c),
+                    None => words.push((c.to_string(), start + i)),
+                }
+            }
+            let texts: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
+            let lines = rtl::fit(ui.painter(), &texts, &font, ui.available_width(), left);
+            left -= lines.len().max(1).min(left);
+            for line in &lines {
+                for &i in line {
+                    cut |= i == rtl::CUT;
+                    let link = words.get(i).and_then(|w| links.iter().position(|(r, _)| r.contains(&w.1)));
+                    pieces.push((words.get(i).map_or("…".into(), |w| rtl::turned(&w.0)), link));
+                    pieces.push((" ".into(), None));
+                }
+                pieces.push(("\n".into(), None));
+            }
+            if lines.is_empty() {
+                pieces.push(("\n".into(), None));
+            }
+            start += para.len() + 1;
+        }
+        pieces.pop();
+    } else {
+        let mut at = 0;
+        for (n, (r, _)) in links.iter().enumerate().filter(|(_, (r, _))| r.start < r.end) {
+            if r.start >= at {
+                pieces.push((piece(at, r.start), None));
+                pieces.push((piece(r.start, r.end), Some(n)));
+                at = r.end;
+            }
+        }
+        pieces.push((piece(at, chars.len()), None));
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let mut drawn: Vec<(Range<usize>, &Link)> = vec![];
+    let mut at = 0;
+    for (s, link) in &pieces {
+        job.append(s, 0.0, egui::TextFormat::simple(font.clone(), if link.is_some() { LINK_BLUE } else { color }));
+        let end = at + s.chars().count();
+        drawn.extend(link.map(|n| (at..end, &links[n].1)));
+        at = end;
+    }
+    job.wrap = egui::text::TextWrapping { max_width: ui.available_width(), max_rows: rows, ..Default::default() };
+    let g = ui.painter().layout_job(job);
+    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
+    ui.painter().galley(r.min, g.clone(), color);
+    let under = resp.hover_pos().and_then(|p| {
+        let on = g.cursor_from_pos(p - r.min).index;
+        drawn.iter().find(|(r, _)| r.contains(&usize::from(on)))
+    });
+    if let Some((_, link)) = under {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            *act = Some(match link {
+                Link::Time(s) => Do::Show(*s),
+                Link::Video(id) => Do::Open(Clip { id: id.clone(), ..Default::default() }),
+                Link::Web(url) => Do::Web(url.clone()),
+            });
+        }
+    }
+    g.elided || cut
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ object ArtCache {
             return art(bmp, t.isRadio)
         }
         val (bytes, keep) = fetch(t, size) ?: return null
-        val bmp = shaped(bytes, size, t.isRadio, bars = !t.isPicture) ?: return null
+        val bmp = shaped(bytes, size, t.isRadio) { if (t.isPicture) it else if (t.isStill) cropWide(it) else cropLetterbox(it) } ?: return null
         // a stand-in (a site icon because the real logo didn't load) is not cached: retry next launch
         if (keep) runCatching {
             dir.mkdirs()
@@ -109,10 +109,9 @@ object ArtCache {
         return art(bmp, t.isRadio)
     }
 
-    /** Decoded, letterbox cut off (a channel's dark banner has none) and scaled down; a station logo fitted to its tile (null if it won't make one). */
-    private fun shaped(bytes: ByteArray, size: Int, logo: Boolean, bars: Boolean = true): Bitmap? {
-        var bmp = decode(bytes, size) ?: return null
-        if (bars) bmp = cropLetterbox(bmp)
+    /** Decoded, letterbox cut off (a channel's dark banner and a video's own still keep theirs) and scaled down; a station logo fitted to its tile (null if it won't make one). */
+    private fun shaped(bytes: ByteArray, size: Int, logo: Boolean, crop: (Bitmap) -> Bitmap = ::cropLetterbox): Bitmap? {
+        var bmp = crop(decode(bytes, size) ?: return null)
         val longest = maxOf(bmp.width, bmp.height)
         if (longest > size) bmp = Bitmap.createScaledBitmap(bmp, bmp.width * size / longest, bmp.height * size / longest, true)
         return if (logo) fitLogo(Px.of(bmp))?.bitmap() else bmp
@@ -140,8 +139,8 @@ object ArtCache {
         fun get(url: String) = fetchBytes(url)?.takeIf(::isImage)
         return when {
             t.isPicture -> get(t.ref)?.let { it to true }
-            t.isYouTube && size > THUMB -> coverUrls(t.ref).firstNotNullOfOrNull(::get)?.let { it to true }
-            t.isYouTube -> get("https://i.ytimg.com/vi/${t.ref}/mqdefault.jpg")?.let { it to true }
+            (t.isYouTube || t.isStill) && size > THUMB -> coverUrls(t.ref).firstNotNullOfOrNull(::get)?.let { it to true }
+            t.isYouTube || t.isStill -> get("https://i.ytimg.com/vi/${t.ref}/mqdefault.jpg")?.let { it to true }
             t.isRadio -> stationLogo(t)
             else -> runCatching {
                 val r = MediaMetadataRetriever()
@@ -283,6 +282,12 @@ fun pageIcons(html: String, base: String): List<String> {
         }
     }
     return (found.sortedByDescending { it.first }.map { it.second } + "$origin/apple-touch-icon.png").distinct()
+}
+
+/** A still at 16:9: YouTube pads some to 4:3. */
+private fun cropWide(b: Bitmap): Bitmap {
+    val wide = b.width * 9 / 16
+    return if (b.height > wide) Bitmap.createBitmap(b, 0, (b.height - wide) / 2, b.width, wide) else b
 }
 
 /** Thumbnails often carry black bars (16:9 in a 4:3 frame, old 4:3 videos, letterboxed films): cut off dark rows top and bottom. */

@@ -411,8 +411,9 @@ class Tube(private val app: AppState) {
 
     fun comments(part: Part) {
         val (t, first) = talk to (page?.comments ?: return)
+        val id = clip?.id ?: return
         val token = t.ask(part, first) ?: return
-        app.main.launch { t.answer(part, app.io { Videos.comments(token) }) }
+        app.main.launch { t.answer(part, app.io { Videos.comments(token, id) }) }
     }
 
     /** Subtitles in this language, or none; remembered for the next videos. */
@@ -629,16 +630,7 @@ private fun Thumbs(likes: String, liked: Boolean, disliked: Boolean, like: () ->
 private fun Description(app: AppState, page: VideoPage) {
     var open by remember { mutableStateOf(false) }
     var cut by remember { mutableStateOf(false) }
-    val ctx = LocalContext.current
-    val text = remember(page) {
-        described(page, TextLinkStyles(SpanStyle(color = LINK_BLUE))) { link ->
-            when (link) {
-                is Link.Time -> app.tube.seek(link.at)
-                is Link.Video -> app.tube.open(Clip(link.id))
-                is Link.Web -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url))) }
-            }
-        }
-    }
+    val text = linked(app, page.description, page.links)
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(white(12)).tap { open = !open }.padding(horizontal = 16.dp, vertical = 14.dp)) {
         T(dotted(page.views, page.date, if (page.likes.isEmpty()) "" else "${page.likes} likes"), 14, TEXT, SemiBold, lines = 2)
         if (page.description.isBlank()) return@Column
@@ -650,15 +642,30 @@ private fun Description(app: AppState, page: VideoPage) {
     }
 }
 
-private fun described(page: VideoPage, style: TextLinkStyles, act: (Link) -> Unit): AnnotatedString = buildAnnotatedString {
+/** A text with links that work. A time jumps there in the video. */
+@Composable
+fun linked(app: AppState, text: String, links: List<Pair<IntRange, Link>>): AnnotatedString {
+    val ctx = LocalContext.current
+    return remember(text, links) {
+        joined(text, links, TextLinkStyles(SpanStyle(color = LINK_BLUE))) { link ->
+            when (link) {
+                is Link.Time -> app.tube.seek(link.at)
+                is Link.Video -> app.tube.open(Clip(link.id))
+                is Link.Web -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url))) }
+            }
+        }
+    }
+}
+
+private fun joined(text: String, links: List<Pair<IntRange, Link>>, style: TextLinkStyles, act: (Link) -> Unit): AnnotatedString = buildAnnotatedString {
     var at = 0
-    for ((range, link) in page.links) {
+    for ((range, link) in links) {
         if (range.first < at) continue
-        append(plainText(page.description.substring(at, range.first)))
-        withLink(LinkAnnotation.Clickable("link", style) { act(link) }) { append(plainText(page.description.substring(range))) }
+        append(plainText(text.substring(at, range.first)))
+        withLink(LinkAnnotation.Clickable("link", style) { act(link) }) { append(plainText(text.substring(range))) }
         at = range.last + 1
     }
-    append(plainText(page.description.substring(at)))
+    append(plainText(text.substring(at)))
 }
 
 /** The picture, and its controls: a tap shows them, a double tap on a side jumps ten seconds that way. */

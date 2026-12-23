@@ -544,16 +544,16 @@ class PortTest {
 
     @Test fun commentsAreReadWithTheirRepliesAndMarks() {
         fun more(t: String) = """{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"$t"}}}}"""
-        fun body(id: String) = """{"payload":{"commentEntityPayload":{"properties":{"commentId":"$id","content":{"content":"Hi"},"publishedTime":"1 day ago"},
+        fun body(id: String) = """{"payload":{"commentEntityPayload":{"properties":{"commentId":"$id","content":{"content":"At 1:02","commandRuns":[{"startIndex":3,"length":4,"onTap":{"innertubeCommand":{"watchEndpoint":{"videoId":"abcdefghijk","startTimeSeconds":62}}}}]},"publishedTime":"1 day ago"},
             "author":{"displayName":"@me","channelId":"UCx","isCreator":true},"toolbar":{"likeCountNotliked":"12"}}}}"""
         val c = parseComments(JSONObject("""{"items":[{"continuationItems":[{"commentsHeaderRenderer":{"countText":{"runs":[{"text":"1,946"},{"text":" Comments"}]},
             "sortMenu":{"subMenuItems":[{"title":"Top","serviceEndpoint":{"continuationCommand":{"token":"top"}}}]}}}]},
             {"continuationItems":[{"commentThreadRenderer":{"replies":{"commentRepliesRenderer":{"contents":[${more("replies")}],"viewReplies":{"buttonRenderer":{"text":{"runs":[{"text":"3 replies"}]}}}}},
             "commentViewModel":{"commentViewModel":{"commentId":"a","toolbarStateKey":"ka","pinnedText":"Pinned"}}}},${more("next")}]}],
-            "mutations":[${body("a")},{"payload":{"engagementToolbarStateEntityPayload":{"key":"ka","heartState":"TOOLBAR_HEART_STATE_HEARTED"}}}]}"""))
+            "mutations":[${body("a")},{"payload":{"engagementToolbarStateEntityPayload":{"key":"ka","heartState":"TOOLBAR_HEART_STATE_HEARTED"}}}]}"""), "abcdefghijk")
         assertEquals(listOf("1,946", "next", listOf("Top" to "top")), listOf(c.count, c.more, c.orders))
-        assertEquals(listOf(Comment("a", "@me", "UCx", null, "Hi", "1 day ago", "12", "3 replies" to "replies", pinned = true, creator = true, heart = true)), c.list)
-        val replies = parseComments(JSONObject("""{"continuationItems":[{"commentViewModel":{"commentId":"b"}}],"mutations":[${body("b")}]}"""))
+        assertEquals(listOf(Comment("a", "@me", "UCx", null, "At 1:02", listOf(3..6 to Link.Time(62.0)), "1 day ago", "12", "3 replies" to "replies", pinned = true, creator = true, heart = true)), c.list)
+        val replies = parseComments(JSONObject("""{"continuationItems":[{"commentViewModel":{"commentId":"b"}}],"mutations":[${body("b")}]}"""), "abcdefghijk")
         assertEquals(listOf(1, null), listOf(replies.list.size, replies.more))
     }
 

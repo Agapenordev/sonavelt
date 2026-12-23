@@ -347,8 +347,7 @@ class AppState(val ctx: Context) {
             current = t
             fetchLyrics()
             warmUp(listOf(t))
-        }
-        warmHome()
+        } ?: warmHome()
         // once a day, every station list and its logos, saved so the Radio page opens ready
         if (radioListsStale(ctx.cacheDir)) main.launch(Dispatchers.IO) {
             (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
@@ -660,6 +659,7 @@ class AppState(val ctx: Context) {
 
     /** Where a video in the history was left. True when that's news. */
     fun stoppedAt(id: String, at: Double, length: Double): Boolean {
+        if (private) return false
         val i = raw.watched.indexOfFirst { it.id == id && kotlin.math.abs(it.stopped - at) > 1 }
         if (i < 0) return false
         // the player's length is a little off the one lists show
@@ -850,7 +850,7 @@ class AppState(val ctx: Context) {
 
     /** Look up the audio addresses of YouTube songs likely to play next, so they start at once. */
     fun warmUp(tracks: List<Track>, heads: Int = 3) {
-        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(3)
+        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(2) // asked for many at once, YouTube refuses
         if (ids.isEmpty() || warming.size >= 6 || YouTube.refusedLately) return
         warming += ids
         main.launch(warmers) {

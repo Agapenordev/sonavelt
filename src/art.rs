@@ -371,8 +371,12 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
         return None;
     };
     let img = image::load_from_memory(&bytes).ok()?;
-    // a channel's dark banner or face has no bars
-    let img = if matches!(&t.source, Source::YouTube(id) if id.starts_with("channel:")) { img } else { crop_letterbox(img) };
+    let img = match &t.source {
+        // a channel's dark banner or face has no bars
+        Source::YouTube(id) if id.starts_with("channel:") => img,
+        Source::YouTube(id) if id.starts_with("video:") => crop_wide(img),
+        _ => crop_letterbox(img),
+    };
     let img = if img.width().max(img.height()) > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img }.to_rgba8();
     if t.is_radio() && fit_logo(&img).is_none() {
         let _ = std::fs::create_dir_all(&dir);
@@ -421,6 +425,7 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
     match &t.source {
         // not every video has the larger ones
         Source::YouTube(id) => {
+            let id = id.strip_prefix("video:").unwrap_or(id);
             let names: &[&str] = if size > THUMB { &["maxresdefault", "sddefault", "hqdefault"] } else { &["sddefault", "hqdefault"] };
             names.iter().find_map(|n| get(&format!("https://i.ytimg.com/vi/{id}/{n}.jpg"))).map(real)
         }
@@ -674,6 +679,13 @@ fn page_icons(html: &str, base: &str) -> Vec<String> {
     urls
 }
 
+/// A video's still at 16:9, whole. Its own dark parts stay, unlike `crop_letterbox`: only YouTube's padding goes.
+fn crop_wide(i: image::DynamicImage) -> image::DynamicImage {
+    let (w, h) = (i.width(), i.height());
+    let wide = w * 9 / 16;
+    if h > wide { i.crop_imm(0, (h - wide) / 2, w, wide) } else { i }
+}
+
 /// Cut black bars off the top and bottom of video thumbnails: YouTube's hqdefault pads 16:9 frames
 /// to 4:3, and widescreen videos carry bars inside their own 16:9 frame.
 fn crop_letterbox(i: image::DynamicImage) -> image::DynamicImage {
@@ -923,6 +935,13 @@ mod tests {
                 "https://radio.example.com/apple-touch-icon.png",
             ]
         );
+    }
+
+    #[test]
+    fn a_video_s_dark_still_is_whole() {
+        let dark = |w, h| crop_wide(image::DynamicImage::new_rgb8(w, h));
+        assert_eq!((dark(640, 480).width(), dark(640, 480).height()), (640, 360));
+        assert_eq!((dark(1280, 720).width(), dark(1280, 720).height()), (1280, 720));
     }
 
     #[test]

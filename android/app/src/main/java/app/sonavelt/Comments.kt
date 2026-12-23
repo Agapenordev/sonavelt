@@ -160,7 +160,7 @@ private fun CommentRow(app: AppState, talk: Talk, c: Comment, side: Int, modifie
         val whole = c.id in talk.whole
         var cut by remember { mutableStateOf(false) }
         BasicText(
-            c.text, Modifier.padding(top = 3.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, lineHeight = 20.sp, color = white(220), textAlign = TextAlign.Left, textDirection = TextDirection.Content),
+            linked(app, c.text, c.links), Modifier.padding(top = 3.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, lineHeight = 20.sp, color = white(220), textAlign = TextAlign.Left, textDirection = TextDirection.Content),
             onTextLayout = { if (!whole) cut = it.hasVisualOverflow }, overflow = TextOverflow.Ellipsis, maxLines = if (whole) Int.MAX_VALUE else 5,
         )
         val likes = c.likes.takeIf { it != "0" }.orEmpty()

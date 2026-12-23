@@ -34,6 +34,8 @@ data class Track(
     val isLocal get() = src.startsWith("l:")
     /** A picture standing in for a song: an artist's photo or a release's cover, by address. */
     val isPicture get() = src.startsWith("p:")
+    /** A video's still, whole. */
+    val isStill get() = src.startsWith("v:")
     /** Video id, stream url or content uri, without the prefix. */
     val ref get() = src.substring(2)
 }
