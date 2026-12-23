@@ -96,7 +96,7 @@ engine inside. The Android app is Kotlin.
 - **Make it yours.** The player takes its colors from the cover. Adjust the background, choose an equalizer preset or turn on a private session to keep plays out of your history.
 
 On **Android**, control playback from your lock screen, notification or headphones.
-On **desktop**, drag tracks to reorder the queue, save it as a playlist, or crossfade between songs.
+On **desktop**, use your media keys, drag tracks to reorder the queue, save it as a playlist, or crossfade between songs.
 
 ### Sync
 

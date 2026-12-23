@@ -106,6 +106,8 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
   stopped, subtitles, quality and chapters, on desktop and Android, synced between them. What you have on YouTube comes
   along from a Google Takeout file, and a channel's public playlists by its link.
 - **Keep playing.** Similar songs follow when the queue ends, and any song can start a run of songs like it.
+- **Media keys on Windows.** Play, pause and skip from the keyboard, the media flyout and the lock screen, also from the tray.
+- **A song goes on after a dropped connection,** and so does a station.
 - **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out, checked the same way.
 
 ## Next
@@ -118,7 +120,6 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 - **Gapless playback and crossfade** between songs.
 - **Light theme.**
-- **Media keys on Windows** (System Media Transport Controls).
 
 ## Maybe someday
 
