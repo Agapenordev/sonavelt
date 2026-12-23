@@ -168,7 +168,8 @@ object ArtCache {
     private fun fetch(t: Track, size: Int): Pair<ByteArray, Boolean>? {
         fun get(url: String) = fetchBytes(url)?.takeIf(::isImage)
         return when {
-            t.isPicture -> get(t.ref)?.let { it to true }
+            // a cover on a card doesn't need Deezer's largest, three times the bytes
+            t.isPicture -> get(if (size < HI) t.ref.replace("/1000x1000-", "/500x500-") else t.ref)?.let { it to true }
             (t.isYouTube || t.isStill) && size > THUMB -> coverUrls(t.ref).firstNotNullOfOrNull(::get)?.let { it to true }
             t.isYouTube || t.isStill -> get("https://i.ytimg.com/vi/${t.ref}/mqdefault.jpg")?.let { it to true }
             t.isRadio -> stationLogo(t)

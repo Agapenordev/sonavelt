@@ -252,13 +252,20 @@ const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
 /// A search among a channel's videos.
 const SEARCH_TAB: &str = "EgZzZWFyY2jyBgQKAloA";
 
+/// A search on YouTube Music for albums, EPs and singles.
+const MUSIC_ALBUMS: &str = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ==";
+
 /// What the home page can show instead of videos picked for you.
 pub const TOPICS: [&str; 12] = ["Gaming", "News", "Documentary", "Science", "Technology", "Comedy", "Sports", "Cooking", "Nature", "Travel", "Cars", "Podcast"];
 
-fn ask(endpoint: &str, mut body: Value) -> Result<Value, String> {
-    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": "2.20261201.00.00", "hl": "en" } });
+fn ask(endpoint: &str, body: Value) -> Result<Value, String> {
+    ask_site("www", "WEB", "2.20261201.00.00", endpoint, body)
+}
+
+fn ask_site(site: &str, client: &str, version: &str, endpoint: &str, mut body: Value) -> Result<Value, String> {
+    body["context"] = json!({ "client": { "clientName": client, "clientVersion": version, "hl": "en" } });
     sources::PLAYER
-        .post(&format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
+        .post(&format!("https://{site}.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
         .timeout(std::time::Duration::from_secs(12))
         .send_json(body)
         .map_err(|_| "Couldn't reach YouTube")?
@@ -515,6 +522,33 @@ pub fn playlist(id: &str) -> Result<(String, Vec<Clip>), String> {
         }
     }
     Ok((name, clips))
+}
+
+/// A release YouTube Music knows, and the playlist its songs are in.
+#[derive(Debug, PartialEq)]
+pub struct Release {
+    pub title: String,
+    pub artist: String,
+    /// "Album", "EP" or "Single"
+    pub kind: String,
+    pub year: String,
+    pub list: String,
+}
+
+/// The releases YouTube Music finds for these words, best first.
+pub fn releases(words: &str) -> Result<Vec<Release>, String> {
+    let answer = ask_site("music", "WEB_REMIX", "1.20261201.01.00", "search", json!({ "query": words, "params": MUSIC_ALBUMS }))?;
+    Ok(under(&answer, "musicResponsiveListItemRenderer").into_iter().filter_map(release).collect())
+}
+
+fn release(row: &Value) -> Option<Release> {
+    let column = |i: usize| words(&row["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+    let about = column(1);
+    let mut parts: Vec<&str> = about.split(" • ").collect();
+    let year = parts.pop_if(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default().to_owned();
+    let [kind, artist] = parts[..] else { return None };
+    let list = under(row, "playlistId").into_iter().filter_map(Value::as_str).find(|l| l.starts_with("OLAK5uy_"))?;
+    Some(Release { title: column(0), artist: artist.into(), kind: kind.into(), year, list: list.into() })
 }
 
 /// The address of the channel a pasted link or "@name" is of.
@@ -1036,6 +1070,18 @@ fn decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_say_whose_they_are() {
+        let row = |about: &str| {
+            let text = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+            json!({ "musicResponsiveListItemRenderer": { "flexColumns": [text("Greatest Hits"), text(about)], "menu": { "playlistId": "OLAK5uy_a" } } })
+        };
+        let read = |about: &str| release(&row(about)["musicResponsiveListItemRenderer"]).map(|r| (r.kind, r.artist, r.year));
+        assert_eq!(read("Album • Ice Cube • 2001"), Some(("Album".into(), "Ice Cube".into(), "2001".into())));
+        assert_eq!(read("EP • Air"), Some(("EP".into(), "Air".into(), String::new())));
+        assert_eq!(read("Artist"), None);
+    }
 
     #[test]
     fn a_channel_is_known_by_its_link() {

@@ -235,6 +235,10 @@ class AppState(val ctx: Context) {
     /** Artists like yours, each with the one of yours that led to it. */
     var artistIdeas by mutableStateOf(emptyList<Pair<ArtistInfo, String>>())
     var albumPicks by mutableStateOf(emptyList<AlbumPick>())
+    /** Who they were asked for, and when */
+    private var albumsOf: Pair<List<String>, Long>? = null
+    /** A release whose songs couldn't be read, and why */
+    var albumProblem by mutableStateOf<Pair<String, String>?>(null)
     /** An artist's songs from YouTube, by `artistKey`. */
     val artistTracks = mutableStateMapOf<String, List<Track>>()
     var importing by mutableStateOf<Importing?>(null)
@@ -364,6 +368,8 @@ class AppState(val ctx: Context) {
         val session = player.audioSessionId
         main.launch(Dispatchers.Default) { playback.applySound(raw.settings, session) }
         if (home.stale()) refreshHome()
+        // so the albums on Discover open ready
+        main.launch { delay(2000); findAlbums() }
         // pick up where you left off: last song loaded, paused, ready to start at once
         raw.recent.firstOrNull()?.let { t ->
             setQueue(listOf(t), 0, (raw.resume * 1000).toLong())
@@ -519,11 +525,23 @@ class AppState(val ctx: Context) {
         if (discoverTab != t) { discoverTab = t; viewSince = System.nanoTime() }
         when (t) {
             DiscoverTab.Artists -> { findArtistPhotos(artistNames()); findArtistIdeas() }
-            DiscoverTab.Albums -> if (albumPicks.isEmpty() && "albums" !in busy) {
-                val artists = topArtists(10)
-                if (artists.isNotEmpty()) task("albums") { io { albumsFor(ctx.cacheDir, artists) }.onSuccess { albumPicks = it } }
-            }
+            DiscoverTab.Albums -> findAlbums()
             DiscoverTab.Songs -> {}
+        }
+    }
+
+    /** Asks for the albums of who you play most, when that changed or they're a day old. What's there stays meanwhile. */
+    private fun findAlbums() {
+        val artists = topArtists(10)
+        if (artists.isEmpty() || "albums" in busy || albumsOf?.let { (of, at) -> of == artists && System.currentTimeMillis() - at < DAY_MS } == true) return
+        task("albums") {
+            io { albumsFor(ctx.cacheDir, artists) }.onSuccess { found ->
+                if (found.isEmpty()) return@onSuccess
+                // the one on screen stays, also when its artist isn't among them anymore
+                val open = (view as? View.Album)?.let { v -> albumPicks.firstOrNull { it.title == v.name } }
+                albumPicks = found.filter { it.title != open?.title } + listOfNotNull(open)
+                albumsOf = artists to System.currentTimeMillis()
+            }
         }
     }
 
@@ -589,11 +607,13 @@ class AppState(val ctx: Context) {
     fun albumSongs(name: String): List<Track> =
         yourSongs().filter { it.album == name }.ifEmpty { albumPicks.firstOrNull { it.title == name }?.tracks.orEmpty() }
 
-    private fun findAlbumSongs(name: String) {
+    fun findAlbumSongs(name: String) {
         val a = albumPicks.firstOrNull { it.title == name && it.tracks.isEmpty() } ?: return
-        if (albumSongs(name).isNotEmpty() || "album" in busy) return
-        task("album") {
-            io { albumTracks(ctx.cacheDir, a.artist, a.title) }.onSuccess { found -> albumPicks = albumPicks.map { if (it.title == name) it.copy(tracks = found) else it } }
+        if (albumSongs(name).isNotEmpty() || "album $name" in busy) return
+        albumProblem = null
+        task("album $name") {
+            io { albumTracks(ctx.cacheDir, a) }.onSuccess { found -> albumPicks = albumPicks.map { if (it.title == name) it.copy(tracks = found) else it } }
+                .onFailure { albumProblem = name to why(it) }
         }
     }
 

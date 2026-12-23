@@ -210,44 +210,36 @@ pub struct AlbumPick {
 }
 
 /// Albums for you: the best-known releases of each of these artists, from Deezer, one request per
-/// artist, all at once. Kept for a day in the cache folder, as long as the artists are the same.
-pub fn albums_for(artists: Vec<String>) -> Vec<AlbumPick> {
-    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("albums-v3.json");
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Saved {
-        artists: Vec<String>,
-        albums: Vec<AlbumPick>,
-    }
-    let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < 86_400));
-    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
-    if let Some(saved) = &saved
-        && fresh
-        && saved.artists == artists
-    {
-        return saved.albums.clone();
-    }
-    let known: Vec<ArtistInfo> = artist_photos(artists.clone()).into_iter().filter_map(|(_, a)| a).collect();
-    let found: Vec<(usize, usize, AlbumPick)> = std::thread::scope(|s| {
-        let jobs: Vec<_> = known
+/// artist, all at once. Each artist's are kept for a day in the cache folder, so when who you play
+/// changes only the new ones are asked for; what's kept stands in when Deezer can't be reached.
+pub fn albums_for(artists: &[String]) -> Vec<AlbumPick> {
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("albums-v4.json");
+    let mut kept: HashMap<String, (u64, Vec<AlbumPick>)> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let key = |name: &String| crate::library::artist_key(name);
+    let old: Vec<String> = artists.iter().filter(|a| kept.get(&key(a)).is_none_or(|(at, _)| now.saturating_sub(*at) >= 86_400)).cloned().collect();
+    let found: Vec<(String, Vec<AlbumPick>)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = old
             .iter()
-            .map(|a| {
+            .map(|name| {
                 s.spawn(move || {
+                    let a = artist_photos(vec![name.clone()]).pop()?.1?;
                     let url = format!("https://api.deezer.com/artist/{}/albums", a.id);
-                    let body: Option<Value> =
-                        ureq::get(&url).query("limit", "100").timeout(std::time::Duration::from_secs(10)).call().ok().and_then(|r| r.into_json().ok());
-                    body.map(|b| releases_from(&b, &a.name, 10)).unwrap_or_default()
+                    let body: Value = ureq::get(&url).query("limit", "100").timeout(std::time::Duration::from_secs(10)).call().ok()?.into_json().ok()?;
+                    body["data"].is_array().then(|| (key(name), releases_from(&body, &a.name, 10)))
                 })
             })
             .collect();
-        jobs.into_iter().enumerate().flat_map(|(who, j)| j.join().unwrap_or_default().into_iter().enumerate().map(move |(n, a)| (who, n, a))).collect()
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
-    let albums = mix_artists(found);
-    if albums.is_empty() {
-        return saved.map(|s| s.albums).unwrap_or_default();
+    if !found.is_empty() {
+        kept.extend(found.into_iter().map(|(k, albums)| (k, (now, albums))));
+        kept.retain(|_, (at, _)| now.saturating_sub(*at) < 30 * 86_400);
+        let _ = std::fs::create_dir_all(file.parent().unwrap());
+        let _ = std::fs::write(&file, serde_json::to_vec(&kept).unwrap_or_default());
     }
-    let _ = std::fs::create_dir_all(file.parent().unwrap());
-    let _ = std::fs::write(&file, serde_json::to_vec(&Saved { artists, albums: albums.clone() }).unwrap_or_default());
-    albums
+    let theirs = artists.iter().filter_map(|a| kept.get(&key(a))).enumerate();
+    mix_artists(theirs.flat_map(|(who, (_, albums))| albums.iter().cloned().enumerate().map(move |(n, a)| (who, n, a))).collect())
 }
 
 /// An artist's `n` best-known albums, EPs and singles from a Deezer artist/albums page; editions
@@ -298,40 +290,58 @@ fn without_edition(title: &str) -> String {
     t.to_string()
 }
 
-/// The songs of a release, from the YouTube Music album of that name. Kept in the cache folder.
-pub fn album_tracks(artist: &str, title: &str) -> Vec<Track> {
+/// The songs of a release, from the YouTube Music album of that name; none when it isn't there. Kept in the cache folder.
+pub fn album_tracks(album: &AlbumPick) -> Result<Vec<Track>, String> {
     // v2: entries saved by the older, looser album match are not reused
     let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("album-songs-v2.json");
     let mut saved: HashMap<String, Vec<Track>> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let key = format!("{}/{}", crate::library::artist_key(artist), title.to_lowercase());
+    let key = format!("{}/{}", crate::library::artist_key(&album.artist), album.title.to_lowercase());
     if let Some(tracks) = saved.get(&key) {
-        return tracks.clone();
+        return Ok(tracks.clone());
     }
-    let tracks = youtube_album(artist, title);
+    let tracks = youtube_album(album)?;
     if !tracks.is_empty() {
         saved.insert(key, tracks.clone());
         let _ = std::fs::write(&file, serde_json::to_vec(&saved).unwrap_or_default());
     }
-    tracks
+    Ok(tracks)
 }
 
-fn youtube_album(artist: &str, title: &str) -> Vec<Track> {
-    let urls = album_urls(&format!("{artist} {title}"), 3);
-    let pages: Vec<AlbumPick> = std::thread::scope(|s| {
-        let jobs: Vec<_> = urls.iter().map(|u| s.spawn(move || album_page(u, artist))).collect();
-        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
-    });
-    let Some(album) = closest_album(pages, title) else { return vec![] };
-    album.tracks.into_iter().map(|t| Track { album: Some(title.to_string()), ..t }).collect()
+fn youtube_album(album: &AlbumPick) -> Result<Vec<Track>, String> {
+    use crate::youtube;
+    let found = youtube::releases(&format!("{} {}", album.artist, album.title))?;
+    let Some(r) = closest_release(&found, album) else { return Ok(vec![]) };
+    let name = album.artist.to_lowercase();
+    let track = |c: youtube::Clip| Track {
+        title: c.title,
+        // some of an artist's songs are under their name and label: "Ice Cube / Cubevision"
+        artist: if c.channel.to_lowercase().starts_with(&name) { album.artist.clone() } else { c.channel },
+        source: Source::YouTube(c.id),
+        duration: Some(c.length),
+        art: None,
+        album: Some(album.title.clone()),
+    };
+    Ok(youtube::playlist(&r.list)?.1.into_iter().map(track).collect())
 }
 
-/// The album of exactly that name, else one of that name with an edition after it ("Harlequin (Deluxe)"),
-/// else none: another album of theirs would play the wrong songs.
-fn closest_album(pages: Vec<AlbumPick>, title: &str) -> Option<AlbumPick> {
+/// The release of that name by that artist, else one with an edition after its name ("Harlequin (Deluxe)"), else
+/// one of the same name and year whose artist is spelled a little differently ("Fairuz", "Fairouz") or a soundtrack's
+/// "Various Artists". Else none: another album would play the wrong songs.
+fn closest_release<'a>(found: &'a [crate::youtube::Release], album: &AlbumPick) -> Option<&'a crate::youtube::Release> {
     let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let want = plain(title);
-    let (exact, rest): (Vec<_>, Vec<_>) = pages.into_iter().partition(|a| plain(&a.title) == want);
-    exact.into_iter().next().or_else(|| rest.into_iter().find(|a| !want.is_empty() && plain(&without_edition(&a.title)) == want))
+    let sounds = |t: &str| plain(t).replace(['a', 'e', 'i', 'o', 'u', 'y'], "");
+    let key = crate::library::artist_key;
+    let want = plain(&album.title);
+    let rank = |r: &crate::youtube::Release| {
+        let edition = plain(&r.title) != want;
+        if want.is_empty() || edition && plain(&without_edition(&r.title)) != want {
+            return None;
+        }
+        let theirs = key(&r.artist) == key(&album.artist) || r.artist.split([',', '&']).any(|a| key(a) == key(&album.artist));
+        let alike = r.year == album.year && (r.artist == "Various Artists" || sounds(&r.artist) == sounds(&album.artist));
+        (theirs || alike).then_some((!theirs, edition, r.kind != album.kind))
+    };
+    found.iter().filter_map(|r| Some((rank(r)?, r))).min_by_key(|(k, _)| *k).map(|(_, r)| r)
 }
 
 /// Each artist's best match, then each one's second, and so on, so every artist shows near the top;
@@ -355,75 +365,6 @@ fn mix_artists(mut found: Vec<(usize, usize, AlbumPick)>) -> Vec<AlbumPick> {
         }
     }
     albums
-}
-
-/// The first `n` releases YouTube Music finds for `artist`.
-fn album_urls(artist: &str, n: usize) -> Vec<String> {
-    let Ok(mut search) = youtube_command() else { return vec![] };
-    let Ok(out) = search.args(["--flat-playlist", "-j", "--no-warnings", "-I", &format!("1:{n}")]).arg(album_search_url(artist)).output() else {
-        return vec![];
-    };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["url"].as_str().map(str::to_string)).collect()
-}
-
-/// The YouTube Music search for a name. Its "&", "#" and "%" are escaped so they stay part of the query.
-fn album_search_url(text: &str) -> String {
-    format!("https://music.youtube.com/search?q={}#albums", query_value(text))
-}
-
-/// `text` as a URL query value: spaces as "+", everything outside the unreserved characters percent-encoded.
-fn query_value(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        match b {
-            b' ' => out.push('+'),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-fn album_page(url: &str, artist: &str) -> Option<AlbumPick> {
-    let out = youtube_command().ok()?.args(["--flat-playlist", "-J", "--no-warnings"]).arg(url).output().ok()?;
-    let page: Value = serde_json::from_slice(&out.stdout).ok()?;
-    album_from(&page, artist)
-}
-
-fn album_from(page: &Value, artist: &str) -> Option<AlbumPick> {
-    let full = page["title"].as_str()?;
-    let (title, ep) = match full.strip_prefix("EP - ") {
-        Some(t) => (t, true),
-        None => (full.strip_prefix("Album - ").or_else(|| full.strip_prefix("Single - "))?, false),
-    };
-    let title = title.trim().to_string();
-    let tracks: Vec<Track> = page["entries"]
-        .as_array()?
-        .iter()
-        .filter_map(|e| {
-            Some(Track {
-                title: crate::library::plain_text(e["title"].as_str()?),
-                artist: e["channel"].as_str().unwrap_or(artist).to_string(),
-                source: Source::YouTube(e["id"].as_str()?.to_string()),
-                duration: e["duration"].as_f64(),
-                art: None,
-                album: Some(title.clone()),
-            })
-        })
-        .collect();
-    // a search can turn up a namesake: keep albums that are really this artist's
-    let theirs = tracks.iter().any(|t| crate::library::artist_key(&t.artist) == crate::library::artist_key(artist));
-    if tracks.is_empty() || !theirs {
-        return None;
-    }
-    // YouTube Music calls singles albums too: tell them apart by size
-    let kind = match tracks.len() {
-        _ if ep || title.contains(" EP") => "EP",
-        1..=3 => "Single",
-        4..=6 => "EP",
-        _ => "Album",
-    };
-    Some(AlbumPick { artist: tracks[0].artist.trim_end_matches(" - Topic").to_string(), title, tracks, kind: kind.into(), cover: None, year: String::new() })
 }
 
 /// An artist as Deezer's public catalog knows them: the name as they write it and a photo.
@@ -1589,22 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn album_pages_give_title_and_songs_of_that_artist() {
-        let page: Value =
-            serde_json::from_str(r#"{"title":"Album - The Fame","entries":[{"id":"a","title":"Just Dance","channel":"Lady Gaga","duration":242}]}"#).unwrap();
-        let album = album_from(&page, "lady gaga").unwrap();
-        assert_eq!((album.title.as_str(), album.artist.as_str(), album.tracks.len()), ("The Fame", "Lady Gaga", 1));
-        assert_eq!(album.tracks[0].album.as_deref(), Some("The Fame"));
-        assert!(album_from(&page, "Someone Else").is_none());
-        let playlist: Value = serde_json::from_str(r#"{"title":"My mix","entries":[{"id":"a","title":"x","channel":"Lady Gaga"}]}"#).unwrap();
-        assert!(album_from(&playlist, "Lady Gaga").is_none());
-        assert_eq!(album.kind, "Single");
-        let long = r#"{"id":"a","title":"x","channel":"Lady Gaga"}"#;
-        let page: Value = serde_json::from_str(&format!(r#"{{"title":"Album - Joanne","entries":[{}]}}"#, [long; 11].join(","))).unwrap();
-        assert_eq!(album_from(&page, "Lady Gaga").unwrap().kind, "Album");
-    }
-
-    #[test]
     fn every_artist_shows_before_anyone_gets_a_second_album() {
         let a = |t: &str| AlbumPick { title: t.into(), artist: String::new(), tracks: vec![], kind: "Album".into(), cover: None, year: String::new() };
         let found = vec![(1, 5, a("B2")), (0, 1, a("A1")), (1, 2, a("B1")), (0, 9, a("A2")), (0, 4, a("b1"))];
@@ -1654,20 +1579,41 @@ mod tests {
 
     #[test]
     fn an_album_opens_only_with_its_own_songs() {
-        let a = |t: &str| AlbumPick { title: t.into(), artist: String::new(), tracks: vec![], kind: "Album".into(), cover: None, year: String::new() };
-        let pick = |pages: Vec<AlbumPick>, t: &str| closest_album(pages, t).map(|a| a.title);
-        assert_eq!(pick(vec![a("Harlequin (Deluxe)"), a("Harlequin")], "Harlequin").as_deref(), Some("Harlequin"));
-        assert_eq!(pick(vec![a("Chromatica"), a("Harlequin (Deluxe)")], "Harlequin").as_deref(), Some("Harlequin (Deluxe)"));
-        assert_eq!(pick(vec![a("Chromatica")], "Harlequin"), None);
-        assert_eq!(pick(vec![a("Plus")], "Us"), None);
-        assert_eq!(pick(vec![a("Live at Wembley")], "Live"), None);
-        assert_eq!(pick(vec![a("Us (Deluxe)")], "Us").as_deref(), Some("Us (Deluxe)"));
-    }
-
-    #[test]
-    fn album_searches_keep_the_whole_name() {
-        assert_eq!(album_search_url("Simon & Garfunkel"), "https://music.youtube.com/search?q=Simon+%26+Garfunkel#albums");
-        assert_eq!(album_search_url("Sigur Rós #1"), "https://music.youtube.com/search?q=Sigur+R%C3%B3s+%231#albums");
+        let release = |title: &str, artist: &str, kind: &str, year: &str| crate::youtube::Release {
+            title: title.into(),
+            artist: artist.into(),
+            kind: kind.into(),
+            year: year.into(),
+            list: format!("{title} {artist} {kind}"),
+        };
+        let pick = |found: &[crate::youtube::Release], artist: &str, title: &str| {
+            let album = AlbumPick { title: title.into(), artist: artist.into(), tracks: vec![], kind: "Album".into(), cover: None, year: "2001".into() };
+            closest_release(found, &album).map(|r| r.list.clone())
+        };
+        let hits = [
+            release("Greatest Hits", "2Pac", "Album", "2001"),
+            release("Greatest Hits", "Ice Cube", "Album", "2001"),
+            release("Lethal Injection", "Ice Cube", "Album", "1993"),
+        ];
+        assert_eq!(pick(&hits, "Ice Cube", "Greatest Hits").as_deref(), Some("Greatest Hits Ice Cube Album"));
+        assert_eq!(pick(&hits, "Queen", "Greatest Hits"), None);
+        assert_eq!(pick(&hits, "Ice Cube", "Death Certificate"), None);
+        // the album before a single or an edition of the same name
+        let same = [
+            release("Harlequin (Deluxe)", "Lady Gaga", "Album", "2024"),
+            release("Harlequin", "Lady Gaga", "Single", "2024"),
+            release("Harlequin", "Lady Gaga & Someone", "Album", "2024"),
+        ];
+        assert_eq!(pick(&same, "Lady Gaga", "Harlequin").as_deref(), Some("Harlequin Lady Gaga & Someone Album"));
+        assert_eq!(pick(&same[..1], "Lady Gaga", "Harlequin").as_deref(), Some("Harlequin (Deluxe) Lady Gaga Album"));
+        // another spelling, or a soundtrack, only from the same year
+        let world = [
+            release("World", "Fairouz", "Album", "2001"),
+            release("Maverick (Music From The Motion Picture)", "Various Artists", "Album", "2001"),
+            release("Old", "Various Artists", "Album", "1999"),
+        ];
+        assert!(pick(&world, "Fairuz", "World").is_some() && pick(&world, "Hans Zimmer", "Maverick").is_some());
+        assert_eq!(pick(&world, "Hans Zimmer", "Old"), None);
     }
 
     #[test]
@@ -1697,7 +1643,7 @@ mod tests {
         assert_eq!(found.len(), 2);
     }
 
-    /// Run with `cargo test -- --ignored albums_live --nocapture`: needs the network and yt-dlp.
+    /// Run with `cargo test -- --ignored albums_live --nocapture`: needs the network.
     #[test]
     #[ignore]
     fn albums_live() {
@@ -1713,9 +1659,16 @@ mod tests {
         assert!(albums.len() >= 5 && albums.iter().all(|a| a.cover.is_some()));
         let t = std::time::Instant::now();
         let album = albums.iter().find(|a| a.kind == "Album").unwrap();
-        let tracks = youtube_album(&album.artist, &album.title);
+        let tracks = youtube_album(album).unwrap();
         println!("{}: {} songs in {:?}", album.title, tracks.len(), t.elapsed());
         assert!(tracks.len() >= 5);
+        // its songs are listed under the artist and the label
+        let cube =
+            AlbumPick { title: "Greatest Hits".into(), artist: "Ice Cube".into(), tracks: vec![], kind: "Album".into(), cover: None, year: "2001".into() };
+        let t = std::time::Instant::now();
+        let tracks = youtube_album(&cube).unwrap();
+        println!("{}: {} songs in {:?}, first {} by {}", cube.title, tracks.len(), t.elapsed(), tracks[0].title, tracks[0].artist);
+        assert!(tracks.len() >= 15 && tracks[0].artist == "Ice Cube");
     }
 
     /// Run with `cargo test -- --ignored spotify_live`: needs the network.

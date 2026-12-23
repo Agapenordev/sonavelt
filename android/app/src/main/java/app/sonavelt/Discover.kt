@@ -157,25 +157,30 @@ data class AlbumPick(
     fun coverTrack() = cover?.let { picture(it, title, artist) }
 }
 
+/** One artist's releases, and when they were asked for. */
 @Serializable
-private class SavedAlbums(val artists: List<String>, val albums: List<AlbumPick>)
+private class SavedAlbums(val at: Long, val albums: List<AlbumPick>)
 
-/** Albums for you: the best-known releases of each of these artists, from Deezer, all at once. Kept
- *  for a day in the cache folder, as long as the artists are the same. */
+/** Albums for you: the best-known releases of each of these artists, from Deezer, all at once. Each artist's are kept
+ *  for a day in the cache folder, so when who you play changes only the new ones are asked for; what's kept stands in
+ *  when Deezer can't be reached. */
 fun albumsFor(cache: File, artists: List<String>): List<AlbumPick> {
-    val file = File(cache, "albums-v3.json")
-    val saved = runCatching { Library.json.decodeFromString<SavedAlbums>(file.readText()) }.getOrNull()
-    val fresh = System.currentTimeMillis() - file.lastModified() < 24 * 3600_000L
-    if (saved != null && fresh && saved.artists == artists) return saved.albums
-    val known = artistPhotos(cache, artists).values.filterNotNull()
+    val file = File(cache, "albums-v4.json")
+    val kept = runCatching { Library.json.decodeFromString<Map<String, SavedAlbums>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
+    val now = System.currentTimeMillis()
+    val known = artistPhotos(cache, artists.filter { a -> kept[artistKey(a)].let { it == null || now - it.at >= DAY_MS } })
     val found = runBlocking(Dispatchers.IO) {
-        known.map { a -> async { deezer("https://api.deezer.com/artist/${a.id}/albums?limit=100")?.let { releasesFrom(it, a.name, 10) }.orEmpty() } }.awaitAll()
+        known.mapNotNull { (key, a) -> a?.let { async { deezer("https://api.deezer.com/artist/${a.id}/albums?limit=100")?.takeIf { it.has("data") }?.let { key to SavedAlbums(now, releasesFrom(it, a.name, 10)) } } } }.awaitAll().filterNotNull()
     }
-    val albums = mixArtists(found)
-    if (albums.isEmpty()) return saved?.albums.orEmpty()
-    runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(SavedAlbums(artists, albums))) }
-    return albums
+    if (found.isNotEmpty()) {
+        kept += found
+        kept.values.removeAll { now - it.at > 30 * DAY_MS }
+        runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString<Map<String, SavedAlbums>>(kept)) }
+    }
+    return mixArtists(artists.mapNotNull { kept[artistKey(it)]?.albums })
 }
+
+const val DAY_MS = 24 * 3600_000L
 
 /** An artist's `n` best-known albums, EPs and singles from a Deezer artist/albums page; editions of one
  *  release count once, compilations not at all. */
@@ -214,34 +219,34 @@ fun mixArtists(found: List<List<AlbumPick>>): List<AlbumPick> {
     return albums
 }
 
-/** The album of exactly that name, else one whose name holds it ("Harlequin (Deluxe)"), else none:
- *  another album of theirs would play the wrong songs. */
-fun closestAlbum(pages: List<Pair<String, List<Track>>>, title: String): Pair<String, List<Track>>? {
+/** The release of that name by that artist, else one with an edition after its name ("Harlequin (Deluxe)"), else one of the
+ *  same name and year whose artist is spelled a little differently ("Fairuz", "Fairouz") or a soundtrack's "Various
+ *  Artists". Else none: another album would play the wrong songs. */
+fun closestRelease(found: List<Release>, album: AlbumPick): Release? {
     fun plain(t: String) = t.filter { it.isLetterOrDigit() }.lowercase()
-    val want = plain(title)
-    return pages.firstOrNull { plain(it.first) == want } ?: pages.firstOrNull { want.isNotEmpty() && want in plain(it.first) }
+    fun sounds(t: String) = plain(t).filter { it !in "aeiouy" }
+    val want = plain(album.title).ifEmpty { return null }
+    val key = artistKey(album.artist)
+    return found.mapNotNull { r ->
+        val edition = plain(r.title) != want
+        if (edition && plain(withoutEdition(r.title)) != want) return@mapNotNull null
+        val theirs = artistKey(r.artist) == key || r.artist.split(',', '&').any { artistKey(it) == key }
+        val alike = r.year == album.year && (r.artist == "Various Artists" || sounds(r.artist) == sounds(album.artist))
+        if (theirs || alike) Triple(!theirs, edition, r.kind != album.kind) to r else null
+    }.minWithOrNull(compareBy({ it.first.first }, { it.first.second }, { it.first.third }))?.second
 }
 
-/** The songs of a release, from the YouTube Music album of that name. Kept in the cache folder. */
-fun albumTracks(cache: File, artist: String, title: String): List<Track> {
+/** The songs of a release, from the YouTube Music album of that name; none when it isn't there. Kept in the cache folder. */
+fun albumTracks(cache: File, album: AlbumPick): List<Track> {
     val file = File(cache, "album-songs.json")
     val saved = runCatching { Library.json.decodeFromString<Map<String, List<Track>>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
-    val key = "${artistKey(artist)}/${title.lowercase()}"
+    val key = "${artistKey(album.artist)}/${album.title.lowercase()}"
     saved[key]?.let { return it }
-    val found = runBlocking(Dispatchers.IO) {
-        runCatching { YouTube.albumSearch("$artist $title", 3) }.getOrDefault(emptyList()).map { (name, by, url) ->
-            async {
-                runCatching {
-                    val tracks = YouTube.playlist(url).second
-                    // a search can turn up a namesake: keep albums that are really this artist's
-                    val theirs = artistKey(by) == artistKey(artist) || tracks.any { artistKey(it.artist) == artistKey(artist) }
-                    val bare = listOf("Album - ", "EP - ", "Single - ").fold(name) { n, p -> n.removePrefix(p) }
-                    if (theirs && tracks.isNotEmpty()) bare to tracks else null
-                }.getOrNull()
-            }
-        }.awaitAll().filterNotNull()
+    val release = closestRelease(Videos.releases("${album.artist} ${album.title}"), album) ?: return emptyList()
+    val tracks = Videos.playlist(release.list).second.map { c ->
+        // some of an artist's songs are under their name and label: "Ice Cube / Cubevision"
+        Track(c.title, if (c.channel.startsWith(album.artist, ignoreCase = true)) album.artist else c.channel, "y:${c.id}", c.length, album = album.title)
     }
-    val tracks = closestAlbum(found, title)?.second?.map { it.copy(album = title) }.orEmpty()
     if (tracks.isNotEmpty()) {
         saved[key] = tracks
         runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(saved)) }

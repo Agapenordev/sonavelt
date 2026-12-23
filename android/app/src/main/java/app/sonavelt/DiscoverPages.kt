@@ -167,7 +167,14 @@ fun AlbumPage(app: AppState, name: String) {
                 if (release != null && name !in app.lib.playlists) IconBtn(Ic.PLUS, null, 44.dp, 22) { app.savePlaylistOf(name, songs) }
             }
         }
-        if (songs.isEmpty() && release != null) item { if ("album" in app.busy) LoadingRows() else EmptyState(app, Ghost.Look, "Couldn't find this one on YouTube Music") }
+        if (songs.isEmpty() && release != null) item {
+            val why = app.albumProblem?.takeIf { it.first == name }?.second
+            when {
+                "album $name" in app.busy -> LoadingRows()
+                why != null -> Trouble(app, why) { app.findAlbumSongs(name) }
+                else -> EmptyState(app, Ghost.Look, "Couldn't find this one on YouTube Music")
+            }
+        }
         trackRows(app, songs, View.Album(name))
     }
 }

@@ -208,8 +208,11 @@ object Videos {
     /** The search on a channel's page. */
     private const val SEARCH_TAB = "EgZzZWFyY2jyBgQKAloA"
 
-    private fun ask(endpoint: String, body: JSONObject): JSONObject = try {
-        YouTube.innertube(endpoint, JSONObject().put("clientName", "WEB").put("clientVersion", "2.20261201.00.00").put("hl", "en"), body)
+    /** YouTube Music's search for albums, EPs and singles only. */
+    private const val MUSIC_ALBUMS = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ=="
+
+    private fun ask(endpoint: String, body: JSONObject, site: String = "www", client: String = "WEB", version: String = "2.20261201.00.00"): JSONObject = try {
+        YouTube.innertube(endpoint, JSONObject().put("clientName", client).put("clientVersion", version).put("hl", "en"), body, site)
     } catch (e: java.io.IOException) { throw java.io.IOException("Couldn't reach YouTube", e) }
 
     fun search(query: String, filter: Filter = Filter()): Found {
@@ -315,6 +318,10 @@ object Videos {
         return listed(ask("browse", JSONObject().put("browseId", "VL$list")))
     }
 
+    /** The releases YouTube Music finds for these words, best first. */
+    fun releases(words: String): List<Release> =
+        under(ask("search", JSONObject().put("query", words).put("params", MUSIC_ALBUMS), "music", "WEB_REMIX", "1.20261201.01.00"), "musicResponsiveListItemRenderer").mapNotNull(::release)
+
     /** A public playlist's name and all its videos, a hundred at a time. */
     fun playlist(id: String): Pair<String, List<Clip>> {
         val gone = java.io.IOException("This playlist is private or gone")
@@ -397,6 +404,18 @@ fun videoId(link: String): String? {
         else -> null
     }
     return id?.split('?', '&', '#', '/')?.first()?.takeIf(::isId)
+}
+
+/** A release YouTube Music knows, and the playlist its songs are in. `kind` is "Album", "EP" or "Single". */
+data class Release(val title: String, val artist: String, val kind: String, val year: String, val list: String)
+
+fun release(row: Any?): Release? {
+    fun column(i: Int) = words(items(row["flexColumns"]).getOrNull(i)["musicResponsiveListItemFlexColumnRenderer"]["text"])
+    val about = column(1).split(" • ")
+    val year = about.last().takeIf { y -> y.length == 4 && y.all { it in '0'..'9' } }
+    val (kind, artist) = (if (year == null) about else about.dropLast(1)).takeIf { it.size == 2 } ?: return null
+    val list = under(row, "playlistId").firstNotNullOfOrNull { l -> (l as? String)?.takeIf { it.startsWith("OLAK5uy_") } } ?: return null
+    return Release(column(0), artist, kind, year.orEmpty(), list)
 }
 
 fun isId(id: String) = id.length == 11 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }

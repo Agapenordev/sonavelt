@@ -267,8 +267,20 @@ impl App {
         let View::Album(name) = &self.view else { return };
         let release = self.album_picks.iter().find(|a| &a.title == name && a.tracks.is_empty());
         if let Some(a) = release.filter(|_| self.songs.is_empty() && !self.busy.contains("album")) {
-            let (artist, title) = (a.artist.clone(), a.title.clone());
-            self.spawn("album", move || Msg::AlbumTracks(title.clone(), sources::album_tracks(&artist, &title)));
+            let album = a.clone();
+            self.spawn("album", move || Msg::AlbumTracks(album.title.clone(), sources::album_tracks(&album)));
+        }
+    }
+
+    /// Asks for the albums of who you play most, when that changed or they're a day old. What's there stays meanwhile.
+    pub(crate) fn find_albums(&mut self) {
+        let artists = self.top_artists(10);
+        let known = self.albums_of.as_ref().is_some_and(|(of, at)| *of == artists && at.elapsed().as_secs() < 86_400);
+        if !artists.is_empty() && !known && !self.busy.contains("albums") {
+            self.spawn("albums", move || {
+                let albums = sources::albums_for(&artists);
+                Msg::Albums(artists, albums)
+            });
         }
     }
 
@@ -337,6 +349,11 @@ impl App {
                 ui.add_space(64.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ghost_rows(ui, 8);
+            } else if let Some(why) = self.album_problem.clone() {
+                if empty::trouble(ui, &why, self.aura.accent, self.lib.settings.motion) {
+                    self.album_problem = None;
+                    self.find_album_songs();
+                }
             } else {
                 self.empty_state(ui, empty::Ghost::Look, "Couldn't find this one on YouTube Music", &[]);
             }

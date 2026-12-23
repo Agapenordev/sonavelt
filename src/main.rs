@@ -187,8 +187,9 @@ enum Msg {
     /// Where the lyrics fall in this upload, by its sound.
     LyricFit(String, Option<align::Fit>),
     ArtistTracks(String, Result<Vec<Track>, String>),
-    Albums(Vec<sources::AlbumPick>),
-    AlbumTracks(String, Vec<Track>),
+    /// Whose they are, and their releases
+    Albums(Vec<String>, Vec<sources::AlbumPick>),
+    AlbumTracks(String, Result<Vec<Track>, String>),
     /// The most loved stations were saved for the first time
     RadioLoved,
     ArtistPhotos(Vec<(String, sources::ArtistPhoto)>),
@@ -498,6 +499,10 @@ struct App {
     songs: Vec<Track>,
     /// Albums for you on the Albums page, by the artists you play most.
     album_picks: Vec<sources::AlbumPick>,
+    /// Who they were asked for, and when
+    albums_of: Option<(Vec<String>, Instant)>,
+    /// Why the songs of the release on screen couldn't be read
+    album_problem: Option<String>,
     tour: Option<tour::Tour>,
     /// Notifications opened since the update notice came
     bell_seen: bool,
@@ -661,6 +666,8 @@ impl App {
             found: vec![],
             songs: vec![],
             album_picks: vec![],
+            albums_of: None,
+            album_problem: None,
             tour: None,
             bell_seen: false,
             whats_new: updater::whats_new(),
@@ -781,6 +788,8 @@ impl App {
         }
         app.warm_home();
         app.load_picks();
+        // so the Albums page opens ready
+        app.find_albums();
         // once a day, every station list and its logos, saved so the Radio page opens ready
         if sources::radio_lists_stale() {
             // on a first run Our picks has only the built-in stations until the most loved list is in
@@ -1323,14 +1332,10 @@ impl App {
             View::Songs => self.songs = self.new_songs(),
             View::Album(name) => {
                 self.songs = self.album_songs(&name);
+                self.album_problem = None;
                 self.find_album_songs();
             }
-            View::Albums if self.album_picks.is_empty() && !self.busy.contains("albums") => {
-                let artists = self.top_artists(10);
-                if !artists.is_empty() {
-                    self.spawn("albums", move || Msg::Albums(sources::albums_for(artists)));
-                }
-            }
+            View::Albums => self.find_albums(),
             View::Artists => {
                 let names = self.artist_names();
                 self.find_artist_photos(names);
@@ -2008,8 +2013,12 @@ impl App {
                         self.load_picks();
                     }
                 }
-                Msg::AlbumTracks(name, tracks) => {
+                Msg::AlbumTracks(name, r) => {
                     self.busy.remove("album");
+                    if self.view == View::Album(name.clone()) {
+                        self.album_problem = r.as_ref().err().cloned();
+                    }
+                    let tracks = r.unwrap_or_default();
                     if let Some(a) = self.album_picks.iter_mut().find(|a| a.title == name) {
                         a.tracks = tracks.clone();
                     }
@@ -2020,9 +2029,19 @@ impl App {
                         self.songs = tracks;
                     }
                 }
-                Msg::Albums(albums) => {
+                Msg::Albums(artists, mut albums) => {
                     self.busy.remove("albums");
-                    self.album_picks = albums;
+                    // the one on screen stays, also when its artist isn't among them anymore
+                    if let View::Album(name) = &self.view
+                        && let Some(open) = self.album_picks.iter().find(|a| &a.title == name)
+                    {
+                        albums.retain(|a| &a.title != name);
+                        albums.push(open.clone());
+                    }
+                    if !albums.is_empty() {
+                        self.album_picks = albums;
+                        self.albums_of = Some((artists, Instant::now()));
+                    }
                     if let View::Album(name) = self.view.clone()
                         && self.songs.is_empty()
                     {

@@ -19,7 +19,6 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
-import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeStreamLinkHandlerFactory
@@ -147,12 +146,6 @@ object YouTube {
         return SearchInfo.getInfo(yt, handler).relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { it.toTrack() }.take(n)
     }
 
-    /** The first `n` albums YouTube Music finds: title, artist and address. */
-    fun albumSearch(q: String, n: Int): List<Triple<String, String, String>> {
-        val handler = yt.searchQHFactory.fromQuery(q, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS), "")
-        return SearchInfo.getInfo(yt, handler).relatedItems.filterIsInstance<PlaylistInfoItem>().take(n).map { Triple(plainText(it.name), it.uploaderName.orEmpty(), it.url) }
-    }
-
     /** YouTube Music's radio for a video: closer to the seed than the plain Mix, which drifts into hits. */
     fun mix(id: String, n: Int): List<Track> = listOf("RDAMVM$id", "RD$id").firstNotNullOfOrNull { list ->
         runCatching { PlaylistInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id&list=$list").relatedItems.mapNotNull { it.toTrack() } }
@@ -180,9 +173,9 @@ object YouTube {
     /** One visitor id for all lookups: with a new one for each song, YouTube soon asks to confirm you're not a bot. */
     @Volatile private var visitor: String? = null
 
-    fun innertube(call: String, client: JSONObject, body: JSONObject = JSONObject()): JSONObject {
+    fun innertube(call: String, client: JSONObject, body: JSONObject = JSONObject(), site: String = "www"): JSONObject {
         body.put("context", JSONObject().put("client", client))
-        val c = open("https://www.youtube.com/youtubei/v1/$call?prettyPrint=false", 8_000, mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA))
+        val c = open("https://$site.youtube.com/youtubei/v1/$call?prettyPrint=false", 8_000, mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA))
         c.doOutput = true
         c.outputStream.use { it.write(body.toString().toByteArray()) }
         // read to the end and left open, so the next song's lookup skips the handshake

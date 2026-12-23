@@ -526,7 +526,9 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
     if !t.is_radio()
         && let Some(url) = t.art.as_deref().filter(|a| a.starts_with("https://"))
     {
-        return get(url).map(real);
+        // Deezer has every size; a card doesn't need the largest
+        let url = if size > THUMB { url.to_owned() } else { url.replace("/1000x1000-", "/500x500-") };
+        return get(&url).map(real);
     }
     match &t.source {
         // not every video has the larger ones

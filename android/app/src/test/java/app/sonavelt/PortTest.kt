@@ -5,6 +5,7 @@ package app.sonavelt
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -370,10 +371,41 @@ class PortTest {
     }
 
     @Test fun anAlbumOpensOnlyWithItsOwnSongs() {
-        fun pick(names: List<String>, t: String) = closestAlbum(names.map { it to emptyList<Track>() }, t)?.first
-        assertEquals("Harlequin", pick(listOf("Harlequin (Deluxe)", "Harlequin"), "Harlequin"))
-        assertEquals("Harlequin (Deluxe)", pick(listOf("Chromatica", "Harlequin (Deluxe)"), "Harlequin"))
-        assertNull(pick(listOf("Chromatica"), "Harlequin"))
+        fun r(title: String, artist: String, year: String = "2001", kind: String = "Album") = Release(title, artist, kind, year, "$title $artist $kind")
+        fun pick(found: List<Release>, artist: String, title: String) = closestRelease(found, AlbumPick(title, artist, year = "2001"))?.list
+        val hits = listOf(r("Greatest Hits", "Ice Cubes"), r("Greatest Hits", "Ice Cube", "2001", "Single"), r("Greatest Hits", "Ice Cube"))
+        assertEquals("Greatest Hits Ice Cube Album", pick(hits, "Ice Cube", "Greatest Hits"))
+        assertNull(pick(hits, "Queen", "Greatest Hits"))
+        assertNull(pick(hits, "Ice Cube", "Death Certificate"))
+        val same = listOf(r("Harlequin (Deluxe)", "Lady Gaga"), r("Harlequin", "Lady Gaga & Someone"))
+        assertEquals("Harlequin Lady Gaga & Someone Album", pick(same, "Lady Gaga", "Harlequin"))
+        assertEquals("Harlequin (Deluxe) Lady Gaga Album", pick(same.take(1), "Lady Gaga", "Harlequin"))
+        val world = listOf(r("World", "Fairouz"), r("Maverick", "Various Artists"), r("Old", "Various Artists", "1986"))
+        assertNotNull(pick(world, "Fairuz", "World"))
+        assertNotNull(pick(world, "Hans Zimmer", "Maverick"))
+        assertNull(pick(world, "Hans Zimmer", "Old"))
+    }
+
+    @Test fun releasesSayWhoseTheyAre() {
+        fun read(about: String): Triple<String, String, String>? {
+            fun text(t: String) = JSONObject().put("musicResponsiveListItemFlexColumnRenderer", JSONObject("""{"text":{"runs":[{"text":"$t"}]}}"""))
+            val row = JSONObject("""{"menu":{"playlistId":"OLAK5uy_a"}}""").put("flexColumns", org.json.JSONArray(listOf(text("Greatest Hits"), text(about))))
+            return release(row)?.let { Triple(it.kind, it.artist, it.year) }
+        }
+        assertEquals(Triple("Album", "Ice Cube", "2001"), read("Album • Ice Cube • 2001"))
+        assertEquals(Triple("EP", "Air", ""), read("EP • Air"))
+        assertNull(read("Artist"))
+    }
+
+    // SONAVELT_LIVE=1 ./gradlew testDebugUnitTest --tests '*PortTest*'
+    @Test fun albumsLive() {
+        org.junit.Assume.assumeTrue("asks Deezer and YouTube Music", System.getenv("SONAVELT_LIVE") == "1")
+        val cache = java.nio.file.Files.createTempDirectory("albums").toFile()
+        val listed = albumsFor(cache, listOf("Lady Gaga"))
+        assertTrue(listed.size > 5)
+        assertEquals(listed.map { it.title }, albumsFor(cache, listOf("Lady Gaga")).map { it.title })
+        val songs = albumTracks(cache, AlbumPick("Greatest Hits", "Ice Cube", year = "2001"))
+        assertTrue(songs.size >= 15 && songs[0].artist == "Ice Cube")
     }
 
     @Test fun newSongsTakeTurnsAndSkipWhatYouHave() {
