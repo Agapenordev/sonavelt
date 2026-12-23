@@ -5,8 +5,9 @@
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 pub const NEEDED: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
 
@@ -104,17 +105,29 @@ fn expected_hash(list: &str, file: &str) -> Option<String> {
     on_line.unwrap_or(list).split(|c: char| !c.is_ascii_hexdigit()).find(|w| hex(w)).map(str::to_lowercase)
 }
 
+/// Deletes a scratch file when it goes out of scope, so an install that fails part way leaves nothing behind.
+struct Leftover(PathBuf);
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Download, check and unpack one tool into Sonavelt's folder. `progress` goes from 0 to 1000.
 pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
     let (url, sums, pack) = source(name).ok_or(format!("No download of {name} for this computer"))?;
     let file = url.rsplit('/').next().unwrap_or(url);
-    let get = |u: &str| ureq::get(u).set("User-Agent", "sonavelt").call().map_err(|e| format!("Couldn't download {name}: {e}"));
+    let get = |u: &str| {
+        ureq::get(u).set("User-Agent", "sonavelt").timeout_read(crate::updater::STALL).call().map_err(|e| format!("Couldn't download {name}: {e}"))
+    };
     let list = get(sums)?.into_string().map_err(|e| e.to_string())?;
     let want = expected_hash(&list, file).ok_or(format!("No checksum published for {file}"))?;
 
     let dir = bin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let part = dir.join(format!("{file}.part"));
+    let _part = Leftover(part.clone());
     let resp = get(url)?;
     let total: u64 = resp.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
     let (mut body, mut out) = (resp.into_reader(), std::fs::File::create(&part).map_err(|e| e.to_string())?);
@@ -131,21 +144,26 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
             progress.store(permille as u32, Relaxed);
         }
     }
-    drop(out);
+    if total > 0 && done != total {
+        return Err(format!("The {name} download stopped early, so it wasn't installed"));
+    }
     if hash.hex() != want {
-        let _ = std::fs::remove_file(&part);
         return Err(format!("The {name} download didn't match its published checksum, so it wasn't installed"));
     }
+    out.sync_all().map_err(|e| e.to_string())?;
+    drop(out);
 
     let target = dir.join(exe(name));
     let unpacked = match pack {
         // runnable before it takes the old one's place, which a song may be starting with right now
-        Pack::Bare if target.exists() => runnable(&part).and_then(|_| crate::updater::replace(&part, &target)),
-        Pack::Bare => std::fs::rename(&part, &target).map_err(|e| e.to_string()),
-        Pack::Zip(inside) => {
-            let bytes = unzip_one(&part, inside)?;
-            std::fs::write(&target, bytes).map_err(|e| e.to_string())
-        }
+        Pack::Bare => runnable(&part).and_then(|_| starts(&part, name)).and_then(|_| place(&part, &target)),
+        // unpacked whole into a scratch file first, so a failure part way never leaves a cut-off program at the path
+        Pack::Zip(inside) => unzip_one(&part, inside).and_then(|bytes| {
+            let new = dir.join(format!("{name}.new"));
+            let _new = Leftover(new.clone());
+            crate::updater::write_synced(&new, &bytes).map_err(|e| e.to_string())?;
+            place(&new, &target)
+        }),
         Pack::TarXz(inside) => {
             let tmp = dir.join(format!("{name}-unpack"));
             let _ = std::fs::remove_dir_all(&tmp);
@@ -160,11 +178,46 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
             moved
         }
     };
-    let _ = std::fs::remove_file(&part);
     unpacked?;
     runnable(&target)?;
     progress.store(1000, Relaxed);
     Ok(())
+}
+
+/// Move a finished download to `target`, replacing an old copy the way the app replaces itself.
+fn place(from: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() { crate::updater::replace(from, target) } else { std::fs::rename(from, target).map_err(|e| e.to_string()) }
+}
+
+/// A downloaded program has to start before it replaces anything, or a build that won't run becomes the
+/// copy every lookup uses.
+fn starts(part: &Path, name: &str) -> Result<(), String> {
+    if runs_within(part, &["--version"], PROBE) { Ok(()) } else { Err(format!("The downloaded {name} doesn't start, so it wasn't installed")) }
+}
+
+/// Whether `program` exits successfully within `limit`. A program that hangs is killed and counts as not running.
+/// Not `sources::tool`: that starts the installed copy, and this is the download.
+fn runs_within(program: &Path, args: &[&str], limit: Duration) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = cmd.spawn() else { return false; };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
@@ -178,19 +231,34 @@ fn runnable(file: &Path) -> Result<(), String> {
 }
 
 const REFRESH: Duration = Duration::from_secs(24 * 3600);
+/// Longest a yt-dlp may take to print its version before it counts as broken.
+const PROBE: Duration = Duration::from_secs(20);
+/// Set while a refresh runs, so a stalled one isn't joined by the next hourly tick writing the same file.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
 /// YouTube changes and an old yt-dlp stops working, so the copy Sonavelt downloaded is replaced when a
 /// newer one is out. One installed any other way is left to its package manager. True when it changed.
 pub fn refresh_ytdlp() -> Result<bool, String> {
+    if REFRESHING.swap(true, Relaxed) {
+        return Ok(false);
+    }
+    let result = refresh_ytdlp_now();
+    REFRESHING.store(false, Relaxed);
+    result
+}
+
+fn refresh_ytdlp_now() -> Result<bool, String> {
     let (ours, checked) = (bin_dir().join(exe("yt-dlp")), bin_dir().join("yt-dlp.checked"));
     let age = std::fs::metadata(&checked).and_then(|m| m.modified()).ok().map(|t| t.elapsed().unwrap_or(REFRESH));
     if !ours.is_file() || age.is_some_and(|a| a < REFRESH) {
         return Ok(false);
     }
     let (url, sums, _) = source("yt-dlp").ok_or("No download of yt-dlp for this computer")?;
-    let list = ureq::get(sums).set("User-Agent", "sonavelt").call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
+    let resp = ureq::get(sums).set("User-Agent", "sonavelt").timeout_read(crate::updater::STALL).call().map_err(|e| e.to_string())?;
+    let list = resp.into_string().map_err(|e| e.to_string())?;
     let newest = expected_hash(&list, url.rsplit('/').next().unwrap_or(url)).ok_or("No checksum published for yt-dlp")?;
-    let old = file_hash(&ours).map_err(|e| e.to_string())? != newest;
+    // a copy that won't start is replaced even when its hash is the newest one, which the hash alone can't show
+    let old = file_hash(&ours).map_err(|e| e.to_string())? != newest || !runs_within(&ours, &["--version"], PROBE);
     if old {
         install("yt-dlp", &AtomicU32::new(0))?;
     }
@@ -483,5 +551,16 @@ mod tests {
         assert_eq!(unzip_one(&path, "deno.exe").unwrap(), b"deno");
         assert!(unzip_one(&path, "/bin/ffprobe.exe").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_or_fails_does_not_pass_the_probe() {
+        assert!(runs_within(Path::new("/bin/true"), &[], Duration::from_secs(5)));
+        assert!(!runs_within(Path::new("/bin/false"), &[], Duration::from_secs(5)));
+        assert!(!runs_within(Path::new("/no/such/program"), &[], Duration::from_secs(5)));
+        let started = Instant::now();
+        assert!(!runs_within(Path::new("/bin/sleep"), &["30"], Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(10), "a hung program is killed at the limit");
     }
 }
