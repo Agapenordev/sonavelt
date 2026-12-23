@@ -370,7 +370,9 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
         }
         return None;
     };
-    let img = crop_letterbox(image::load_from_memory(&bytes).ok()?);
+    let img = image::load_from_memory(&bytes).ok()?;
+    // a channel's dark banner or face has no bars
+    let img = if matches!(&t.source, Source::YouTube(id) if id.starts_with("channel:")) { img } else { crop_letterbox(img) };
     let img = if img.width().max(img.height()) > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img }.to_rgba8();
     if t.is_radio() && fit_logo(&img).is_none() {
         let _ = std::fs::create_dir_all(&dir);

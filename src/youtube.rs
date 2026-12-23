@@ -539,7 +539,7 @@ fn from_lockup(v: &Value) -> Option<Clip> {
 fn parse_page(answer: &Value, id: &str) -> Option<Page> {
     let main = under(answer, "videoPrimaryInfoRenderer").into_iter().next()?;
     let side = under(answer, "videoSecondaryInfoRenderer").into_iter().next()?;
-    let owner = &side["owner"]["videoOwnerRenderer"];
+    let owner = maker(&side["owner"]["videoOwnerRenderer"]);
     let likes = under(main, "likeButtonViewModel").iter().flat_map(|b| under(b, "title")).filter_map(Value::as_str).next().unwrap_or_default();
     let (description, links) = described(&side["attributedDescription"], id);
     let related = &answer["contents"]["twoColumnWatchNextResults"]["secondaryResults"];
@@ -556,16 +556,28 @@ fn parse_page(answer: &Value, id: &str) -> Option<Page> {
         date: words(&main["dateText"]),
         // "Like" stands there when the count is hidden
         likes: if likes.starts_with(|c: char| c.is_ascii_digit()) { likes.to_owned() } else { String::new() },
-        channel: words(&owner["title"]),
-        channel_id: channel_id(owner),
-        avatar: picture(&owner["thumbnail"]["thumbnails"]),
-        subscribers: words(&owner["subscriberCountText"]),
+        channel: owner.name,
+        channel_id: owner.id,
+        avatar: owner.avatar,
+        subscribers: owner.subscribers,
         description,
         links,
         related: unique(under(related, "lockupViewModel").into_iter().filter_map(from_lockup).filter(|c| c.id != id)),
         chapters: { chapters }.find(|c| c.len() > 1).unwrap_or_default(),
         comments,
     })
+}
+
+/// Whose a video is; the first of them when several channels made it together.
+fn maker(v: &Value) -> Channel {
+    let channel = |name: &Value, avatar: &Value, subscribers| Channel { id: channel_id(v), name: words(name), avatar: picture(avatar), subscribers, ..Default::default() };
+    let Some(first) = under(v, "listItemViewModel").into_iter().next() else {
+        return channel(&v["title"], &v["thumbnail"]["thumbnails"], words(&v["subscriberCountText"]));
+    };
+    // "@name • 12M subscribers", with marks for the direction of the text around each
+    let subtitle = words(&first["subtitle"]).replace(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}'), "");
+    let subscribers = subtitle.split('•').map(str::trim).find(|p| p.contains(" subscriber")).unwrap_or_default().to_owned();
+    channel(&first["title"], &first["leadingAccessory"]["avatarViewModel"]["image"]["sources"], subscribers)
 }
 
 /// The description and its links. YouTube counts their places in UTF-16 units; here they're characters.
@@ -675,6 +687,18 @@ mod tests {
         }));
         let c = clip.unwrap();
         assert_eq!((c.channel.as_str(), c.views.as_str(), c.age.as_str(), c.length), ("Someone", "3.7M views", "4 years ago", 301.0));
+    }
+
+    #[test]
+    fn a_video_by_several_channels_is_the_first_one_s() {
+        let one = |id: &str, name: &str| {
+            json!({ "listItemViewModel": { "title": { "content": name, "commandRuns": [{ "onTap": { "browseEndpoint": { "browseId": id } } }] },
+            "subtitle": { "content": "\u{200e}\u{2068}@one\u{2069} \u{2022} \u{2068}12M subscribers\u{2069}" },
+            "leadingAccessory": { "avatarViewModel": { "image": { "sources": [{ "url": "https://a.example/p.jpg" }] } } } } })
+        };
+        let c = maker(&json!({ "navigationEndpoint": { "listItems": [one("UCaaaaaaaaaaaaaaaaaaaaaa", "One"), one("UCbbbbbbbbbbbbbbbbbbbbbb", "Two")] } }));
+        assert_eq!((c.id.as_str(), c.name.as_str(), c.subscribers.as_str()), ("UCaaaaaaaaaaaaaaaaaaaaaa", "One", "12M subscribers"));
+        assert_eq!(c.avatar.as_deref(), Some("https://a.example/p.jpg"));
     }
 
     #[test]

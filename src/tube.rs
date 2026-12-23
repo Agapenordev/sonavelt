@@ -499,7 +499,11 @@ impl App {
             return;
         }
         if let Some(c) = self.lib.watched.iter_mut().find(|c| c.id == w.clip.id && (c.stopped - at).abs() > 1.0) {
-            (c.stopped, c.length) = (at, length);
+            c.stopped = at;
+            // the sound's length is a little off the one lists show
+            if c.length <= 0.0 {
+                c.length = length;
+            }
             self.lib.save();
         }
     }
