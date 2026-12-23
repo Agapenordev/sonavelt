@@ -171,7 +171,7 @@ fun HomePage(app: AppState) {
         if (mixesAt == shelves.size) item { MixShelf(app) }
         if (home.shelves.isEmpty() && "home" in app.busy) item { Loading() }
         if (home.shelves.isEmpty() && "home" !in app.busy && lib.recent.isEmpty()) item {
-            EmptyState(app, Ghost.Records, "Nothing here yet", "Play a few songs and this page fills with picks made from them", listOf(Go.Search, Go.Radio))
+            EmptyState(app, Ghost.Records, "Nothing here yet", "Play a few songs first", listOf(Go.Search, Go.Radio))
         }
     }
 }
@@ -476,7 +476,7 @@ fun LocalPage(app: AppState) {
         }
         if (granted) {
             if (app.local.isEmpty() && "local" in app.busy) item { LoadingRows() }
-            if (app.local.isEmpty() && "local" !in app.busy) item { EmptyState(app, Ghost.Covers(Ic.FOLDER_SIMPLE), "No music on this phone yet", "Songs you copy to the phone show up here", listOf(Go.Search)) }
+            if (app.local.isEmpty() && "local" !in app.busy) item { EmptyState(app, Ghost.Covers(Ic.FOLDER_SIMPLE), "No music on this phone yet", "Songs you copy to the phone land here", listOf(Go.Search)) }
             trackRows(app, app.local, View.Local)
         }
     }
@@ -499,7 +499,7 @@ fun ListPage(app: AppState, view: View) {
         }
         View.Recent -> Page {
             item { Header("Recently played") }
-            if (lib.recent.isEmpty()) item { EmptyState(app, Ghost.Records, "Nothing played yet", "Every song you play lands here, ready to pick up again", listOf(Go.Search, Go.Radio)) }
+            if (lib.recent.isEmpty()) item { EmptyState(app, Ghost.Records, "Nothing played yet", "What you play lands here", listOf(Go.Search, Go.Radio)) }
             trackRows(app, lib.recent.toList(), view, removable = true)
         }
         View.Queue -> Page {
@@ -515,7 +515,7 @@ fun ListPage(app: AppState, view: View) {
                     Pill("Clear upcoming", white(26), TEXT) { app.player.removeMediaItems(app.qpos + 1, app.player.mediaItemCount) }
                 }
             }
-            if (app.queue.isEmpty()) item { EmptyState(app, Ghost.Records, "The queue is empty", "Play a song or a playlist and what comes next shows up here", listOf(Go.Search)) }
+            if (app.queue.isEmpty()) item { EmptyState(app, Ghost.Records, "The queue is empty", "What comes next shows up here", listOf(Go.Search)) }
             queueRows(app)
         }
         else -> {}
@@ -601,7 +601,7 @@ private fun SettingRow(title: String, desc: String, below: Boolean = false, cont
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = if (below) 0.dp else 12.dp)) {
                 T(title, 16, TEXT)
-                T(desc, 13, TEXT2, lines = 4, modifier = Modifier.padding(top = 2.dp))
+                if (desc.isNotEmpty()) T(desc, 13, TEXT2, lines = 4, modifier = Modifier.padding(top = 2.dp))
             }
             if (!below) control()
         }
@@ -658,49 +658,49 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 }
                 Category.Appearance -> {
                     Panel(null) {
-                        SettingRow("Background", "What fills the screen behind everything", below = true) {
+                        SettingRow("Background", "", below = true) {
                             Segmented(s.background, listOf(Background.Aura to "Aura", Background.BlurredCover to "Blurred cover", Background.Solid to "Solid")) { v -> set { it.copy(background = v) } }
                         }
-                        SettingRow("Colors", "Follow each song's artwork, or keep one mood", below = true) {
+                        SettingRow("Colors", "", below = true) {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Palette.entries.forEach { p ->
                                     Swatch(p.name, if (p == Palette.Artwork) app.accent else palette(p).second, s.palette == p) { set { it.copy(palette = p) } }
                                 }
                             }
                         }
-                        SettingRow("Brightness", "How strongly the background glows", below = true) {
+                        SettingRow("Brightness", "", below = true) {
                             Slider((s.brightness - 0.2f) / 0.8f, app.accent, live = true) { v -> set { it.copy(brightness = 0.2f + v * 0.8f) } }
                         }
                     }
                     Panel("Movement and size") {
-                        SettingRow("Moving background", "Let the colors drift slowly") { Toggle(s.motion) { set { it.copy(motion = !it.motion) } } }
-                        SettingRow("React to the beat", "Background and cover pulse with the music") { Toggle(s.beat) { set { it.copy(beat = !it.beat) } } }
-                        SettingRow("Interface size", "Scale everything up or down", below = true) {
+                        SettingRow("Moving background", "") { Toggle(s.motion) { set { it.copy(motion = !it.motion) } } }
+                        SettingRow("React to the beat", "") { Toggle(s.beat) { set { it.copy(beat = !it.beat) } } }
+                        SettingRow("Interface size", "", below = true) {
                             Segmented(s.uiScale, listOf(0.9f to "90%", 1f to "100%", 1.1f to "110%", 1.25f to "125%")) { v -> set { it.copy(uiScale = v) } }
                         }
                     }
                 }
                 Category.Music -> {
                     Panel("Sound") {
-                        SettingRow("Even out loudness", "Loud and quiet songs play at a similar level") { Toggle(s.level) { set { it.copy(level = !it.level) } } }
-                        SettingRow("Equalizer", "Shape the sound", below = true) {
+                        SettingRow("Even out loudness", "") { Toggle(s.level) { set { it.copy(level = !it.level) } } }
+                        SettingRow("Equalizer", "", below = true) {
                             Segmented(s.eq, listOf(Eq.Off to "Off", Eq.Bass to "Bass", Eq.Vocal to "Vocal", Eq.Bright to "Bright")) { v -> set { it.copy(eq = v) } }
                         }
                     }
                     Panel("Listening") {
-                        SettingRow("Keep playing", "When the queue ends, similar songs follow") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
-                        SettingRow("Private session", "Nothing you play is remembered until you turn it off") { Toggle(app.private) { app.togglePrivate() } }
-                        SettingRow("Skip parts without music", "Intros, skits and outros in music videos, as marked on SponsorBlock") {
+                        SettingRow("Keep playing", "Similar songs follow the queue") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
+                        SettingRow("Private session", "Nothing is remembered while it's on") { Toggle(app.private) { app.togglePrivate() } }
+                        SettingRow("Skip parts without music", "Intros and outros of music videos, from SponsorBlock") {
                             Toggle(s.skipOfftopic) { set { it.copy(skipOfftopic = !it.skipOfftopic) } }
                         }
-                        SettingRow("Playback speed", "For songs, with the pitch kept. Stations always play live", below = true) { SpeedPicker(app) }
+                        SettingRow("Playback speed", "", below = true) { SpeedPicker(app) }
                     }
                     Panel("Recommendations") {
                         val fb = app.lib.feedback
                         SettingRow("What you've hidden", "${count(fb.hidden.size, "song")} and ${count(fb.hiddenArtists.size, "artist")} hidden from Home, ${count(fb.unliked.size, "song")} un-hearted" + if (fb.hiddenVideos.isEmpty() && fb.hiddenChannels.isEmpty()) "" else ". On YouTube, ${count(fb.hiddenVideos.size, "video")} and ${count(fb.hiddenChannels.size, "channel")}") {
                             Pill("Reset", white(26), TEXT) { app.resetFeedback() }
                         }
-                        SettingRow("Blocked genres", "Never recommended, and hidden from radio lists", below = true) {
+                        SettingRow("Blocked genres", "", below = true) {
                             Column {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     fb.hiddenGenres.forEach { g -> Chip(genreName(g), false, Ic.X) { app.setGenres(fb.hiddenGenres - g) } }
@@ -716,26 +716,26 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 }
                 Category.YouTube -> {
                     Panel("Import from YouTube") {
-                        SettingRow("Everything", "All of what's below, from one file") { Pill("Import", white(26), TEXT) { app.openBring() } }
+                        SettingRow("Everything", "") { Pill("Import", white(26), TEXT) { app.openBring() } }
                         val lib = app.lib
                         for ((_, name, n) in parts(lib.channels.size, lib.videoLists.size, lib.watchLater.size, lib.liked.size, lib.watched.size)) {
                             val what = when (name) { "Subscriptions" -> "channel"; "Playlists" -> "playlist"; else -> "video" }
-                            SettingRow(name, if (n == 0) "None yet" else "${count(n, what)} here") { Pill("Import", white(26), TEXT) { app.openBring(name) } }
+                            SettingRow(name, if (n == 0) "" else count(n, what)) { Pill("Import", white(26), TEXT) { app.openBring(name) } }
                         }
                     }
                     Panel("Watching") {
-                        SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com, which sees the videos you open") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
+                        SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
                     }
                 }
                 Category.General -> {
                     val u = app.update
                     Panel(null) {
-                        SettingRow("Your files", "Songs stored on this phone") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
+                        SettingRow("Your files", "") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
                         SettingRow(
                             "Sonavelt $VERSION",
                             when (u) {
-                                Update.Idle -> "Updates come from the project's GitHub releases"
-                                Update.Checking -> "Checking GitHub for a new release"
+                                Update.Idle -> ""
+                                Update.Checking -> "Checking for a new version"
                                 Update.UpToDate -> "You're on the latest version"
                                 is Update.Available -> "${u.release.version} is out"
                                 is Update.Installing -> "Downloading ${u.version}"
@@ -748,11 +748,11 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                                 else -> Pill("Check", white(26), TEXT) { app.checkUpdate(quiet = false) }
                             }
                         }
-                        SettingRow("What's new", "What changed in the version you're on") { Pill("Show", white(26), TEXT) { app.openNotices() } }
-                        SettingRow("YouTube downloads", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB of songs saved for instant replay") {
+                        SettingRow("What's new", "") { Pill("Show", white(26), TEXT) { app.openNotices() } }
+                        SettingRow("YouTube downloads", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB") {
                             Pill("Clear", white(26), TEXT) { app.clearCache() }
                         }
-                        SettingRow("Tour", "A short look around the app, as on the first day") { Pill("Start", white(26), TEXT) { app.startTour() } }
+                        SettingRow("Tour", "") { Pill("Start", white(26), TEXT) { app.startTour() } }
                     }
                 }
             }
@@ -761,7 +761,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
     }
 }
 
-private const val SYNC_ABOUT = "Keep your profile, liked songs, playlists and history the same on all your devices. Encrypted, no account"
+private const val SYNC_ABOUT = "The same library on all your devices. Encrypted, no account"
 
 /** Your picture and name, at the top of Settings > Profile. */
 @Composable

@@ -421,12 +421,14 @@ class SyncTest {
         assertEquals("what this device knows stays", listOf("5 views", 100.3), listOf(a.watched[0].views, a.watched[0].stopped))
         assertEquals(listOf("v3", "v1", a.disliked, a.feedback.hiddenChannels), listOf(b.watchLater[0].id, b.liked[0].id, b.disliked, b.feedback.hiddenChannels))
         // going on with it on the other device moves the place, and the video to the top
-        b.watched[1] = b.watched[1].copy(stopped = 50.0)
+        b.watched[1] = b.watched[1].copy(stopped = 50.0, seen = 7, short = true)
         b.watched[0] = b.watched[0].copy(stopped = 300.0)
         b.channels.removeAll { it.id == "c1" }
         relay = through(b, sb, relay, 40)
         relay = through(a, sa, relay, 50)
         assertEquals(listOf(300.0, 50.0), a.watched.map { it.stopped })
+        assertTrue("when, and that it's a Short, come along", a.watched.any { it.seen == 7L && it.short && it.views.isNotEmpty() })
+        assertFalse("left out when there's nothing to say", "\"seen\":0" in relay.getValue("watched") || "\"short\":false" in relay.getValue("watched"))
         assertEquals(ids(b), ids(a))
         a.watched.clear()
         relay = through(a, sa, relay, 60)

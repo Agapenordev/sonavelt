@@ -366,7 +366,7 @@ private fun ModeButton(app: AppState) {
             .semantics { contentDescription = if (app.onVideos) "Switch to Music" else "Switch to YouTube" },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.graphicsLayer { val k = kotlin.math.abs(2 * t.value - 1); scaleX = k; scaleY = k }) { FillIcon(if (music) Ic.MUSIC_NOTES else Ic.YOUTUBE_LOGO, 20, if (music) TEXT else VIDEO_RED) }
+        Box(Modifier.graphicsLayer { val k = kotlin.math.abs(2 * t.value - 1); scaleX = k; scaleY = k }) { FillIcon(if (music) Ic.MUSIC_NOTES else Ic.YOUTUBE_LOGO, if (music) 18 else 21, if (music) TEXT else VIDEO_RED) }
     }
 }
 

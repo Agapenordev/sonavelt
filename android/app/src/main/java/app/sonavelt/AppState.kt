@@ -301,6 +301,8 @@ class AppState(val ctx: Context) {
     var namingList by mutableStateOf<String?>(null)
     /** The playlist that's playing is shown as a list */
     var lineOpen by mutableStateOf(false)
+    /** The search filters are open. */
+    var filtering by mutableStateOf(false)
     /** Import from YouTube is open, with what was found in the chosen file or what was wrong with it. */
     var bringing by mutableStateOf(false)
     var bringOnly: String? = null; private set
@@ -439,9 +441,8 @@ class AppState(val ctx: Context) {
 
     /** The next video of a playlist plays: the page of the one before, open or not, is that one's now. */
     fun watching(c: Clip) {
-        fun at(v: View) = if (v is View.Watch) View.Watch(c) else v
-        aside = aside.map(::at)
-        stack.replaceAll(::at)
+        aside.indexOfLast { it is View.Watch }.let { at -> aside = aside.mapIndexed { i, v -> if (i == at) View.Watch(c) else v } }
+        stack.indexOfLast { it is View.Watch }.let { if (it >= 0) stack[it] = View.Watch(c) }
     }
 
     /** Started last, and so the one you hear: the other one pauses. */
@@ -462,6 +463,12 @@ class AppState(val ctx: Context) {
         pageDir = (tabs.indexOf(v) - tabs.indexOf(stack.first())).coerceIn(-1, 1).takeIf { it != 0 } ?: -1
         stack.clear(); stack.add(v)
         entered()
+    }
+
+    /** From a video to the page it was found on, past the videos before it. */
+    fun down() {
+        while (stack.size > 2 && stack[stack.lastIndex - 1] is View.Watch) stack.removeAt(stack.lastIndex - 1)
+        back()
     }
 
     fun back(): Boolean {
@@ -672,17 +679,18 @@ class AppState(val ctx: Context) {
     fun forgetVideoSearches(q: String?) { if (q == null) raw.videoSearches.clear() else raw.videoSearches.remove(q); changed() }
 
     fun watchedVideo(c: Clip) {
-        if (private) return
+        if (private || raw.settings.pauseHistory) return
         val old = raw.watched.firstOrNull { it.id == c.id }
         raw.watched.remove(old)
-        raw.watched.add(0, c.copy(stopped = old?.stopped ?: 0.0))
+        // a trace of it being opened, also when it's left at once
+        raw.watched.add(0, c.copy(stopped = maxOf(old?.stopped ?: 0.0, 0.1), seen = unixNow()))
         while (raw.watched.size > WATCHED) raw.watched.removeAt(raw.watched.lastIndex)
         changed()
     }
 
     /** Where a video in the history was left. True when that's news. */
     fun stoppedAt(id: String, at: Double, length: Double): Boolean {
-        if (private) return false
+        if (private || raw.settings.pauseHistory) return false
         val i = raw.watched.indexOfFirst { it.id == id && kotlin.math.abs(it.stopped - at) > 1 }
         if (i < 0) return false
         // the player's length is a little off the one lists show
@@ -774,12 +782,13 @@ class AppState(val ctx: Context) {
         replace(View.VideoList(own))
     }
 
-    /** The names of videos that came as ids alone. */
+    /** What's now known of videos that came as ids alone, or without a length. */
     fun nameClips(found: Map<String, Clip>) {
         fun named(c: Clip) = if (c.title.isEmpty()) found[c.id]?.copy(stopped = c.stopped) ?: c else c
         raw.watchLater.replaceAll(::named)
         raw.liked.replaceAll(::named)
         raw.videoLists.replaceAll { it.copy(clips = it.clips.map(::named)) }
+        raw.watched.replaceAll { c -> found[c.id]?.takeIf { c.length <= 0 }?.copy(stopped = c.stopped, seen = c.seen) ?: c }
         changed()
     }
 

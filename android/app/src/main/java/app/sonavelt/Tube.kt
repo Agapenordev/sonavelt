@@ -148,7 +148,7 @@ class Parts(private val http: DataSource) : DataSource by http {
 sealed interface Listing {
     data object Feed : Listing
     data class Topic(val name: String) : Listing
-    data class Search(val words: String) : Listing
+    data class Search(val words: String, val filter: Filter = Filter()) : Listing
     /** A channel's videos, in the order at this place among `ChannelPage.orders` */
     data class Of(val channel: String, val order: Int) : Listing
 }
@@ -159,11 +159,21 @@ class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val pr
 /** Whether a video may be offered to you. */
 fun wanted(lib: Library, c: Clip) = c.id !in lib.feedback.hiddenVideos && c.channelId !in lib.feedback.hiddenChannels && c.id !in lib.disliked
 
+/** Whether a watched video says what you like: not a Short, which you're shown and don't choose, nor one you left at once.
+ *  One without a length may be a Short: it doesn't count until that's known. */
+private fun telling(c: Clip) = c.length > 0 && !c.isShort && !(c.stopped > 0 && c.stopped < 30 && c.stopped < c.length * 0.1)
+
+/** The new videos of your channels for the start of the feed: the newest, those of channels you watch most sooner. */
+fun newsFor(new: List<Clip>, close: Map<String, Double>, now: Long): List<Clip> {
+    fun days(c: Clip) = maxOf(now - c.published, 0) / 86400.0
+    return new.filter { !it.isShort && days(it) < 60 }.sortedBy { (days(it) + 1) / (0.2 + (close[it.channelId] ?: 0.0)) }.take(16)
+}
+
 /** How much of each channel you watch, up to 1; one you subscribed to starts higher. */
 fun closeness(lib: Library): Map<String, Double> {
     val close = HashMap<String, Double>()
     fun add(id: String, much: Double) { if (id.isNotEmpty()) close[id] = minOf((close[id] ?: 0.0) + much, 1.0) }
-    (lib.watched.take(300) + lib.liked).forEach { add(it.channelId, 0.15) }
+    (lib.watched.filter(::telling).take(300) + lib.liked).forEach { add(it.channelId, 0.15) }
     lib.channels.forEach { add(it.id, 0.4) }
     return close
 }
@@ -171,8 +181,9 @@ fun closeness(lib: Library): Map<String, Double> {
 /** The videos to look around for the feed, those in `from` left out: the one you watched last, others from lately and from
  *  long ago, one you liked or kept for later and new ones of your channels, a different few each time. */
 fun seeds(lib: Library, new: List<Clip>, from: Set<String>): List<String> {
-    val last = lib.watched.firstOrNull()?.id
-    val lists = listOf(lib.watched.take(15), lib.watched.drop(15), (lib.liked + lib.watchLater).take(100), new)
+    val watched = lib.watched.filter(::telling)
+    val last = watched.firstOrNull()?.id
+    val lists = listOf(watched.take(15), watched.drop(15), (lib.liked + lib.watchLater).filter { !it.isShort }.take(100), new)
         .map { l -> l.map { it.id }.filter { it !in from && it !in lib.disliked }.shuffled().sortedBy { it != last }.toMutableList() }
     val out = LinkedHashSet<String>()
     while (out.size < 5 && lists.any { it.isNotEmpty() }) for (i in listOf(0, 0, 1, 2, 3)) if (out.size < 5) lists[i].removeFirstOrNull()?.let(out::add)
@@ -190,6 +201,8 @@ class Tube(private val app: AppState) {
     // ---------- finding ----------
 
     var query by mutableStateOf("")
+    /** What the search is narrowed to. */
+    var filter by mutableStateOf(Filter()); private set
     /** The topic picked on the home page; null for the feed. */
     var topic by mutableStateOf<String?>(null)
     val lists = mutableStateMapOf<Listing, Held>()
@@ -205,7 +218,13 @@ class Tube(private val app: AppState) {
         playlistId(text)?.let { query = ""; return app.go(View.LinkedList(it)) }
         videoId(text)?.let { query = ""; return open(Clip(it)) }
         app.searchedVideos(text)
+        filter = Filter()
         find(Listing.Search(text))
+    }
+
+    fun narrow(f: Filter) {
+        filter = f
+        Listing.Search(query.trim(), f).let { if (it !in lists) find(it) }
     }
 
     /** Channel pages by id, and the order each one's videos are in. */
@@ -238,8 +257,8 @@ class Tube(private val app: AppState) {
                 // when all of yours were used, on from some of its own
                 seeds = seeds(lib, fresh, from).ifEmpty { there.map { it.id }.filter { it !in from }.filterIndexed { i, _ -> i % 4 == 0 }.take(5) }
                 val known = (there + lib.watched).mapTo(HashSet()) { it.id }
-                own = fresh.filter { it.id !in known && wanted(lib, it) }.take(12)
                 close = closeness(lib)
+                own = newsFor(fresh.filter { it.id !in known && wanted(lib, it) }, close, unixNow())
                 from += seeds
             }
             var got: ChannelPage? = null
@@ -251,15 +270,16 @@ class Tube(private val app: AppState) {
                         page != null && list.order > 0 -> Videos.channelMore(page.orders[list.order].second, page.channel)
                         else -> Videos.channel(list.channel).also { got = it }.found
                     }
-                    else -> if (further) Videos.searchMore(next!!) else if (list is Listing.Topic) Videos.topic(list.name) else Videos.search((list as Listing.Search).words)
+                    else -> if (further) Videos.searchMore(next!!, (list as? Listing.Search)?.filter ?: Filter()) else if (list is Listing.Topic) Videos.topic(list.name) else (list as Listing.Search).let { Videos.search(it.words, it.filter) }
                 }
             }
             asked.remove(list)
             got?.let { pages[it.channel.id] = it; named(listOf(it.channel)) }
             val had = lists[list]
             val f = r.getOrNull()
+            val narrowed = (list as? Listing.Search)?.filter ?: Filter()
             val clips = f?.clips.orEmpty().filter { c -> list !is Listing.Feed && list !is Listing.Topic || wanted(app.lib, c) }
-                .filter { c -> list != Listing.Feed || app.lib.watched.none { it.id == c.id } }
+                .filter { c -> list != Listing.Feed && !narrowed.unwatched || app.lib.watched.none { it.id == c.id } }
             lists[list] = when {
                 // when it fails or brings nothing new, what's there stays, and the end of the list isn't asked for again
                 further && had != null -> (had.clips + clips).distinctBy { it.id }.let { all -> Held(all, f?.more?.takeIf { all.size > had.clips.size }, channels = had.channels, scroll = had.scroll) }
@@ -297,7 +317,8 @@ class Tube(private val app: AppState) {
     val namesAsked = mutableStateMapOf<String, Unit>()
     private var namesAt = 0L
 
-    /** Ask what videos are called that came as ids alone, a few at a time: those on this page first. */
+    /** Ask what videos are called that came as ids alone, and how long those in the history are, a few at a time: those on
+     *  this page first. */
     private fun namesTick() {
         val now = SystemClock.elapsedRealtime()
         if (now < namesAt || "video-names" in app.busy) return
@@ -305,12 +326,14 @@ class Tube(private val app: AppState) {
         val lib = app.lib
         val here = (app.view as? View.VideoList)?.let { v -> lib.videoLists.firstOrNull { it.id == v.id } }
         val ids = (listOfNotNull(here?.clips, lib.watchLater, lib.liked) + lib.videoLists.map { it.clips }).asSequence().flatten()
-            .filter { it.title.isEmpty() && it.id !in namesAsked }.map { it.id }.distinct().take(50).toList()
+            .filter { it.title.isEmpty() }.plus(lib.watched.asSequence().filter { it.length <= 0 }).filter { it.id !in namesAsked }.map { it.id }.distinct().take(50).toList()
         if (ids.isEmpty()) return
         app.task("video-names") {
             val found = app.io { Videos.named(ids) }.getOrNull()?.associateBy { it.id } ?: run { namesAt = SystemClock.elapsedRealtime() + 60_000; return@task }
             for (id in ids) namesAsked[id] = Unit
             if (found.isNotEmpty()) app.nameClips(found)
+            // the feed is made from what's known of them
+            if (ids.any { id -> lib.watched.any { it.id == id } }) fedAt = 0
         }
     }
 
@@ -437,10 +460,8 @@ class Tube(private val app: AppState) {
     /** Back to the start of the video, or to the one before it. */
     fun last() { along(-1)?.takeIf { position() < 4 }?.let(::goOn) ?: seek(0.0) }
 
-    /** To a video's page. From another video's page it takes that one's place, so going back leads to where you found them. */
-    fun open(c: Clip) {
-        if (app.view is View.Watch) app.replace(View.Watch(c)) else app.go(View.Watch(c))
-    }
+    /** To a video's page. Going back leads to the video before it, and in the end to where you found the first. */
+    fun open(c: Clip) { if ((app.view as? View.Watch)?.clip?.id != c.id) app.go(View.Watch(c)) }
 
     /** Back to the open video's page. */
     fun show() {
@@ -784,7 +805,7 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
         if (a == 0f) { if (wait) Spinner(36.dp, TEXT); return@Box }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a }.background(black(if (tube.error != null) 190 else 120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.back() }
+                IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.down() }
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
                 if (tube.captions.isNotEmpty()) IconBtn(Ic.CLOSED_CAPTIONING, if (tube.caption != null) ON else TEXT, 44.dp, 20) { choosing = Choice.Subtitles }
                 if (tube.qualities.isNotEmpty()) IconBtn(Ic.GEAR_SIX, TEXT, 44.dp, 20) { choosing = Choice.Quality }

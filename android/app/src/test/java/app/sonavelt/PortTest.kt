@@ -521,13 +521,19 @@ class PortTest {
         // yours first, then what's beside two of your videos, then what's by a channel you watch; the second of one channel last
         assertEquals(listOf("new1", "both", "far"), got.take(3))
         assertEquals("new2", got.last())
+        // no Shorts, and what's far down only from a channel you watch
+        val long = List(12) { clip("$it") } + clip("popular") + clip("yours", "watched")
+        val near = blend(emptyList(), listOf(listOf(clip("s").copy(length = 30.0), clip("t").copy(title = "A #Shorts")) + long), mapOf("watched" to 1.0)).map { it.id }
+        assertTrue("yours" in near && "popular" !in near && "s" !in near && "t" !in near)
         assertEquals(got.distinct(), got)
         assertEquals(emptyList<Clip>(), blend(emptyList(), emptyList(), emptyMap()))
     }
 
     @Test fun theFeedStartsFromYourHistoryLikesAndChannels() {
         val lib = Library().apply {
-            repeat(30) { watched.add(Clip("w$it", channelId = "often")) }
+            // a Short, one left at once and one that may be either say nothing
+            watched.addAll(listOf(Clip("x1", channelId = "x", length = 40.0), Clip("x2", channelId = "x", length = 900.0, stopped = 5.0), Clip("x3", channelId = "x")))
+            repeat(30) { watched.add(Clip("w$it", channelId = "often", length = 600.0)) }
             liked.add(Clip("liked", channelId = "once"))
             disliked.add("w1")
             channels.add(Channel("sub"))
@@ -541,7 +547,48 @@ class PortTest {
         assertTrue(seeds(lib, emptyList(), got.toSet()).none { it in got })
         assertEquals(emptyList<String>(), seeds(Library(), emptyList(), emptySet()))
         val close = closeness(lib)
+        assertTrue("x" !in close)
+        val now = 100 * 86400L
+        fun new(id: String, by: String, days: Int, length: Double = 600.0) = Clip(id, channelId = by, length = length, published = now - days * 86400L)
+        val news = newsFor(listOf(new("other", "z", 1), new("often", "often", 3), new("old", "often", 70), new("short", "often", 0, 50.0)), close, now)
+        assertEquals(listOf("often", "other"), news.map { it.id })
         assertTrue(close["often"]!! > close["sub"]!! && close["sub"]!! > close["once"]!!)
+    }
+
+    @Test fun aFilterIsWrittenAsYouTubeReadsIt() {
+        assertEquals(listOf("EgIQAQ==", "EgQIBBAB"), listOf(Filter().params(), Filter(date = 3).params()))
+        assertEquals("CAMSCRABGAJwAcgBAQ==", Filter(length = 3, popular = true, features = 0b101).params())
+        assertTrue(Filter(length = 4).fits(Clip("a", length = 3600.0)) && !Filter(length = 4).fits(Clip("a", length = 1500.0)))
+    }
+
+    @Test fun theHistoryIsByDayWithItsShortsApart() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val today = java.time.LocalDate.of(2026, 12, 23)
+        fun at(day: String) = java.time.LocalDate.parse(day).atTime(0, 30).atZone(zone).toEpochSecond()
+        assertEquals(listOf("Today", "Yesterday", "Monday", "Dec 16", "Dec 31, 2025"), listOf("2026-12-23", "2026-12-22", "2026-12-21", "2026-12-16", "2025-12-31").map { dayName(at(it), today, zone) })
+        val clips = listOf(
+            Clip("a", "Cats", length = 600.0, seen = at("2026-12-23")), Clip("b", "Dogs", length = 30.0),
+            Clip("c", "More cats", "Zoo", length = 600.0, stopped = 100.0, seen = at("2026-12-22")), Clip("d", "Birds"),
+        )
+        fun shown(kind: Kind, find: String = "") = days(clips, kind, find, today, zone).map { d -> Triple(d.name, d.videos.map { it.id }, d.shorts.map { it.id }) }
+        val none = emptyList<String>()
+        assertEquals(listOf(Triple("Today", listOf("a"), none), Triple("Yesterday", listOf("c"), listOf("b")), Triple("Earlier", listOf("d"), none)), shown(Kind.All))
+        assertEquals(listOf(Triple("Yesterday", none, listOf("b"))), shown(Kind.Shorts))
+        assertEquals(listOf(Triple("Yesterday", listOf("c"), none)), shown(Kind.Unfinished))
+        assertEquals(listOf(Triple("Yesterday", listOf("c"), none)), shown(Kind.All, "cats zoo"))
+        // what's brought in later finds its place, and fills in when what was there was watched
+        val lib = Library().apply { watched += listOf(Clip("new", seen = 50), Clip("old")) }
+        lib.bring(Brought(watched = listOf(Clip("mid", seen = 40), Clip("old", seen = 10))))
+        assertEquals(listOf("new" to 50L, "mid" to 40L, "old" to 10L), lib.watched.map { it.id to it.seen })
+    }
+
+    @Test fun datesAreReadAsGoogleWritesThem() {
+        val zone = java.time.ZoneId.of("Europe/Berlin")
+        val noon = java.time.Instant.parse("2026-12-23T12:27:11Z").epochSecond
+        for (s in listOf("Dec 23, 2026, 1:27:11\u202fPM CET", "23 Dec 2026, 13:27:11 CET", "23.12.2026, 13:27:11 MEZ")) assertEquals(s, noon, written(s, zone))
+        for (s in listOf("", "Jan 1", "Watched 2024", "99.99.2024, 1:2:3")) assertNull(written(s, zone))
+        val e = assertThrows(java.io.IOException::class.java) { readTakeout("playlists.csv", "Playlist ID,Add new videos to top,Playlist Title (Original),Language,Created,Updated,Order,Visibility\nPLabc,False,Trips,,2023-01-01,2023-01-01,Manual,Private\n".byteInputStream()) }
+        assertTrue(e.message!!.startsWith("This file only has the names"))
     }
 
     @Test fun watchedVideosAreKept() {

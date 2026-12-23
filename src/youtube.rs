@@ -238,7 +238,7 @@ impl Filter {
     }
 
     /// The part YouTube doesn't do itself.
-    pub fn fits(&self, c: &Clip) -> bool {
+    fn fits(&self, c: &Clip) -> bool {
         self.length != 4 || c.length >= 3600.0
     }
 }
@@ -258,14 +258,29 @@ pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
         let mut seen = std::collections::HashSet::new();
         meant.into_iter().chain(more.into_iter().filter(known)).filter(|c| seen.insert(c.id.clone())).take(12).collect()
     });
-    let videos = ask("search", json!({ "query": query, "params": filter.params() })).map(|a| found(&a));
+    let videos = ask("search", json!({ "query": query, "params": filter.params() })).map(|a| fitting(found(&a), filter));
     let channels = ask_channels.join().unwrap_or_default();
     videos.map(|f| Found { channels, ..f })
 }
 
 /// The results after the ones that came with `more`.
-pub fn search_more(more: &str) -> Result<Found, String> {
-    ask("search", json!({ "continuation": more })).map(|a| found(&a))
+pub fn search_more(more: &str, filter: Filter) -> Result<Found, String> {
+    ask("search", json!({ "continuation": more })).map(|a| fitting(found(&a), filter))
+}
+
+/// Only what the filter lets through, from a few pages further on when that's next to nothing.
+fn fitting(mut f: Found, filter: Filter) -> Found {
+    let all = f.clips.len();
+    f.clips.retain(|c| filter.fits(c));
+    let mut pages = 0;
+    while f.clips.len() < all.min(6) && pages < 4 {
+        let Some(next) = f.more.as_ref().and_then(|m| ask("search", json!({ "continuation": m })).ok()).map(|a| found(&a)) else { break };
+        f.clips.extend(next.clips.into_iter().filter(|c| filter.fits(c)));
+        f.more = next.more;
+        pages += 1;
+    }
+    f.clips = unique(f.clips.into_iter());
+    f
 }
 
 /// What's new and popular on a topic.
@@ -971,8 +986,11 @@ mod tests {
     fn youtube_live() {
         let first = search("how a mechanical watch works", Filter::default()).unwrap();
         assert!(first.clips.len() >= 10 && first.clips.iter().all(|c| !c.title.is_empty() && !c.channel.is_empty()));
-        let second = search_more(&first.more.unwrap()).unwrap();
+        let second = search_more(&first.more.unwrap(), Filter::default()).unwrap();
         assert!(second.clips.len() >= 10 && second.clips[0].id != first.clips[0].id);
+        // few of a channel's are this long: the first page alone has none
+        let long = search("veritasium", Filter { length: 4, ..Default::default() }).unwrap().clips;
+        assert!(!long.is_empty() && long.iter().all(|c| c.length >= 3600.0));
         let p = page("9_QsCLYs2mY").unwrap();
         println!("{} · {} · {} · {} · {} · {} links", p.title, p.channel, p.subscribers, p.views, p.likes, p.links.len());
         assert!(!p.likes.is_empty() && p.channel_id.starts_with("UC") && !p.links.is_empty());

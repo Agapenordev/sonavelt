@@ -332,6 +332,8 @@ impl App {
         let fold = Rect::from_min_size(pos2(bar.left() + 200.0, bar.top()), Vec2::splat(36.0));
         self.side_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(fold)));
         let start = bar.left() + 300.0;
+        let searching = matches!(self.view, View::VideoSearch(_));
+        let end = end - if searching { 48.0 } else { 0.0 };
         let w = (end - start).clamp(200.0, 600.0);
         // in the middle of the window, unless something there needs the room
         let x = (ui.ctx().content_rect().center().x - w / 2.0).min(end - w).max(start);
@@ -342,6 +344,10 @@ impl App {
             }
         }
         self.video_search(ui, Rect::from_min_size(pos2(x, bar.top()), vec2(w, 40.0)));
+        if searching {
+            let r = Rect::from_min_size(pos2(x + w + 8.0, bar.top()), Vec2::splat(40.0));
+            clips::filters(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &mut self.tube.filter);
+        }
     }
 
     /// The music, while it's what you hear: its cover, and a way to pause it from here.

@@ -63,6 +63,8 @@ data class Settings(
     val keepPlaying: Boolean = true,
     /** Ask Return YouTube Dislike how many disliked a video. */
     val dislikes: Boolean = true,
+    /** Watch videos without keeping them in the history. */
+    val pauseHistory: Boolean = false,
 )
 
 /** Your name and picture (a small square JPEG in base64), the same on every device you sync. */
@@ -156,7 +158,11 @@ class Library(
         // the first of the file ends up first
         for ((name, clips) in b.lists.asReversed()) changeList(videoList(name).id) { l -> l.copy(clips = (l.clips + clips).distinctBy { it.id }) }
         for ((to, new) in listOf(watchLater to b.later, liked to b.liked, watched to b.watched)) to.map { it.id }.toSet().let { known -> to += new.filter { it.id !in known } }
-        while (watched.size > WATCHED) watched.removeAt(watched.lastIndex)
+        val seen = b.watched.associate { it.id to it.seen }
+        watched.replaceAll { c -> if (c.seen == 0L) c.copy(seen = seen[c.id] ?: 0) else c }
+        val all = byTime(watched)
+        watched.clear()
+        watched += all.take(WATCHED)
     }
 
     fun isFav(t: Track) = favorites.any { it.src == t.src }

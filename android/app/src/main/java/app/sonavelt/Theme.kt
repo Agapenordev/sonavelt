@@ -105,6 +105,7 @@ object Ic {
     const val SKIP_BACK = "\uE5A4"
     const val SKIP_FORWARD = "\uE5A6"
     const val SKULL = "\uE916"
+    const val SLIDERS_HORIZONTAL = "\uE434"
     const val SPARKLE = "\uE6A2"
     const val SUN_HORIZON = "\uE5B6"
     const val THUMBS_DOWN = "\uE48C"

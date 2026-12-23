@@ -43,14 +43,14 @@ import kotlin.math.roundToInt
 
 /** One stop: the place it lights up (a name in `AppState.marks`), its title and what it says. */
 private val STEPS = listOf(
-    Triple(null, "Welcome to Sonavelt", "A quick look around before you start. It takes half a minute, and you can skip it"),
-    Triple("sides", "Music and YouTube", "This button turns Sonavelt into a place for YouTube videos, and back. Each keeps its own pages and history"),
-    Triple("tab-search", "Find any song", "Search YouTube for songs, artists and albums. Pick one and it plays in a second or two"),
-    Triple("tab-radio", "Tune in to radio", "Thousands of stations from around the world, with the song on air when the station shares it"),
-    Triple("tab-discover", "Your music, sorted", "Artists, songs and albums from what you play, with new ones picked for you"),
-    Triple("tab-library", "Your library", "Favorites, playlists and what you played. Press + to make a playlist or import one from Spotify, YouTube or a file"),
-    Triple("dock", "The player", "Play, pause and skip. Tap the song to open Now playing, with lyrics in time with the music"),
-    Triple("settings", "Make it yours", "Your picture, the sound and the background are in Settings"),
+    Triple(null, "Welcome to Sonavelt", "A quick look around"),
+    Triple("sides", "Music and YouTube", "Switch between the two here"),
+    Triple("tab-search", "Find any song", "Songs, artists and albums from YouTube"),
+    Triple("tab-radio", "Tune in to radio", "Thousands of stations from around the world"),
+    Triple("tab-discover", "Your music, sorted", "Your artists, songs and albums, and new ones picked for you"),
+    Triple("tab-library", "Your library", "Press + to make a playlist or import one"),
+    Triple("dock", "The player", "Tap the song for the lyrics"),
+    Triple("settings", "Make it yours", "Your picture, the sound and the background"),
 )
 
 @Composable

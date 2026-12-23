@@ -2,6 +2,7 @@
 // Port of sync.rs; both platforms must give the same merge, byte for byte, or devices republish over each other.
 package app.sonavelt
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -121,10 +122,14 @@ data class ClipEntry(
     val length: Long = 0,
     /** Where you stopped watching; only the history has it */
     val stopped: Long = 0,
+    /** When you watched it, and whether it's a Short; only the history has them */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val seen: Long = 0,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val short: Boolean = false,
 ) : Entry<ClipEntry> {
     override fun withAt(at: Long) = copy(at = at)
     override fun winsTie(o: ClipEntry) = firstNonZero(
         stopped.compareTo(o.stopped), length.compareTo(o.length), cmpCodePoints(title, o.title), cmpCodePoints(channel, o.channel), cmpCodePoints(channelId, o.channelId), cmpOpt(avatar, o.avatar),
+        seen.compareTo(o.seen), short.compareTo(o.short),
     ) > 0
 }
 
@@ -301,10 +306,10 @@ private fun plainSet(ids: List<String>): SyncSet<PlainEntry> {
 }
 
 private fun clipSet(clips: List<Clip>, places: Boolean) = SyncSet(
-    clips.distinctBy { it.id }.map { ClipEntry(it.id, 0, it.title, it.channel, it.channelId, it.avatar, Math.round(it.length), if (places) Math.round(it.stopped) else 0) },
+    clips.distinctBy { it.id }.map { ClipEntry(it.id, 0, it.title, it.channel, it.channelId, it.avatar, Math.round(it.length), if (places) Math.round(it.stopped) else 0, if (places) it.seen else 0, places && it.short) },
 )
 
-private fun clip(e: ClipEntry) = Clip(e.id, e.title, e.channel, e.channelId, e.avatar, length = e.length.toDouble(), stopped = e.stopped.toDouble())
+private fun clip(e: ClipEntry) = Clip(e.id, e.title, e.channel, e.channelId, e.avatar, length = e.length.toDouble(), stopped = e.stopped.toDouble(), seen = e.seen, short = e.short)
 
 /** 16 random lowercase hex characters. */
 fun newPlaylistId(): String = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
@@ -444,7 +449,7 @@ fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
             val b = snapshot.videos
             VideosDoc(diffSet(a.later, b.later, now), diffSet(a.liked, b.liked, now), diffSet(a.disliked, b.disliked, now), diffSet(a.hidden, b.hidden, now), diffSet(a.hiddenChannels, b.hiddenChannels, now))
         },
-        diffRecent(view.watched, snapshot.watched, now, WATCHED) { a, b -> a.stopped != b.stopped },
+        diffRecent(view.watched, snapshot.watched, now, WATCHED) { a, b -> a.stopped != b.stopped || a.seen != b.seen },
         videoIndex,
         videoLists,
     )
@@ -620,13 +625,13 @@ private fun applyVideos(merged: Docs, lib: Library) {
 
     val own = lib.watched.associateBy { it.id }
     lib.watched.setAll(merged.watched.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).map { e ->
-        val c = own[e.id]
-        when {
-            c == null -> clip(e)
-            // what this device knows of it says more; the place only when it's another
-            Math.round(c.stopped) == e.stopped -> c
-            else -> c.copy(stopped = e.stopped.toDouble(), length = if (c.length > 0) c.length else e.length.toDouble())
-        }
+        // what this device knows of it says more; the place only when it's another
+        own[e.id]?.let { c ->
+            c.copy(
+                stopped = if (Math.round(c.stopped) == e.stopped) c.stopped else e.stopped.toDouble(), length = if (c.length > 0) c.length else e.length.toDouble(),
+                seen = if (e.seen > 0) e.seen else c.seen, short = c.short || e.short,
+            )
+        } ?: clip(e)
     })
 }
 

@@ -5,6 +5,8 @@ package app.sonavelt
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.zip.ZipInputStream
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,7 +41,8 @@ fun readTakeout(name: String, file: InputStream): Brought {
         val entries = ZipInputStream(input)
         for (e in generateSequence { entries.nextEntry }) if (listOf(".csv", ".json", ".html", ".db").any { e.name.endsWith(it, ignoreCase = true) }) out.take(e.name, entries.text())
     } else out.take(name, input.text())
-    return out.all().takeIf { it != Brought() } ?: throw IOException("Nothing from YouTube in this file")
+    return out.all().takeIf { it != Brought() }
+        ?: throw IOException(if (out.onlyNames) "This file only has the names of your playlists. Choose the zip from Google, or a playlist's own file" else "Nothing from YouTube in this file")
 }
 
 private fun InputStream.text(): String {
@@ -70,6 +73,7 @@ class Takeout {
     /** Tables of videos by the name of their file, and the names playlists have in `playlists.csv`. */
     private val tables = mutableListOf<Pair<String, List<Clip>>>()
     private val names = mutableListOf<String>()
+    val onlyNames get() = names.isNotEmpty()
 
     fun take(name: String, file: String) {
         val text = file.trimStart('\uFEFF').trimStart()
@@ -150,7 +154,7 @@ class Takeout {
                 val id = listOf("url", "id", "channelId").firstNotNullOfOrNull { k -> (v.opt(k) as? String)?.let(::channelIn) }
                 when {
                     name != null && videos != null -> {
-                        val clips = List(videos.length()) { videos.opt(it) }.mapNotNull(::clip).map { it.copy(stopped = 0.0) }
+                        val clips = List(videos.length()) { videos.opt(it) }.mapNotNull(::clip).map { it.copy(stopped = 0.0, seen = 0) }
                         if (name.lowercase() in LATER) later += clips else lists += name to clips
                     }
                     v.has("titleUrl") -> seen(v)?.let(watched::add)
@@ -192,7 +196,7 @@ private fun clip(v: Any?): Clip? {
     return Clip(
         listOf("videoId", "id", "url").firstNotNullOfOrNull { k -> (v.opt(k) as? String)?.let(::videoIn) } ?: return null,
         plainText(word("title")), plainText(word("author", "uploader", "uploaderName")), channelIn(word("authorId", "uploaderUrl", "channelId")).orEmpty(),
-        length = number("lengthSeconds", "duration"), stopped = number("watchProgress"),
+        length = number("lengthSeconds", "duration"), stopped = number("watchProgress"), seen = (number("timeWatched") / 1000).toLong(),
     )
 }
 
@@ -203,7 +207,23 @@ private fun seen(v: JSONObject): Clip? {
     val by = (v.opt("subtitles") as? JSONArray)?.opt(0) as? JSONObject
     // a video that's gone has its address for a title
     if (ad || v.opt("header") == "YouTube Music" || "youtube.com/watch" in title) return null
-    return Clip(videoId(v.opt("titleUrl") as? String ?: return null) ?: return null, plainText(title), plainText(by?.opt("name") as? String ?: ""), (by?.opt("url") as? String)?.let(::channelIn).orEmpty())
+    return Clip(videoId(v.opt("titleUrl") as? String ?: return null) ?: return null, plainText(title), plainText(by?.opt("name") as? String ?: ""), (by?.opt("url") as? String)?.let(::channelIn).orEmpty(),
+        seen = (v.opt("time") as? String)?.let { runCatching { java.time.Instant.parse(it).epochSecond }.getOrNull() } ?: 0)
+}
+
+private val MONTHS = listOf("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+/** "Dec 23, 2026, 1:27:11 PM CET" or "23.12.2026, 13:27:11 MEZ" in seconds since 1970, by the clock of `zone`. */
+fun written(s: String, zone: ZoneId): Long? {
+    val parts = s.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+    val year = parts.indexOfFirst { it.length == 4 && it.toIntOrNull() != null }.takeIf { it >= 0 } ?: return null
+    val before = parts.take(year).mapNotNull { it.toIntOrNull() }
+    val month = parts.take(year).firstNotNullOfOrNull { p -> MONTHS.indexOf(p.take(3).lowercase()).takeIf { it >= 0 } }
+    val (d, m) = if (before.size == 1 && month != null) before[0] to month + 1 else if (before.size == 2 && month == null) before[0] to before[1] else return null
+    val clock = parts.drop(year + 1).map { it.toIntOrNull() }.takeWhile { it != null }.filterNotNull()
+    if (clock.size != 3) return null
+    val h = when (parts.getOrNull(year + 4)?.uppercase()) { "PM" -> clock[0] % 12 + 12; "AM" -> clock[0] % 12; else -> clock[0] }
+    return runCatching { LocalDateTime.of(parts[year].toInt(), m, d, h, clock[1], clock[2]).atZone(zone).toEpochSecond() }.getOrNull()
 }
 
 /** The same from the page Takeout writes unless asked for JSON. */
@@ -213,7 +233,8 @@ private fun seenIn(cell: String): Clip? {
     val (url, title) = links.firstOrNull() ?: return null
     if ("youtube.com/watch" in title) return null
     val (by, channel) = links.getOrNull(1) ?: ("" to "")
-    return Clip(videoId(url) ?: return null, title, channel, channelIn(by).orEmpty())
+    val seen = cell.split("<br>").firstNotNullOfOrNull { written(it.substringBefore('<'), ZoneId.systemDefault()) } ?: 0
+    return Clip(videoId(url) ?: return null, title, channel, channelIn(by).orEmpty(), seen = seen)
 }
 
 /** The JSON says "Watched" with every title, in the language of the account: what they all begin or end with goes. */

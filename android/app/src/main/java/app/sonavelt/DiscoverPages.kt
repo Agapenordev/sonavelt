@@ -58,7 +58,7 @@ private fun LazyListScope.artists(app: AppState, width: Dp) {
     item { SectionTitle("Your artists", "The artists you play most") }
     when {
         yours.isEmpty() && "photos" in app.busy -> item { Loading(round = true) }
-        yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists yet", "Play a few songs and the people behind them show up here", listOf(Go.Search, Go.Import)) }
+        yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists yet", "Play a few songs first", listOf(Go.Search, Go.Import)) }
         else -> groupGrid(app, yours, true, width)
     }
     if (ideas.isNotEmpty() || "ideas" in app.busy) {
@@ -71,7 +71,7 @@ private fun LazyListScope.songs(app: AppState, width: Dp) {
     val list = app.newSongs()
     if (list.isEmpty()) {
         if ("home" in app.busy) item { Loading() }
-        else item { EmptyState(app, Ghost.Covers(Ic.MUSIC_NOTES), "Nothing new yet", "Play a few songs and new ones picked from them show up here", listOf(Go.Search, Go.Import)) }
+        else item { EmptyState(app, Ghost.Covers(Ic.MUSIC_NOTES), "Nothing new yet", "Play a few songs first", listOf(Go.Search, Go.Import)) }
         return
     }
     // covers in a grid, like the desktop's Songs page
@@ -89,7 +89,7 @@ private fun LazyListScope.albums(app: AppState, width: Dp) {
     }.filter { it.third.isNotEmpty() }
     when {
         sections.isEmpty() && "albums" in app.busy -> item { Loading() }
-        sections.isEmpty() -> item { EmptyState(app, Ghost.Covers(Ic.VINYL_RECORD), "No albums yet", "Albums, EPs and singles by the artists you play show up here", listOf(Go.Search)) }
+        sections.isEmpty() -> item { EmptyState(app, Ghost.Covers(Ic.VINYL_RECORD), "No albums yet", "Play a few songs first", listOf(Go.Search)) }
     }
     for ((title, sub, groups) in sections) {
         item { SectionTitle(title, sub) }

@@ -29,7 +29,13 @@ data class Clip(
     val published: Long = 0,
     /** Where you stopped watching, in seconds */
     val stopped: Double = 0.0,
+    /** When you watched it, in seconds since 1970; 0 when that isn't known */
+    val seen: Long = 0,
+    /** YouTube showed it as a Short */
+    val short: Boolean = false,
 ) {
+    val isShort get() = short || length > 0 && length <= 60 || title.contains("#short", ignoreCase = true)
+
     /** How old it is at `now`, in words. */
     fun aged(now: Long) = if (published == 0L) age else ago(maxOf(now - published, 0))
 }
@@ -121,10 +127,37 @@ class VideoPage(
     val comments: String? = null,
 )
 
+/** What a video can have, and its place in YouTube's filter. */
+val FEATURES = listOf("4K" to 14, "HD" to 4, "HDR" to 25, "Subtitles" to 5, "Creative Commons" to 6, "360°" to 15)
+val DATES = listOf("Any time", "Today", "This week", "This month", "This year")
+val LENGTHS = listOf("Any length", "Under 3 min", "3 to 20 min", "Over 20 min", "Over an hour")
+
+/** Which videos a search is for. `date` and `length`: the place in `DATES` and `LENGTHS`; `popular`: the most viewed first;
+ *  `features`: a bit for each of `FEATURES`; `unwatched`: without what you watched. */
+data class Filter(val date: Int = 0, val length: Int = 0, val popular: Boolean = false, val features: Int = 0, val unwatched: Boolean = false) {
+    /** As YouTube takes it: a small protobuf in base64. */
+    fun params(): String {
+        val own = mutableListOf<Int>()
+        if (date > 0) own += listOf(0x08, date + 1)
+        own += listOf(0x10, 1)
+        if (length > 0) own += listOf(0x18, listOf(4, 5, 2, 2)[length - 1])
+        for ((_, field) in FEATURES.filterIndexed { i, _ -> features shr i and 1 == 1 }) {
+            val key = field shl 3
+            // a number over 127 takes two bytes
+            own += if (key < 128) listOf(key, 1) else listOf(key and 127 or 128, key shr 7, 1)
+        }
+        val all = (if (popular) listOf(0x08, 3) else emptyList()) + listOf(0x12, own.size) + own
+        return java.util.Base64.getEncoder().encodeToString(ByteArray(all.size) { all[it].toByte() })
+    }
+
+    /** The part YouTube doesn't do itself. */
+    fun fits(c: Clip) = length != 4 || c.length >= 3600
+}
+
 object Videos {
-    /** Search for videos only, without channels, playlists and films. */
-    private const val VIDEOS_ONLY = "EgIQAQ=="
-    /** The same, from the last month. */
+    /** Search for channels only. */
+    private const val CHANNELS_ONLY = "EgIQAg=="
+    /** Search for videos only, from the last month. */
     private const val NEW_VIDEOS = "EgQIBBAB"
     /** A channel's videos, newest first. */
     private const val VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
@@ -133,16 +166,35 @@ object Videos {
         YouTube.innertube(endpoint, JSONObject().put("clientName", "WEB").put("clientVersion", "2.20261201.00.00").put("hl", "en"), body)
     } catch (e: java.io.IOException) { throw java.io.IOException("Couldn't reach YouTube", e) }
 
-    fun search(query: String): Found {
-        // a search for everything names the channels meant, but soon runs out of videos
-        val everything = FutureTask { runCatching { found(ask("search", JSONObject().put("query", query))).channels }.getOrDefault(emptyList()) }
-        thread(block = everything::run)
-        val f = found(ask("search", JSONObject().put("query", query).put("params", VIDEOS_ONLY)))
-        return Found(f.clips, f.more, everything.get())
+    fun search(query: String, filter: Filter = Filter()): Found {
+        fun of(body: JSONObject) = runCatching { found(ask("search", body)).channels }.getOrDefault(emptyList())
+        val channels = FutureTask {
+            // a search for everything says whether a channel is meant; then there are more like it
+            val meant = if (filter == Filter()) of(JSONObject().put("query", query)) else emptyList()
+            val more = if (meant.isEmpty()) emptyList() else of(JSONObject().put("query", query).put("params", CHANNELS_ONLY))
+            // the ones after it only when somebody watches them
+            (meant + more.filter { c -> c.subscribers.any { it in "KMB" } }).distinctBy { it.id }.take(12)
+        }
+        thread(block = channels::run)
+        val f = fitting(found(ask("search", JSONObject().put("query", query).put("params", filter.params()))), filter)
+        return Found(f.clips, f.more, channels.get())
     }
 
     /** The results after the ones that came with `more`. */
-    fun searchMore(more: String) = found(ask("search", JSONObject().put("continuation", more)))
+    fun searchMore(more: String, filter: Filter = Filter()) = fitting(found(ask("search", JSONObject().put("continuation", more))), filter)
+
+    /** Only what the filter lets through, from a few pages further on when that's next to nothing. */
+    private fun fitting(first: Found, filter: Filter): Found {
+        var clips = first.clips.filter(filter::fits)
+        var more = first.more
+        for (page in 1..4) {
+            if (clips.size >= minOf(first.clips.size, 6)) break
+            val next = more?.let { runCatching { found(ask("search", JSONObject().put("continuation", it))) }.getOrNull() } ?: break
+            clips = (clips + next.clips.filter(filter::fits)).distinctBy { it.id }
+            more = next.more
+        }
+        return Found(clips, more, first.channels)
+    }
 
     /** New videos on a topic. */
     fun topic(name: String) = found(ask("search", JSONObject().put("query", name).put("params", NEW_VIDEOS)))
@@ -214,16 +266,20 @@ object Videos {
     private fun listed(answer: JSONObject) = under(answer, "lockupViewModel").mapNotNull(::fromLockup).distinctBy { it.id }
 }
 
+/** How far down the videos beside one of yours are still about the same: after that YouTube fills up with what's popular. */
+private const val NEAR = 12
+
 /** One list of several: first what YouTube puts high beside your videos, beside more than one of them, or by channels you
- *  watch, with one of your channels' new videos in every three. Every video once, and no channel twice in nine. */
-fun blend(own: List<Clip>, related: List<List<Clip>>, close: Map<String, Double>): List<Clip> {
+ *  watch, with one of your channels' new videos in every two. Every video once, no channel twice in nine, and no Shorts. */
+fun blend(own: List<Clip>, beside: List<List<Clip>>, close: Map<String, Double>): List<Clip> {
+    val related = beside.map { l -> l.filterIndexed { i, c -> !c.isShort && (i < NEAR || c.channelId in close) } }
     val score = HashMap<String, Double>()
     for (l in related) l.forEachIndexed { i, c -> score[c.id] = (score[c.id] ?: (0.15 * (close[c.channelId] ?: 0.0))) + 1.0 / (4 + i) }
     val news = own.distinctBy { it.id }.toMutableList()
     val picks = related.flatten().distinctBy { it.id }.filter { c -> news.none { it.id == c.id } }.sortedByDescending { score[it.id] }.toMutableList()
     val out = mutableListOf<Clip>()
     fun next(from: MutableList<Clip>) = from.firstOrNull { c -> c.channelId.isEmpty() || out.takeLast(8).none { it.channelId == c.channelId } }?.also { from.remove(it) }
-    while (true) out += (if (out.size % 3 == 0) next(news) ?: next(picks) else next(picks) ?: next(news)) ?: break
+    while (true) out += (if (out.size % 2 == 0) next(news) ?: next(picks) else next(picks) ?: next(news)) ?: break
     // all that's left is by the same few: only to fill the page
     return out + (picks + news).take(maxOf(24 - out.size, 0))
 }
@@ -421,7 +477,9 @@ fun fromLockup(v: Any?): Clip? {
             channel.isEmpty() -> channel = text
         }
     }
-    return Clip(id, words(meta["title"]), channel, channelId(meta), largest(under(meta["image"], "sources").firstOrNull()), views, age, length)
+    // the still of a Short is cut in a way of its own
+    val short = under(v["contentImage"], "url").any { "sqp=-oaymwF" in it.toString() }
+    return Clip(id, words(meta["title"]), channel, channelId(meta), largest(under(meta["image"], "sources").firstOrNull()), views, age, length, short = short)
 }
 
 fun parsePage(answer: JSONObject, id: String): VideoPage? {

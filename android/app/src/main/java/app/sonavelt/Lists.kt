@@ -81,7 +81,7 @@ fun VideoListsPage(app: AppState) = Page { width ->
         BackRow(app, "Playlists") {
             IconBtn(Ic.PLUS, TEXT, 44.dp, 20) { app.namingList = "" }
         }
-        if (lists.isEmpty()) EmptyState(app, Ghost.Covers(Ic.QUEUE), "Your playlists", "Put videos together to watch one after another, or bring your playlists from YouTube", listOf(Go.NewList, Go.Bring))
+        if (lists.isEmpty()) EmptyState(app, Ghost.Covers(Ic.QUEUE), "Your playlists", "Make one, or import yours", listOf(Go.NewList, Go.Bring))
     }
     val (cols, w) = cardColumns(width, 160.dp, 14.dp)
     items(lists.chunked(cols), key = { it[0].id }) { row ->
@@ -150,10 +150,9 @@ fun LineSheet(app: AppState) {
     }
 }
 
-/** The videos of a playlist, kept or opened by its link: what was watched, saved, liked, or put together. */
+/** The videos of a playlist, kept or opened by its link: what was saved, liked, or put together. */
 @Composable
 fun KeptPage(app: AppState, view: View) {
-    val lib = app.lib
     val tube = app.tube
     val linked = (view as? View.LinkedList)?.let { tube.linked[it.id] }
     val (name, clips) = app.kept(view) ?: ("" to emptyList())
@@ -163,8 +162,7 @@ fun KeptPage(app: AppState, view: View) {
     LaunchedEffect(drag.id != null) { if (drag.id != null) while (true) { drag.scroll(); delay(16) } }
     Page(state) {
         item(key = "head") {
-            BackRow(app, if (view == View.Watched) name else "") {
-                if (view == View.Watched && clips.isNotEmpty()) T("Clear", 14, TEXT2, modifier = Modifier.tap { app.forgetClip(lib.watched, null) }.padding(8.dp))
+            BackRow(app, "") {
                 if (own) IconBtn(Ic.DOTS_THREE_VERTICAL, TEXT, 44.dp, 20) { app.listMenu = view }
             }
             when {
@@ -174,12 +172,11 @@ fun KeptPage(app: AppState, view: View) {
                 }
                 view is View.LinkedList && linked == null -> Loading(5)
                 clips.isEmpty() -> when (view) {
-                    View.Later -> EmptyState(app, Ghost.Covers(Ic.CLOCK), "Nothing saved yet", "Save a video from its menu, to watch it when you have time", listOf(Go.Bring))
-                    View.Liked -> EmptyState(app, Ghost.Covers(Ic.THUMBS_UP), "No liked videos yet", "Like a video under its picture and it's kept here", listOf(Go.Bring))
-                    View.Watched -> EmptyState(app, Ghost.Covers(Ic.CLOCK_COUNTER_CLOCKWISE), "No videos watched yet", "What you watch is listed here, with where you stopped", listOf(Go.Bring))
-                    else -> { T(name, 24, TEXT, SemiBold, lines = 2); Empty("No videos in it yet. Choose Save to playlist in a video's menu") }
+                    View.Later -> EmptyState(app, Ghost.Covers(Ic.CLOCK), "Nothing saved yet", "Save videos from their menu", listOf(Go.Bring))
+                    View.Liked -> EmptyState(app, Ghost.Covers(Ic.THUMBS_UP), "No liked videos yet", "Videos you like are kept here", listOf(Go.Bring))
+                    else -> { T(name, 24, TEXT, SemiBold, lines = 2); Empty("No videos yet") }
                 }
-                view != View.Watched -> ListHead(app, view, name, clips)
+                else -> ListHead(app, view, name, clips)
             }
         }
         itemsIndexed(clips, key = { _, c -> c.id }) { i, c ->
@@ -206,10 +203,7 @@ fun KeptPage(app: AppState, view: View) {
                         contentAlignment = Alignment.Center,
                     ) { Icon(Ic.DOTS_SIX_VERTICAL, 18, MUTED) }
                 }
-                // from its page a playlist plays on with the next one; the history doesn't
-                val open = { if (view == View.Watched) tube.open(c) else tube.playThrough(view, c) }
-                val list = when (view) { View.Watched -> lib.watched; View.Later -> lib.watchLater; View.Liked -> lib.liked; else -> null }
-                ClipRow(app, c, if (own) 120.dp else 150.dp, list?.let { { app.forgetClip(it, c.id) } }, open)
+                ClipRow(app, c, if (own) 120.dp else 150.dp) { tube.playThrough(view, c) }
             }
         }
     }
@@ -338,20 +332,17 @@ fun BringSheet(app: AppState) {
     val found = app.brought
     Sheet({ app.closeBring() }) {
         if (found != null) return@Sheet Found(app, found)
-        T("Import from YouTube", 22, TEXT, SemiBold)
-        T("${app.bringOnly ?: "Everything"}, from a file", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 14.dp))
-        T("Google makes a file with your subscriptions, playlists, Watch later, likes and history. Choose the zip as it is, no need to unpack it", 13, TEXT2, lines = 4, modifier = Modifier.padding(top = 2.dp))
+        T("Import ${app.bringOnly?.lowercase() ?: "from YouTube"}", 22, TEXT, SemiBold)
+        T("The zip from Google, or a file from FreeTube, NewPipe, LibreTube or Invidious", 14, TEXT2, lines = 3, modifier = Modifier.padding(top = 4.dp))
         val reading = "bring-file" in app.busy
         Pill(if (reading) "Reading…" else "Choose file", if (reading) white(26) else TEXT, if (reading) TEXT2 else INK, Ic.FILE_TEXT, Modifier.padding(top = 12.dp).fillMaxWidth()) { if (!reading) file.launch(arrayOf("*/*")) }
         Pill("Get it from Google", white(26), TEXT, Ic.LINK, Modifier.padding(top = 8.dp).fillMaxWidth()) {
             runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://takeout.google.com/settings/takeout/custom/youtube"))) }
         }
-        app.bringProblem?.let { T(it, 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp)) }
-        T("Files from FreeTube, NewPipe, LibreTube and Invidious work too", 13, MUTED, lines = 2, modifier = Modifier.padding(top = 10.dp))
+        app.bringProblem?.let { T(it, 13, HEART_RED, lines = 3, modifier = Modifier.padding(top = 8.dp)) }
         if (app.bringOnly != null && app.bringOnly != "Playlists") return@Sheet Spacer(Modifier.height(12.dp))
         Box(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(1.dp).background(HAIR))
-        T("One playlist, by its link", 15, TEXT, SemiBold)
-        T("It has to be public or unlisted", 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
+        T("Or one playlist by its link", 14, TEXT2)
         val id = playlistId(link)
         fun open() { if (id != null) { app.closeBring(); app.go(View.LinkedList(id)) } }
         Row(Modifier.padding(top = 10.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -376,8 +367,8 @@ private fun Found(app: AppState, b: Brought) {
     T("Found in your file", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     for ((glyph, label, n) in parts) TickRow(label !in skip, glyph, label, grouped(n)) { skip = if (label in skip) skip - label else skip + label }
     if (only != null && parts.none { it.second == only }) T("Nothing for $only in this file", 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp))
-    T("What you already have stays. Names and pictures fill in over the next minutes", 13, MUTED, lines = 2, modifier = Modifier.padding(vertical = 10.dp))
-    if (b.lists.isEmpty()) T("No playlists in this file. Google leaves out those of another channel or account: get a file there too", 13, MUTED, lines = 3, modifier = Modifier.padding(bottom = 10.dp))
+    if (b.lists.isEmpty()) T("No playlists in this file", 13, MUTED, modifier = Modifier.padding(top = 8.dp))
+    Spacer(Modifier.height(12.dp))
     val any = parts.any { it.second !in skip }
     Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Cancel", white(26), TEXT, null, Modifier.weight(1f)) { app.closeBring() }

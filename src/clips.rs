@@ -238,10 +238,6 @@ pub(crate) fn clip_row(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Clip,
 
 /// A choice above a list; the chosen one is lit.
 pub(crate) fn topic_chip(ui: &mut Ui, label: &str, on: bool) -> bool {
-    chip(ui, label, on).clicked()
-}
-
-fn chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let g = ui.painter().layout_no_wrap(label.into(), FontId::new(13.5, semibold()), Color32::PLACEHOLDER);
     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 34.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
@@ -249,7 +245,7 @@ fn chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     ui.painter().rect_filled(r, 9, lerp(white((22.0 + 16.0 * h) as u8), TEXT, t));
     ui.painter().galley(r.center() - g.size() / 2.0, g, lerp(TEXT, INK, t));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// One line of text around `at.x`.
@@ -482,7 +478,7 @@ impl App {
                     Some(p) if *n > 0 => p.orders.get(*n).ok_or_else(String::new).and_then(|o| youtube::channel_more(&o.1, &p.channel)),
                     _ => return Msg::Channel(id.clone(), youtube::channel(id)),
                 },
-                (_, Some(next)) => youtube::search_more(&next),
+                (_, Some(next)) => youtube::search_more(&next, if let List::Search(_, f) = &list { *f } else { Filter::default() }),
                 (List::Topic(t), None) => youtube::topic(t),
                 (List::Search(q, f), None) => youtube::search(q, *f),
             };
@@ -509,7 +505,6 @@ impl App {
                 f.clips.retain(|c| wanted(&self.lib, c));
             }
             let filter = if let List::Search(_, filter) = list { filter } else { Filter::default() };
-            f.clips.retain(|c| filter.fits(c));
             if list == List::Feed || filter.unwatched {
                 f.clips.retain(|c| !self.lib.watched.iter().any(|w| w.id == c.id));
             }
@@ -686,7 +681,7 @@ impl App {
         let end = grid(ui, &mut self.art, &self.lib, &salt, &held.found.clips, state, &mut act, |ui, art, act| {
             let found = &held.found.channels;
             if !found.is_empty() {
-                strip(ui, "channels", found.len(), vec2(172.0, 210.0), 58.0, |ui, i, r| channel_card(ui, art, &self.lib, &found[i], r, act));
+                strip(ui, "channels", found.len(), vec2(172.0, 168.0), 58.0, |ui, i, r| channel_card(ui, art, &found[i], r, act));
                 ui.add_space(20.0);
             }
             if let (List::Channel(_, n), Some(page)) = (&list, &page) {
@@ -718,28 +713,6 @@ impl App {
 
     /// What a search found, under what it can be narrowed by.
     pub(crate) fn search_page(&mut self, ui: &mut Ui, q: String) {
-        let f = &mut self.tube.filter;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            choice(ui, "Upload date", &youtube::DATES, &mut f.date);
-            choice(ui, "Length", &youtube::LENGTHS, &mut f.length);
-            let n = f.features.count_ones();
-            let label = if n == 0 { "Features".to_owned() } else { format!("Features: {n}") };
-            let resp = chip(ui, &format!("{label}  {}", icon::CARET_DOWN), n > 0);
-            egui::Popup::menu(&resp).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                for (i, (name, _)) in youtube::FEATURES.iter().enumerate() {
-                    if ticked(ui, name, f.features >> i & 1 == 1) {
-                        f.features ^= 1 << i;
-                    }
-                }
-            });
-            f.popular ^= topic_chip(ui, "Most viewed", f.popular);
-            f.unwatched ^= topic_chip(ui, "Not watched yet", f.unwatched);
-            if *f != Filter::default() && icon_btn(ui, icon::X, None, 34.0).on_hover_text("Clear filters").clicked() {
-                *f = Filter::default();
-            }
-        });
-        ui.add_space(16.0);
         self.list_page(ui, List::Search(q, self.tube.filter));
     }
 
@@ -777,7 +750,7 @@ impl App {
 }
 
 /// A channel a search found: its picture, round and large, over its name.
-fn channel_card(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Channel, r: Rect, act: &mut Option<Do>) {
+fn channel_card(ui: &mut Ui, art: &mut ArtCache, c: &Channel, r: Rect, act: &mut Option<Do>) {
     let resp = ui.interact(r, ui.id().with(&c.id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = ui.ctx().animate_bool_with_time(resp.id, ui.rect_contains_pointer(r) || resp.has_focus(), 0.15);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.name));
@@ -790,39 +763,65 @@ fn channel_card(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Channel, r: 
     }
     centered(p, pos2(r.center().x, round.bottom() + 14.0), &c.name, FontId::new(15.0, semibold()), TEXT, r.width() - 8.0);
     centered(p, pos2(r.center().x, round.bottom() + 35.0), &c.subscribers, FontId::proportional(12.5), TEXT2, r.width() - 8.0);
-    let on = lib.channels.iter().any(|s| s.id == c.id);
-    let (label, fill, color) = if on { ("Subscribed", white(26), TEXT2) } else { ("Subscribe", TEXT, INK) };
-    let g = p.layout_no_wrap(label.into(), FontId::new(13.0, semibold()), color);
-    let button = Rect::from_center_size(pos2(r.center().x, r.bottom() - 17.0), vec2(g.size().x + 28.0, 30.0));
-    let own = ui.interact(button, resp.id.with("subscribe"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let lit = ui.ctx().animate_bool_with_time(own.id, own.hovered() || own.has_focus(), 0.15);
-    p.rect_filled(button, 15, fill);
-    p.rect_filled(button, 15, if on { white((16.0 * lit) as u8) } else { black((36.0 * lit) as u8) });
-    p.galley(button.center() - g.size() / 2.0, g, color);
-    own.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
-    if own.clicked() {
-        *act = Some(Do::Subscribe(c.clone()));
-    } else if resp.clicked() {
+    if resp.clicked() {
         *act = Some(Do::Channel(c.id.clone()));
     }
 }
 
-/// A choice of the filters: what's chosen, or what it's about; its menu ticks the one that is.
-fn choice(ui: &mut Ui, name: &str, all: &[&str], at: &mut usize) {
-    let resp = chip(ui, &format!("{}  {}", if *at == 0 { name } else { all[*at] }, icon::CARET_DOWN), *at > 0);
-    egui::Popup::menu(&resp).gap(4.0).show(|ui| {
+/// What a search can be narrowed to, behind one icon: it's lit while something is.
+pub(crate) fn filters(ui: &mut Ui, f: &mut Filter) {
+    let on = *f != Filter::default();
+    let resp = icon_btn(ui, icon::SLIDERS_HORIZONTAL, on.then_some(TEXT), 40.0).on_hover_text("Filters");
+    if on {
+        ui.painter().circle_filled(resp.rect.center() + vec2(11.0, -10.0), 3.5, LINK_BLUE);
+    }
+    let of = |ui: &mut Ui, name: &str, rows: &mut dyn FnMut(&mut Ui)| {
+        ui.vertical(|ui| {
+            ui.set_width(152.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(name).font(FontId::new(14.0, semibold())).color(TEXT));
+            ui.add_space(4.0);
+            rows(ui);
+        });
+    };
+    let choice = |ui: &mut Ui, all: &[&str], at: &mut usize| {
         for (i, label) in all.iter().enumerate() {
             if ticked(ui, label, i == *at) {
                 *at = i;
             }
         }
+    };
+    egui::Popup::menu(&resp).gap(8.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                of(ui, "Upload date", &mut |ui| choice(ui, &youtube::DATES, &mut f.date));
+                of(ui, "Length", &mut |ui| choice(ui, &youtube::LENGTHS, &mut f.length));
+                of(ui, "Features", &mut |ui| {
+                    for (i, (name, _)) in youtube::FEATURES.iter().enumerate() {
+                        if ticked(ui, name, f.features >> i & 1 == 1) {
+                            f.features ^= 1 << i;
+                        }
+                    }
+                });
+                of(ui, "Show", &mut |ui| {
+                    f.popular ^= ticked(ui, "Most viewed", f.popular);
+                    f.unwatched ^= ticked(ui, "Not watched yet", f.unwatched);
+                    ui.add_space(12.0);
+                    if ui.add_enabled(*f != Filter::default(), egui::Button::new(format!("{}  Clear filters", icon::X))).clicked() {
+                        *f = Filter::default();
+                    }
+                });
+            });
+        });
     });
 }
 
 fn ticked(ui: &mut Ui, label: &str, on: bool) -> bool {
-    ui.set_min_width(172.0);
     let mark = RichText::new(icon::CHECK).color(if on { TEXT } else { Color32::TRANSPARENT });
-    ui.add(egui::Button::new((mark, label))).clicked()
+    let resp = ui.add(egui::Button::new((mark, RichText::new(label).color(if on { TEXT } else { TEXT2 }))).min_size(vec2(152.0, 30.0)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    resp.clicked()
 }
 
 /// The top of a channel's page: its banner, who it is, and what it says about itself.
