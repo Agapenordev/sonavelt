@@ -416,9 +416,35 @@ pub struct Settings {
     pub dislikes: bool,
     /// Nothing you watch is added to the history of videos.
     pub pause_history: bool,
+    /// Which sides are there; None until asked, and then both are.
+    pub sides: Option<Sides>,
+    /// With both sides there, the app opens on YouTube instead of music.
+    pub opens_youtube: bool,
+}
+
+/// What Sonavelt is used for: a side that isn't is out of sight and does nothing.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum Sides {
+    #[default]
+    Both,
+    Music,
+    YouTube,
 }
 
 impl Settings {
+    pub fn music(&self) -> bool {
+        self.sides != Some(Sides::YouTube)
+    }
+
+    pub fn youtube(&self) -> bool {
+        self.sides != Some(Sides::Music)
+    }
+
+    /// The side the app opens on.
+    pub fn starts_on_youtube(&self) -> bool {
+        self.youtube() && (self.opens_youtube || !self.music())
+    }
+
     /// The ffmpeg audio filter for the sound settings, if any; `speed` off for live streams, which can't run fast.
     pub fn audio_filter(&self, speed: bool) -> Option<String> {
         let eq = match self.eq {
@@ -470,6 +496,8 @@ impl Default for Settings {
             keep_playing: true,
             dislikes: true,
             pause_history: false,
+            sides: None,
+            opens_youtube: false,
         }
     }
 }
@@ -1131,6 +1159,19 @@ mod tests {
         lib.playlist_ids.insert("A".into(), "x".into());
         lib.rename_playlist("A", "B");
         assert_eq!(lib.playlist_ids, BTreeMap::from([("B".to_owned(), "x".to_owned())]));
+    }
+
+    #[test]
+    fn both_sides_are_there_until_one_is_chosen() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.sides.is_none() && old.music() && old.youtube());
+        let only = |sides| Settings { sides: Some(sides), ..Default::default() };
+        assert!(only(Sides::Music).music() && !only(Sides::Music).youtube());
+        assert!(!only(Sides::YouTube).music() && only(Sides::YouTube).youtube());
+        // it opens on music, unless told otherwise or there is none
+        assert!(!old.starts_on_youtube() && only(Sides::YouTube).starts_on_youtube());
+        assert!(Settings { opens_youtube: true, ..only(Sides::Both) }.starts_on_youtube());
+        assert!(!Settings { opens_youtube: true, ..only(Sides::Music) }.starts_on_youtube());
     }
 
     #[test]

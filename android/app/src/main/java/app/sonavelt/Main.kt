@@ -162,6 +162,7 @@ fun Root(app: AppState) {
             app.syncAsk?.let { SyncAskSheet(app, it.n) }
             app.syncReplace?.let { BackHandler { app.syncReplace = null }; SyncReplaceSheet(app, it) }
             app.tour?.let { TourOverlay(app, it) }
+            if (app.lib.settings.sides == null) SidesPage(app)
         }
     }
 }

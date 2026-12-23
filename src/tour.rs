@@ -68,8 +68,8 @@ fn dim_around(hole: Rect, screen: Rect, color: Color32) -> egui::Shape {
 }
 
 /// The next step after a press: Some(step), or None when the tour is over.
-fn after(step: usize, forward: bool) -> Option<usize> {
-    if forward { (step + 1 < STEPS.len()).then_some(step + 1) } else { Some(step.saturating_sub(1)) }
+fn after(step: usize, forward: bool, steps: usize) -> Option<usize> {
+    if forward { (step + 1 < steps).then_some(step + 1) } else { Some(step.saturating_sub(1)) }
 }
 
 impl App {
@@ -88,14 +88,16 @@ impl App {
 
     /// Draws the tour over everything, if one is on, and takes all input while it is.
     pub(crate) fn tour(&mut self, ctx: &egui::Context) {
-        if self.tour.is_none() && self.lib.tour_pending && (self.tools_missing.is_empty() || self.tools_later) {
+        if self.tour.is_none() && self.lib.tour_pending && self.tube.side == tube::Side::Music && (self.tools_missing.is_empty() || self.tools_later) {
             self.start_tour();
         }
         let accent = self.aura.accent;
+        // nothing to switch between without YouTube
+        let steps: Vec<_> = STEPS.into_iter().filter(|s| s.0 != Some("sides") || self.lib.settings.youtube()).collect();
         let Some(tour) = &mut self.tour else { return };
         let screen = ctx.content_rect();
         let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.1)));
-        let (place, title, words) = STEPS[tour.step];
+        let (place, title, words) = steps[tour.step];
         let target = place.and_then(|k| self.marks.get(k)).map(|r| r.expand(6.0)).unwrap_or(Rect::from_center_size(screen.center(), Vec2::ZERO));
         let shown = tour.shown.get_or_insert(target);
         let k = 1.0 - (-dt * 12.0).exp();
@@ -131,7 +133,7 @@ impl App {
                         ui.add_space(6.0);
                     } else {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-                        for i in 1..STEPS.len() {
+                        for i in 1..steps.len() {
                             let c = pos2(r.left() + 3.0 + (i - 1) as f32 * 14.0, r.center().y);
                             ui.painter().circle_filled(c, 3.0, if i == step { accent } else { white(40) });
                         }
@@ -141,7 +143,7 @@ impl App {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let last = step + 1 == STEPS.len();
+                        let last = step + 1 == steps.len();
                         if !last && ui.add(egui::Label::new(RichText::new("Skip tour").size(13.0).color(MUTED)).sense(Sense::click())).clicked() {
                             skip = true;
                         }
@@ -179,7 +181,7 @@ impl App {
             return self.end_tour();
         }
         if let Some(forward) = go {
-            match after(step, forward) {
+            match after(step, forward, steps.len()) {
                 Some(n) if n != step => {
                     if let Some(tour) = &mut self.tour {
                         tour.step = n;
@@ -199,10 +201,10 @@ mod tests {
 
     #[test]
     fn the_tour_goes_both_ways_and_ends_after_the_last_step() {
-        assert_eq!(after(0, true), Some(1));
-        assert_eq!(after(0, false), Some(0));
-        assert_eq!(after(3, false), Some(2));
-        assert_eq!(after(STEPS.len() - 1, true), None);
+        assert_eq!(after(0, true, 8), Some(1));
+        assert_eq!(after(0, false, 8), Some(0));
+        assert_eq!(after(3, false, 8), Some(2));
+        assert_eq!(after(7, true, 8), None);
     }
 
     #[test]

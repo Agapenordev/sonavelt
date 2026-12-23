@@ -56,7 +56,7 @@ private val STEPS = listOf(
 @Composable
 fun TourOverlay(app: AppState, step: Int) {
     // a stop whose place isn't on screen (no song in the player yet) is left out
-    val stops = STEPS.filter { it.first == null || app.marks[it.first] != null }
+    val stops = STEPS.filter { it.first == null || app.marks[it.first] != null && (it.first != "sides" || app.lib.settings.youtube) }
     val (place, title, words) = stops.getOrNull(step) ?: return LaunchedEffect(Unit) { app.endTour() }
     val last = step == stops.lastIndex
     BackHandler { app.endTour() }

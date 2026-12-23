@@ -344,7 +344,7 @@ fun TabHeader(app: AppState, title: String, meta: String? = null) = Column {
 fun TopRow(app: AppState) = Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
     LogoMark(Modifier.size(28.dp))
     T("Sonavelt", 19, TEXT, SemiBold, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
-    ModeButton(app)
+    if (app.lib.settings.run { music && youtube }) ModeButton(app)
     Spacer(Modifier.weight(1f))
     TopButtons(app)
 }

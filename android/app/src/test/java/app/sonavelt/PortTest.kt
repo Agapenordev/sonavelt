@@ -34,6 +34,17 @@ class PortTest {
         assertTrue(lib.dismissed(yt("Sahara (Phonk)", "x")) && !lib.dismissed(yt("Runaway", "AURORA")))
     }
 
+    @Test fun bothSidesAreThereUntilOneIsChosen() {
+        val old = Library.json.decodeFromString<Library>("""{"settings":{}}""").settings
+        assertTrue(old.sides == null && old.music && old.youtube)
+        val music = Library.json.decodeFromString<Library>("""{"settings":{"sides":"Music"}}""").settings
+        assertTrue(music.music && !music.youtube)
+        assertTrue(old.copy(sides = Sides.YouTube).let { it.youtube && !it.music })
+        // it opens on music, unless told otherwise or there is none
+        assertTrue(!old.startsOnYoutube && old.copy(sides = Sides.YouTube).startsOnYoutube && old.copy(opensYoutube = true).startsOnYoutube)
+        assertFalse(music.copy(opensYoutube = true).startsOnYoutube)
+    }
+
     @Test fun pictureCacheDropsWhatWasUsedLongestAgo() {
         val dir = java.nio.file.Files.createTempDirectory("art").toFile()
         listOf("new" to 3, "old" to 1, "mid" to 2).forEach { (name, day) -> java.io.File(dir, name).apply { writeBytes(ByteArray(100)); setLastModified(day * 86_400_000L) } }

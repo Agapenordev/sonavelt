@@ -149,13 +149,13 @@ impl App {
         list.into_iter().take(n).map(|(name, _)| name).collect()
     }
 
-    /// An album's songs: from your library when you have it, else from the albums for you.
+    /// An album's songs: from your files when you have it there, else all that are on it, not only the ones you played.
     pub(crate) fn album_songs(&self, name: &str) -> Vec<Track> {
         let own: Vec<Track> = self.your_songs().into_iter().filter(|t| t.album.as_deref() == Some(name)).collect();
-        if !own.is_empty() {
-            return own;
+        match self.album_picks.iter().find(|a| a.title == name) {
+            Some(a) if !own.iter().any(|t| matches!(t.source, Source::Local(_))) => a.tracks.clone(),
+            _ => own,
         }
-        self.album_picks.iter().find(|a| a.title == name).map(|a| a.tracks.clone()).unwrap_or_default()
     }
 
     pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
@@ -168,9 +168,11 @@ impl App {
             return self.empty_state(ui, empty::Ghost::Notes, "No new songs", &[empty::Go::Search, empty::Go::Import]);
         }
         let from = if self.home.seeded { "picked from what you play" } else { "popular right now" };
+        let top = ui.cursor().min;
         self.header(ui, "Songs", &format!("{} new to you, {from}", count(self.songs.len(), "song")));
-        self.play_buttons(ui, View::Songs);
-        ui.add_space(20.0);
+        // play at the right end of the title's line, so the songs start right under it
+        let right = Rect::from_min_max(top, pos2(ui.max_rect().right() - 12.0, ui.cursor().top() - 24.0));
+        self.play_buttons(&mut ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(Align::Center))), View::Songs);
         self.list(ui, View::Songs);
     }
 
@@ -359,14 +361,10 @@ impl App {
             }
             return;
         }
-        let saved = self.lib.playlists.contains_key(name);
-        let pick = !saved && release.is_some();
         ui.horizontal(|ui| {
             self.play_buttons(ui, View::Album(name.to_string()));
-            if pick && pill(ui, &format!("{}  Save to your playlists", icon::PLUS), white(26), TEXT).clicked() {
-                self.lib.playlists.insert(name.to_string(), self.songs.clone());
-                self.lib.save();
-                self.toast(format!("Saved {name} to your playlists"));
+            if release.is_some() {
+                self.keep_button(ui, name, &self.songs.clone());
             }
             filter_box(ui, &mut self.filter);
         });

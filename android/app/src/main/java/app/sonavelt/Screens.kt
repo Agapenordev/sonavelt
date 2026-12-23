@@ -6,6 +6,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.offset
@@ -40,6 +42,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -232,7 +236,7 @@ fun YouTubePage(app: AppState) {
         // a pasted playlist link: keep it as a Sonavelt playlist
         val url = app.ytQuery.trim()
         if ((spotifyLink(url) != null || url.startsWith("http") && "list=" in url) && "import" !in app.busy) {
-            Box(Modifier.padding(top = 12.dp)) { Pill("Save as playlist", white(26), TEXT, Ic.PLAYLIST) { focus.clearFocus(); app.importLink(url) } }
+            Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.CenterEnd) { HeartBtn(false, 22) { focus.clearFocus(); app.importLink(url) } }
         }
         Spacer(Modifier.height(20.dp))
     }
@@ -549,8 +553,7 @@ fun MixPage(app: AppState, i: Int) {
         item {
             CoverHeader(app, mix.tracks.take(4), "Made for you", mix.title, count(mix.tracks.size, "song"))
             PlayButtons(app, { mix.tracks }) {
-                if (mix.title in app.lib.playlists) IconBtn(Ic.CHECK, app.accent, 44.dp, 22) { app.go(View.Playlist(mix.title)) }
-                else IconBtn(Ic.PLUS, null, 44.dp, 22) { app.savePlaylistOf(mix.title, mix.tracks) }
+                HeartBtn(mix.title in app.lib.playlists, 22) { app.keep(mix.title, mix.tracks) }
             }
         }
         trackRows(app, mix.tracks, View.Mix(i), suggested = true)
@@ -614,6 +617,54 @@ private fun SettingRow(title: String, desc: String, below: Boolean = false, cont
     }
 }
 
+@Composable
+private fun PrivateRow(app: AppState) = SettingRow("Private session", "Nothing is remembered while it's on") { Toggle(app.private) { app.togglePrivate() } }
+
+/** What you've hidden from the picks and the videos, and a way to have it all back. */
+@Composable
+private fun HiddenRow(app: AppState) {
+    val fb = app.lib.feedback
+    val songs = "${count(fb.hidden.size, "song")} and ${count(fb.hiddenArtists.size, "artist")} hidden from Home, ${count(fb.unliked.size, "song")} un-hearted"
+    val videos = "${count(fb.hiddenVideos.size, "video")} and ${count(fb.hiddenChannels.size, "channel")}"
+    val what = if (!app.lib.settings.music) videos else if (fb.hiddenVideos.isEmpty() && fb.hiddenChannels.isEmpty()) songs else "$songs. On YouTube, $videos"
+    SettingRow("What you've hidden", what) { Pill("Reset", white(26), TEXT) { app.resetFeedback() } }
+}
+
+/** Asked once, of everyone: a new install, and one from before there was YouTube. */
+@Composable
+fun SidesPage(app: AppState) = Column(
+    Modifier.fillMaxSize().background(INK).tap {}.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 48.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    // both sides were picked: which one opens first?
+    var first by remember { mutableStateOf(false) }
+    BackHandler(first) { first = false }
+    T(if (first) "Which one should open first?" else "What do you want to use?", 28, TEXT, SemiBold, lines = 2)
+    T("You can change this in Settings later", 15, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 12.dp))
+    val notes = Ic.MUSIC_NOTES to TEXT
+    val tube = Ic.YOUTUBE_LOGO to VIDEO_RED
+    val cards = if (first) listOf(
+        Triple("Music", listOf(notes)) { app.use(Sides.Both) },
+        Triple("YouTube", listOf(tube)) { app.updateSettings { it.copy(opensYoutube = true) }; app.use(Sides.Both); app.side(true) },
+    ) else listOf(
+        Triple("Music and YouTube", listOf(notes, tube)) { first = true },
+        Triple("Only music", listOf(notes)) { app.use(Sides.Music) },
+        Triple("Only YouTube", listOf(tube)) { app.use(Sides.YouTube) },
+    )
+    for ((label, marks, pick) in cards) {
+        val src = remember { MutableInteractionSource() }
+        val h = pressed(src)
+        val shape = RoundedCornerShape(14.dp)
+        Column(
+            Modifier.fillMaxWidth().clip(shape).background(white((14 + 14 * h).toInt())).border(1.dp, HAIR, shape).tap(src) { pick() }.padding(vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(Modifier.height(40.dp), Arrangement.spacedBy(24.dp), Alignment.CenterVertically) { marks.forEach { (glyph, color) -> FillIcon(glyph, if (color == TEXT) 32 else 38, color) } }
+            T(label, 16, TEXT, SemiBold, modifier = Modifier.padding(top = 12.dp))
+        }
+    }
+}
+
 private val CATEGORIES = listOf(
     Triple(Category.Profile, Ic.USER, "Your picture, name and sync"),
     Triple(Category.Appearance, Ic.PALETTE, "Background and colors"),
@@ -626,7 +677,8 @@ private val CATEGORIES = listOf(
 fun SettingsPage(app: AppState) = Page {
     item {
         Header("Settings")
-        for ((cat, glyph, sub) in CATEGORIES) {
+        val s = app.lib.settings
+        for ((cat, glyph, sub) in CATEGORIES.filter { (it.first != Category.Music || s.music) && (it.first != Category.YouTube || s.youtube) }) {
             val src = remember { MutableInteractionSource() }
             val h = pressed(src)
             Row(
@@ -693,7 +745,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     Panel("Listening") {
                         SettingRow("Keep playing", "Similar songs follow the queue") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
-                        SettingRow("Private session", "Nothing is remembered while it's on") { Toggle(app.private) { app.togglePrivate() } }
+                        PrivateRow(app)
                         SettingRow("Skip parts without music", "Intros and outros of music videos, from SponsorBlock") {
                             Toggle(s.skipOfftopic) { set { it.copy(skipOfftopic = !it.skipOfftopic) } }
                         }
@@ -701,9 +753,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     Panel("Recommendations") {
                         val fb = app.lib.feedback
-                        SettingRow("What you've hidden", "${count(fb.hidden.size, "song")} and ${count(fb.hiddenArtists.size, "artist")} hidden from Home, ${count(fb.unliked.size, "song")} un-hearted" + if (fb.hiddenVideos.isEmpty() && fb.hiddenChannels.isEmpty()) "" else ". On YouTube, ${count(fb.hiddenVideos.size, "video")} and ${count(fb.hiddenChannels.size, "channel")}") {
-                            Pill("Reset", white(26), TEXT) { app.resetFeedback() }
-                        }
+                        HiddenRow(app)
                         SettingRow("Blocked genres", "", below = true) {
                             Column {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -729,12 +779,18 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     Panel("Watching") {
                         SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
+                        // on the Music page otherwise, which isn't there
+                        if (!s.music) { PrivateRow(app); HiddenRow(app) }
                     }
                 }
                 Category.General -> {
                     val u = app.update
                     Panel(null) {
-                        SettingRow("Your files", "") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
+                        SettingRow("Use", "", below = true) {
+                            Segmented(s.sides ?: Sides.Both, listOf(Sides.Both to "Both", Sides.Music to "Only music", Sides.YouTube to "Only YouTube")) { app.use(it) }
+                        }
+                        if (s.music && s.youtube) SettingRow("Start with", "") { Segmented(s.opensYoutube, listOf(false to "Music", true to "YouTube")) { on -> set { it.copy(opensYoutube = on) } } }
+                        if (s.music) SettingRow("Your files", "") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
                         SettingRow(
                             "Sonavelt $VERSION",
                             when (u) {
@@ -756,7 +812,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                         SettingRow("Replay cache", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB") {
                             Pill("Clear", white(26), TEXT) { app.clearCache() }
                         }
-                        SettingRow("Tour", "") { Pill("Start", white(26), TEXT) { app.startTour() } }
+                        if (s.music) SettingRow("Tour", "") { Pill("Start", white(26), TEXT) { app.startTour() } }
                     }
                 }
             }

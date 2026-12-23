@@ -241,7 +241,7 @@ private fun ListHead(app: AppState, view: View, name: String, clips: List<Clip>)
     Row(Modifier.padding(top = 14.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         RoundPlay(TEXT) { app.tube.playThrough(view, null) }
         IconBtn(Ic.SHUFFLE, null, 44.dp, 22) { app.tube.playThrough(view, null, mix = true) }
-        if (view is View.LinkedList) Pill("Save playlist", white(26), TEXT, Ic.PLUS) { app.keepLinked(name, clips) }
+        if (view is View.LinkedList) HeartBtn(false, 22) { app.keepLinked(name, clips) }
     }
 }
 

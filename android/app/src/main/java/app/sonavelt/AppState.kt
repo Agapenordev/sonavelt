@@ -210,13 +210,13 @@ class AppState(val ctx: Context) {
     var rev by mutableIntStateOf(0)
     val lib: Library get() { rev; return raw }
 
-    val stack = mutableStateListOf<View>(View.Home)
+    val stack = mutableStateListOf(if (raw.settings.startsOnYoutube) View.Videos else View.Home)
     val view get() = stack.last()
     /** The YouTube side is on screen. The other side's pages wait in `aside`. */
     val onVideos get() = stack.first().videos == true
     /** When the sides were last switched, for the button to change its icon. */
     var swapped = 0L; private set
-    private var aside = listOf<View>(View.Videos)
+    private var aside = listOf(if (raw.settings.startsOnYoutube) View.Home else View.Videos)
     val tube = Tube(this)
     /** What the notification and headset buttons act on: the music or the video, whichever was started last. */
     val leading: Player get() = tube.player?.takeIf { tube.lead } ?: player
@@ -367,20 +367,14 @@ class AppState(val ctx: Context) {
         // audio effects take 20-350 ms to set up: not before the first frame
         val session = player.audioSessionId
         main.launch(Dispatchers.Default) { playback.applySound(raw.settings, session) }
-        if (home.stale()) refreshHome()
-        // so the albums on Discover open ready
-        main.launch { delay(2000); findAlbums() }
         // pick up where you left off: last song loaded, paused, ready to start at once
-        raw.recent.firstOrNull()?.let { t ->
+        if (raw.settings.music) raw.recent.firstOrNull()?.let { t ->
             setQueue(listOf(t), 0, (raw.resume * 1000).toLong())
             current = t
             fetchLyrics()
             warmUp(listOf(t))
         } ?: warmHome()
-        // once a day, every station list and its logos, saved so the Radio page opens ready
-        if (radioListsStale(ctx.cacheDir)) main.launch(Dispatchers.IO) {
-            (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
-        }
+        wakeMusic()
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
         main.launch {
             // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
@@ -391,11 +385,44 @@ class AppState(val ctx: Context) {
             }
             showAvatar()
         }
-        // a new library starts with the tour, once the first page is up
-        if (raw.tourPending) main.launch { delay(900); tour = 0 }
+        offerTour()
         if (raw.loadFailed || (firstRun && sync != null)) setAside()
         if (hadSync && sync == null) toast("Couldn't read the sync key, so sync is off. Join again from your other device")
         checkUpdate(quiet = true)
+    }
+
+    /** What the music side reads ahead, so its pages open ready. Nothing while it isn't used. */
+    private fun wakeMusic() {
+        if (!raw.settings.music) return
+        if (home.stale()) refreshHome()
+        main.launch { delay(2000); findAlbums() }
+        // once a day, every station list and its logos
+        if (radioListsStale(ctx.cacheDir)) main.launch(Dispatchers.IO) {
+            (listOf("" to false) + GENRES.map { it to true }).forEach { (q, tag) -> runCatching { ArtCache.warmDisk(radioSearch(ctx.cacheDir, q, tag)) } }
+        }
+    }
+
+    /** Only this side, or both. A side that goes stops playing, and Settings stays open. */
+    fun use(sides: Sides) {
+        val before = raw.settings
+        updateSettings { it.copy(sides = sides) }
+        val now = raw.settings
+        if (if (onVideos) !now.youtube else !now.music) {
+            if (onVideos) tube.close() else if (playing) togglePlay()
+            val settings = stack.filter { it.videos == null }
+            aside = listOf(if (onVideos) View.Videos else View.Home)
+            val root = if (onVideos) View.Home else View.Videos
+            stack.clear(); stack.addAll(listOf(root) + settings)
+            pageDir = 0
+            entered()
+        }
+        if (now.music && (before.sides == null || !before.music)) wakeMusic()
+        if (before.sides == null && raw.tourPending) { if (now.music) offerTour() else { raw.tourPending = false; changed() } }
+    }
+
+    /** A new library starts with the tour, once a page of the music side, which it is of, is up. */
+    private fun offerTour() {
+        if (raw.tourPending && raw.settings.sides != null) main.launch { delay(700); if (raw.tourPending && !onVideos && tour == null) tour = 0 }
     }
 
     // ---------- library and navigation ----------
@@ -420,7 +447,7 @@ class AppState(val ctx: Context) {
     }
 
     fun go(v: View) {
-        if (view == v) return
+        if (view == v || (if (v.videos == true) !raw.settings.youtube else v.videos == false && !raw.settings.music)) return
         if (v.videos == !onVideos) { swap(); if (view == v) return entered() }
         stack.add(v)
         pageDir = 1
@@ -428,7 +455,7 @@ class AppState(val ctx: Context) {
     }
 
     /** Between Music and YouTube: each side is as you left it. */
-    fun side(videos: Boolean) { if (videos != onVideos) { swap(); entered() } }
+    fun side(videos: Boolean) { if (videos != onVideos) { swap(); entered(); offerTour() } }
 
     private fun swap() {
         val there = aside
@@ -603,9 +630,12 @@ class AppState(val ctx: Context) {
         if (yours.isNotEmpty()) task("ideas") { io { relatedArtists(yours) }.onSuccess { artistIdeas = it } }
     }
 
-    /** An album's songs: from your library when you have it, else from the albums for you. */
-    fun albumSongs(name: String): List<Track> =
-        yourSongs().filter { it.album == name }.ifEmpty { albumPicks.firstOrNull { it.title == name }?.tracks.orEmpty() }
+    /** An album's songs: from your files when you have it there, else all that are on it, not only the ones you played. */
+    fun albumSongs(name: String): List<Track> {
+        val own = yourSongs().filter { it.album == name }
+        val pick = albumPicks.firstOrNull { it.title == name }
+        return if (pick != null && own.all { it.isYouTube }) pick.tracks else own
+    }
 
     fun findAlbumSongs(name: String) {
         val a = albumPicks.firstOrNull { it.title == name && it.tracks.isEmpty() } ?: return
@@ -972,7 +1002,7 @@ class AppState(val ctx: Context) {
     private var syncAsked = false
 
     fun refreshHome() {
-        if ("home" in busy) return
+        if ("home" in busy || !raw.settings.music) return
         homeTried = nowSecs()
         val taste = taste(raw)
         task("home") {
@@ -1313,10 +1343,13 @@ class AppState(val ctx: Context) {
         toast("Cleared the replay cache")
     }
 
-    fun savePlaylistOf(title: String, tracks: List<Track>) {
-        raw.playlists[title] = tracks.toMutableList()
+    /** The heart of an album or a mix: keeps it in your library as a playlist, or lets go of it. One you changed is yours: it's opened. */
+    fun keep(title: String, tracks: List<Track>) {
+        val kept = raw.playlists[title]
+        if (kept != null && kept.map { it.key } != tracks.map { it.key }) return go(View.Playlist(title))
+        if (kept != null) raw.deletePlaylist(title) else raw.playlists[title] = tracks.toMutableList()
         changed()
-        toast("Saved $title to your playlists")
+        toast(if (kept != null) "Removed $title from your library" else "Saved $title to your library")
     }
 
     fun moveQueue(from: Int, to: Int) {

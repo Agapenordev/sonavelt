@@ -475,6 +475,8 @@ struct App {
     tools_install: Option<(Arc<Mutex<&'static str>>, Arc<AtomicU32>)>,
     tools_error: Option<String>,
     tools_later: bool,
+    /// Both sides were picked, and which one opens first is being asked
+    ask_first: bool,
     /// Seconds to start the restored last song at, until something is played.
     resume: Option<f64>,
     /// The song that's ending while the next one fades in, and when the fade started.
@@ -642,6 +644,7 @@ impl App {
             tools_install: None,
             tools_error: None,
             tools_later: false,
+            ask_first: false,
             resume: None,
             offtopic: HashMap::new(),
             fading: None,
@@ -767,9 +770,6 @@ impl App {
         app.spawn("tools", || Msg::ToolsMissing(tools::missing()));
         app.spawn("yt-dlp", || Msg::YtDlpRefreshed(tools::refresh_ytdlp()));
         app.check_update(true);
-        if app.home.stale() {
-            app.refresh_home();
-        }
         // resume where you left off: restore queue if saved, else last song, paused and ready
         if !app.lib.queue.is_empty() {
             app.queue = app.lib.queue.clone();
@@ -777,24 +777,42 @@ impl App {
             let t = app.queue[app.qpos].clone();
             app.current = Some(t.clone());
             app.resume = (app.lib.resume > 0.0 && app.lib.recent.iter().any(|r| r.source == t.source)).then_some(app.lib.resume);
-            app.fetch_lyrics();
-            app.warm_up(&[t]);
+            if app.lib.settings.music() {
+                app.fetch_lyrics();
+                app.warm_up(&[t]);
+            }
         } else if let Some(t) = app.lib.recent.first().cloned() {
             app.queue = vec![t.clone()];
             app.current = Some(t.clone());
             app.resume = (app.lib.resume > 0.0).then_some(app.lib.resume);
-            app.fetch_lyrics();
-            app.warm_up(&[t]);
+            if app.lib.settings.music() {
+                app.fetch_lyrics();
+                app.warm_up(&[t]);
+            }
         }
-        app.warm_home();
-        app.load_picks();
-        // so the Albums page opens ready
-        app.find_albums();
+        app.wake_music();
+        if app.lib.settings.starts_on_youtube() {
+            app.set_side(tube::Side::YouTube);
+        }
+        app
+    }
+
+    /// What the music side reads ahead, so its pages open ready. Nothing while it isn't used.
+    fn wake_music(&mut self) {
+        if !self.lib.settings.music() {
+            return;
+        }
+        if self.home.stale() && !self.busy.contains("home") {
+            self.refresh_home();
+        }
+        self.warm_home();
+        self.load_picks();
+        self.find_albums();
         // once a day, every station list and its logos, saved so the Radio page opens ready
         if sources::radio_lists_stale() {
             // on a first run Our picks has only the built-in stations until the most loved list is in
             let first = sources::radio_cached("", false).is_none();
-            let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
             std::thread::spawn(move || {
                 for (q, by_tag) in std::iter::once(("", false)).chain(GENRES.iter().map(|&(tag, _)| (tag, true))) {
                     if let Ok(list) = sources::radio_search(q, by_tag) {
@@ -807,7 +825,6 @@ impl App {
                 }
             });
         }
-        app
     }
 
     fn spawn(&mut self, tag: &'static str, f: impl FnOnce() -> Msg + Send + 'static) {
@@ -1274,8 +1291,7 @@ impl App {
     }
 
     fn set_view(&mut self, v: View) {
-        self.side_of(&v);
-        if self.view != v {
+        if self.side_of(&v) && self.view != v {
             self.page_dir = if matches!(v, View::Mix(_) | View::Artist(_) | View::Album(_)) { 1.0 } else { 0.0 };
             self.fwd.clear();
             self.back.push(std::mem::replace(&mut self.view, v));
@@ -1977,7 +1993,7 @@ impl App {
                     }
                     let back = up && self.offline;
                     self.offline = !up;
-                    if back && self.home.stale() {
+                    if back && self.home.stale() && self.lib.settings.music() {
                         self.refresh_home();
                     }
                 }
@@ -2208,7 +2224,7 @@ impl App {
                 self.lib.listened_to(&t);
             }
         }
-        if self.home_again && !self.busy.contains("home") {
+        if self.home_again && !self.busy.contains("home") && self.lib.settings.music() {
             self.home_again = false;
             self.refresh_home();
         }
@@ -2369,6 +2385,13 @@ impl App {
                 Action::Favorite | Action::Lyrics | Action::Queue => return,
                 _ => {}
             }
+        }
+        let about_songs = matches!(
+            action,
+            Action::PlayPause | Action::SeekBack | Action::SeekForward | Action::Next | Action::Prev | Action::Favorite | Action::Lyrics | Action::Queue
+        );
+        if about_songs && !self.lib.settings.music() {
+            return;
         }
         match action {
             Action::PlayPause => self.toggle_play(),
@@ -3590,6 +3613,34 @@ impl App {
         .response
     }
 
+    /// A heart that keeps an album or a mix in your library as a playlist, and lets go of it again.
+    fn keep_button(&mut self, ui: &mut Ui, name: &str, songs: &[Track]) {
+        let kept = self.lib.playlists.get(name);
+        // one you changed is yours: it's opened, not thrown away
+        let own = kept.is_some_and(|k| k.len() != songs.len() || k.iter().zip(songs).any(|(a, b)| a.key() != b.key()));
+        let kept = kept.is_some();
+        let tip = if own {
+            "Open in your library"
+        } else if kept {
+            "Remove from your library"
+        } else {
+            "Save to your library"
+        };
+        if !heart_btn(ui, kept).on_hover_text(tip).clicked() {
+            return;
+        }
+        if own {
+            return self.set_view(View::Playlist(name.to_owned()));
+        }
+        if kept {
+            self.lib.delete_playlist(name);
+        } else {
+            self.lib.playlists.insert(name.to_owned(), songs.to_vec());
+        }
+        self.lib.save();
+        self.toast(if kept { format!("Removed {name} from your library") } else { format!("Saved {name} to your library") });
+    }
+
     /// Now playing, the whole window: the cover with the song and its controls on the left, lyrics on the right.
     fn now_playing(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
@@ -4238,7 +4289,7 @@ impl App {
                         && q.contains("list=")
                         && !self.yt.is_empty()
                         && !self.busy.contains("import")
-                        && pill(ui, &format!("{}  Save as playlist", icon::PLAYLIST), white(26), TEXT).clicked()
+                        && heart_btn(ui, false).on_hover_text("Save as playlist").clicked()
                     {
                         let (tracks, url) = (self.yt.clone(), q.clone());
                         self.spawn("import", move || Msg::Imported(sources::youtube_playlist_title(&url), tracks));
@@ -4326,15 +4377,7 @@ impl App {
                 self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
                 ui.horizontal(|ui| {
                     self.play_buttons(ui, View::Mix(i));
-                    if self.lib.playlists.contains_key(&mix.title) {
-                        if pill(ui, &format!("{}  In your playlists", icon::CHECK), white(26), TEXT).clicked() {
-                            self.set_view(View::Playlist(mix.title.clone()));
-                        }
-                    } else if pill(ui, &format!("{}  Save to your playlists", icon::PLUS), white(26), TEXT).clicked() {
-                        self.lib.playlists.insert(mix.title.clone(), mix.tracks.clone());
-                        self.lib.save();
-                        self.toast(format!("Saved {} to your playlists", mix.title));
-                    }
+                    self.keep_button(ui, &mix.title, &mix.tracks);
                 });
                 ui.add_space(20.0);
                 self.list(ui, View::Mix(i));
@@ -4355,6 +4398,10 @@ impl eframe::App for App {
             self.setup(&ctx);
             return;
         }
+        if self.lib.settings.sides.is_none() {
+            return self.ask_sides(&ctx);
+        }
+        self.keep_to_sides();
         if self.tour.is_none() {
             self.keys(&ctx);
         }
@@ -6059,7 +6106,7 @@ impl App {
         if self.mpris.is_none() && self.discord.is_none() {
             return;
         }
-        let status = match (&self.engine, &self.current) {
+        let status = match (&self.engine, self.song()) {
             (Ok(e), Some(_)) if e.active() && !e.paused() => "Playing",
             (_, Some(_)) => "Paused", // a loaded song is resumable, so media keys can start it
             _ => "Stopped",
@@ -6073,7 +6120,7 @@ impl App {
             }
             return;
         }
-        let now = match &self.current {
+        let now = match self.song() {
             None => mpris::Now { status, volume: self.lib.volume as f64, ..Default::default() },
             Some(t) => {
                 let (title, artist, album) = match (&t.source, &self.radio_now) {
@@ -6246,6 +6293,8 @@ impl App {
             tray::TrayCmd::Next if self.tube.lead => self.next_video(),
             tray::TrayCmd::Prev if self.tube.lead => self.seek_video(0.0),
             tray::TrayCmd::SeekTo(t) if self.tube.lead => self.seek_video(t),
+            // only YouTube, with no video open
+            tray::TrayCmd::Toggle | tray::TrayCmd::Next | tray::TrayCmd::Prev | tray::TrayCmd::SeekTo(_) if !self.lib.settings.music() => {}
             tray::TrayCmd::Toggle => self.toggle_play(),
             tray::TrayCmd::Next => self.next(false),
             tray::TrayCmd::Prev => self.prev(),
@@ -6340,6 +6389,67 @@ impl App {
         });
     }
 
+    /// Asked once, of everyone: a new install, and one from before there was YouTube.
+    fn ask_sides(&mut self, ctx: &egui::Context) {
+        use library::Sides;
+        let accent = self.aura.accent;
+        let mut pick = None;
+        egui::Modal::new("sides".into()).frame(lists::window_frame()).show(ctx, |ui| {
+            ui.set_width(584.0);
+            let title = if self.ask_first { "Which one should open first?" } else { "What do you want to use?" };
+            ui.label(RichText::new(title).font(FontId::new(28.0, semibold())).color(TEXT));
+            ui.label(RichText::new("You can change this in Settings later").color(TEXT2));
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let both = [(egui_phosphor::fill::MUSIC_NOTES, 34.0, TEXT), (egui_phosphor::fill::YOUTUBE_LOGO, 40.0, VIDEO_RED)];
+                let (notes, tube) = (&both[..1], &both[1..]);
+                let cards = if self.ask_first {
+                    vec![((Sides::Both, false), "Music", notes), ((Sides::Both, true), "YouTube", tube)]
+                } else {
+                    vec![
+                        ((Sides::Both, false), "Music and YouTube", &both[..]),
+                        ((Sides::Music, false), "Only music", notes),
+                        ((Sides::YouTube, false), "Only YouTube", tube),
+                    ]
+                };
+                let w = (ui.available_width() - 12.0 * (cards.len() - 1) as f32) / cards.len() as f32;
+                for (choice, label, marks) in cards {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 148.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+                    let p = ui.painter();
+                    p.rect_filled(r, 12, white((14.0 + 14.0 * h) as u8));
+                    p.rect_stroke(r, 12, Stroke::new(1.5, accent.gamma_multiply(h)), egui::StrokeKind::Inside);
+                    let from = r.center().x - (marks.len() - 1) as f32 * 28.0;
+                    for (i, (ic, size, color)) in marks.iter().enumerate() {
+                        let at = pos2(from + i as f32 * 56.0, r.top() + 62.0);
+                        p.text(at, egui::Align2::CENTER_CENTER, ic, FontId::new(*size, filled()), *color);
+                    }
+                    p.text(pos2(r.center().x, r.bottom() - 32.0), egui::Align2::CENTER_CENTER, label, FontId::new(15.0, semibold()), TEXT);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        pick = Some(choice);
+                    }
+                }
+            });
+        });
+        if self.ask_first && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ask_first = false;
+        } else if pick.is_some_and(|(sides, _)| sides == Sides::Both) && !self.ask_first {
+            self.ask_first = true;
+        } else if let Some((sides, youtube)) = pick {
+            self.lib.settings.sides = Some(sides);
+            self.lib.settings.opens_youtube = youtube;
+            if youtube {
+                self.set_side(tube::Side::YouTube);
+            }
+            // the tour is of the music side
+            self.lib.tour_pending &= sides != Sides::YouTube;
+            self.lib.save();
+            self.wake_music();
+        }
+    }
+
     /// Without ffmpeg and yt-dlp nothing plays: offer to download them, instead of a list of commands.
     fn tools_modal(&mut self, ctx: &egui::Context) {
         if self.tools_missing.is_empty() || self.tools_later {
@@ -6353,7 +6463,7 @@ impl App {
                 ui.set_width(520.0);
                 ui.label(RichText::new("One more step").font(FontId::new(24.0, semibold())).color(TEXT));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Sonavelt needs a few free programs to play music, about 200 MB").color(TEXT2));
+                ui.label(RichText::new("Sonavelt needs a few free programs, about 200 MB").color(TEXT2));
                 ui.add_space(16.0);
                 for name in NEEDED_TOOLS.iter().filter(|(n, _)| missing.contains(n)) {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
@@ -6555,15 +6665,17 @@ impl App {
         let before = self.lib.settings.clone();
         let accent = self.aura.accent;
         let narrow = ui.available_width() < 720.0;
+        let categories: Vec<_> =
+            CATEGORIES.into_iter().filter(|c| (c.0 != Category::Music || before.music()) && (c.0 != Category::YouTube || before.youtube())).collect();
         // categories and panels as one block in the middle of the page, so a wide window has no empty side
         let side = ((ui.available_width() - 1120.0) / 2.0).max(0.0).round();
         let area = ui.available_rect_before_wrap().shrink2(vec2(side, 0.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             self.header(ui, "Settings", "");
             if narrow {
-                let (_, icon, name) = *CATEGORIES.iter().find(|c| c.0 == self.category).unwrap();
+                let (_, icon, name) = *categories.iter().find(|c| c.0 == self.category).unwrap_or(&categories[0]);
                 egui::ComboBox::from_id_salt("category").selected_text(format!("{icon}  {name}")).width(224.0).show_ui(ui, |ui| {
-                    for (category, icon, name) in CATEGORIES {
+                    for &(category, icon, name) in &categories {
                         ui.selectable_value(&mut self.category, category, format!("{icon}  {name}"));
                     }
                 });
@@ -6575,7 +6687,7 @@ impl App {
                     ui.allocate_ui_with_layout(vec2(208.0, ui.available_height()), egui::Layout::top_down(Align::Min), |ui| {
                         ui.set_width(208.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        for (category, icon, name) in CATEGORIES {
+                        for &(category, icon, name) in &categories {
                             if nav_item(ui, icon, name, None, self.category == category, None, accent) {
                                 self.category = category;
                             }
@@ -6683,29 +6795,7 @@ impl App {
                                     row(ui, "New playlist suggestions", "", |ui| {
                                         segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
                                     });
-                                    let fb = &self.lib.feedback;
-                                    let mut desc = format!(
-                                        "{} and {} hidden from Home, {} un-hearted",
-                                        count(fb.hidden.len(), "song"),
-                                        count(fb.hidden_artists.len(), "artist"),
-                                        count(fb.unliked.len(), "song")
-                                    );
-                                    if !(fb.hidden_videos.is_empty() && fb.hidden_channels.is_empty()) {
-                                        let (videos, channels) = (count(fb.hidden_videos.len(), "video"), count(fb.hidden_channels.len(), "channel"));
-                                        desc = format!("{desc}. On YouTube, {videos} and {channels}");
-                                    }
-                                    let mut reset = false;
-                                    row(ui, "What you've hidden", &desc, |ui| {
-                                        reset = ui.button("Reset").clicked();
-                                    });
-                                    if reset {
-                                        // keep blocked genres: that's a setting, not something the picks learned
-                                        let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
-                                        self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
-                                        self.lib.save();
-                                        self.refresh_home();
-                                        self.toast("Recommendations reset");
-                                    }
+                                    self.hidden_row(ui);
                                     let mut genres_changed = false;
                                     row(ui, "Blocked genres", "", |ui| {
                                         ui.horizontal_wrapped(|ui| {
@@ -6738,9 +6828,28 @@ impl App {
                             }
                             Category::YouTube => self.video_settings(ui),
                             Category::General => {
+                                group(ui, "Music and YouTube", |ui| {
+                                    use library::Sides;
+                                    let s = &mut self.lib.settings;
+                                    let mut sides = s.sides.unwrap_or_default();
+                                    row(ui, "Use", "", |ui| {
+                                        segmented(ui, &mut sides, &[(Sides::Both, "Both"), (Sides::Music, "Only music"), (Sides::YouTube, "Only YouTube")]);
+                                    });
+                                    let back = !s.music() && sides != Sides::YouTube;
+                                    s.sides = Some(sides);
+                                    if sides == Sides::Both {
+                                        row(ui, "Start with", "", |ui| {
+                                            segmented(ui, &mut s.opens_youtube, &[(false, "Music"), (true, "YouTube")]);
+                                        });
+                                    }
+                                    if back {
+                                        self.wake_music();
+                                    }
+                                });
+                                let music = self.lib.settings.music();
                                 group(ui, "Files", |ui| {
                                     let mut rescan = false;
-                                    row(ui, "Music folder", "", |ui| {
+                                    let mut folder = |ui: &mut Ui| {
                                         ui.horizontal(|ui| {
                                             let r = ui.add(input(
                                                 &mut self.lib.music_dir,
@@ -6750,7 +6859,10 @@ impl App {
                                             ));
                                             rescan = ui.button("Rescan").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                                         });
-                                    });
+                                    };
+                                    if music {
+                                        row(ui, "Music folder", "", &mut folder);
+                                    }
                                     if rescan {
                                         self.lib.save();
                                         self.scan();
@@ -6767,12 +6879,14 @@ impl App {
                                         }
                                     });
                                 });
-                                group(ui, "Playlists and backup", |ui| {
-                                    row(ui, "Import playlist", "M3U or Spotify CSV", |ui| {
-                                        if ui.button("Import file").clicked() {
-                                            self.import_modal = Some((String::new(), true));
-                                        }
-                                    });
+                                group(ui, if music { "Playlists and backup" } else { "Backup" }, |ui| {
+                                    if music {
+                                        row(ui, "Import playlist", "M3U or Spotify CSV", |ui| {
+                                            if ui.button("Import file").clicked() {
+                                                self.import_modal = Some((String::new(), true));
+                                            }
+                                        });
+                                    }
                                     row(ui, "Backup", "", |ui| {
                                         ui.horizontal(|ui| {
                                             if ui.button("Back up library").clicked() {
@@ -6804,7 +6918,9 @@ impl App {
                                 });
                                 group(ui, "About", |ui| {
                                     let mut tour = false;
-                                    row(ui, "Tour", "", |ui| tour = ui.button("Show the tour").clicked());
+                                    if self.lib.settings.music() {
+                                        row(ui, "Tour", "", |ui| tour = ui.button("Show the tour").clicked());
+                                    }
                                     if tour {
                                         self.start_tour();
                                     }
@@ -7008,6 +7124,37 @@ impl App {
 
 impl App {
     /// Settings > Profile and sync: your picture and name, then the same profile and library on your other devices.
+    /// What you've hidden from the picks and the videos, and a way to have it all back.
+    fn hidden_row(&mut self, ui: &mut Ui) {
+        let fb = &self.lib.feedback;
+        let videos = format!("{} and {}", count(fb.hidden_videos.len(), "video"), count(fb.hidden_channels.len(), "channel"));
+        let desc = if self.lib.settings.music() {
+            let songs = format!(
+                "{} and {} hidden from Home, {} un-hearted",
+                count(fb.hidden.len(), "song"),
+                count(fb.hidden_artists.len(), "artist"),
+                count(fb.unliked.len(), "song")
+            );
+            if fb.hidden_videos.is_empty() && fb.hidden_channels.is_empty() { songs } else { format!("{songs}. On YouTube, {videos}") }
+        } else {
+            videos
+        };
+        let mut reset = false;
+        row(ui, "What you've hidden", &desc, |ui| {
+            reset = ui.button("Reset").clicked();
+        });
+        if reset {
+            // keep blocked genres: that's a setting, not something the picks learned
+            let genres = std::mem::take(&mut self.lib.feedback.hidden_genres);
+            self.lib.feedback = library::Feedback { hidden_genres: genres, ..Default::default() };
+            self.lib.save();
+            if self.lib.settings.music() {
+                self.refresh_home();
+            }
+            self.toast("Recommendations reset");
+        }
+    }
+
     fn profile_settings(&mut self, ui: &mut Ui, accent: Color32) {
         let (mut choose, mut remove, mut named) = (false, false, false);
         let choosing = self.busy.contains("avatar");

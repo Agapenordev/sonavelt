@@ -312,7 +312,7 @@ impl App {
             title(ui, "Playlists");
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
-                if pill(ui, &format!("{}  New playlist", icon::PLUS), white(26), TEXT).clicked() {
+                if icon_btn(ui, icon::PLUS, None, 36.0).on_hover_text("New playlist").clicked() {
                     self.name_list(None);
                 }
             });
@@ -391,13 +391,15 @@ impl App {
             return self.empty_state(ui, ghost, name, &[Go::Bring]);
         }
         egui::ScrollArea::vertical().id_salt(self.name_of(view)).auto_shrink(false).show(ui, |ui| {
+            if clips.is_empty() {
+                self.list_head(ui, view, &clips, &mut act);
+                ui.add_space(44.0);
+                empty::scene(ui, Ghost::Videos, "No videos", 216.0, self.aura.accent, self.lib.settings.motion);
+                return;
+            }
             ui.set_max_width(980.0);
             self.list_head(ui, view, &clips, &mut act);
             ui.add_space(20.0);
-            if clips.is_empty() {
-                ui.add_space(24.0);
-                empty::scene(ui, Ghost::Videos, "No videos", 216.0, self.aura.accent, self.lib.settings.motion);
-            }
             self.rows(ui, view, &clips, &mut act, &mut moved);
             ui.add_space(24.0 + self.under_mini());
         });
@@ -448,7 +450,7 @@ impl App {
             }
             match view {
                 View::LinkedList(id) => {
-                    if pill(ui, &format!("{}  Save playlist", icon::PLUS), white(26), TEXT).clicked() {
+                    if heart_btn(ui, false).on_hover_text("Save playlist").clicked() {
                         *act = Some(Do::KeepLinked(id.clone()));
                     }
                 }
@@ -719,6 +721,11 @@ impl App {
         group(ui, "Watching", |ui| {
             let words = "An estimate by returnyoutubedislike.com";
             row(ui, "Show dislikes", words, |ui| toggle(ui, &mut self.lib.settings.dislikes));
+            if !self.lib.settings.music() {
+                // on the Music page otherwise, which isn't there
+                row(ui, "Private session", "Nothing is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
+                self.hidden_row(ui);
+            }
         });
     }
 

@@ -280,15 +280,51 @@ impl App {
         self.entered();
     }
 
-    /// Before opening a page: be on its side.
-    pub(crate) fn side_of(&mut self, v: &View) {
-        if let Some(side) = v.side() {
+    /// Before opening a page: be on its side. False when that side isn't used.
+    pub(crate) fn side_of(&mut self, v: &View) -> bool {
+        let Some(side) = v.side() else { return true };
+        let used = self.uses(side);
+        if used {
             self.set_side(side);
+        }
+        used
+    }
+
+    fn uses(&self, side: Side) -> bool {
+        if side == Side::Music { self.lib.settings.music() } else { self.lib.settings.youtube() }
+    }
+
+    /// Off a side that isn't used (anymore), with nothing left playing there. Settings stays open.
+    pub(crate) fn keep_to_sides(&mut self) {
+        if self.uses(self.tube.side) {
+            return;
+        }
+        let settings = self.view == View::Settings;
+        let (home, other) = match self.tube.side {
+            Side::Music => (View::Home, Side::YouTube),
+            Side::YouTube => (View::Videos, Side::Music),
+        };
+        if other == Side::YouTube {
+            if self.playing() {
+                self.toggle_play();
+            }
+        } else {
+            self.close_video();
+        }
+        self.view = home;
+        self.back.clear();
+        self.fwd.clear();
+        self.set_side(other);
+        if settings {
+            self.set_view(View::Settings);
         }
     }
 
     /// The button beside the name: shows the side you're on, and pressed goes to the other.
     pub(crate) fn mode_button(&mut self, ui: &mut Ui) {
+        if !(self.lib.settings.music() && self.lib.settings.youtube()) {
+            return;
+        }
         let video = self.tube.side == Side::YouTube;
         let (r, resp) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
         self.marks.insert("sides", r);
@@ -328,7 +364,7 @@ impl App {
         self.brand(ui);
         let right = Rect::from_min_max(pos2(bar.right() - 112.0, bar.top() + 4.0), bar.max);
         self.top_bar(&mut ui.new_child(egui::UiBuilder::new().max_rect(right)));
-        let music = !self.tube.lead && self.current.is_some() && self.engine.as_ref().is_ok_and(|e| e.active());
+        let music = !self.tube.lead && self.song().is_some() && self.engine.as_ref().is_ok_and(|e| e.active());
         let end = right.left() - 16.0 - if music { 216.0 } else { 0.0 };
         if music {
             self.music_chip(ui, Rect::from_min_size(pos2(end + 16.0, bar.top() + 2.0), vec2(200.0, 36.0)));
@@ -429,8 +465,13 @@ impl App {
     pub(crate) fn face(&self) -> Option<Track> {
         match &self.tube.watch {
             Some(w) if self.tube.lead => Some(track(&w.clip)),
-            _ => self.current.clone(),
+            _ => self.song().cloned(),
         }
+    }
+
+    /// The song that's loaded; none while the music side isn't used.
+    pub(crate) fn song(&self) -> Option<&Track> {
+        self.current.as_ref().filter(|_| self.lib.settings.music())
     }
 
     pub(crate) fn video_playing(&self) -> bool {

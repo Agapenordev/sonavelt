@@ -144,6 +144,9 @@ The look is deliberate. Keep it.
   Collection pages open with `cover_header`; song lists have no column header.
 - The YouTube side has a plain background, without the cover's colors; red (`VIDEO_RED`) only for the time bar and the mark on
   the switch, `LINK_BLUE` for links and new videos. The button beside the wordmark shows the side you're on.
+- People choose what they use: both sides, only music or only YouTube (`Settings::sides`, asked once, and which one opens first). A side that isn't used is out of
+  sight and does nothing: ask `music()` or `youtube()` before showing, loading or playing anything of it.
+- A heart keeps an album, a mix or a playlist; a plus adds songs or makes something new. Both are icons without words.
 - Other scripts and newer emoji have fonts of their own in `assets/fonts`, only the characters the main ones lack: Arabic, European
   (Greek, Cyrillic), Hebrew, Thai, Devanagari, EastAsian, Emoji and Symbols.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.

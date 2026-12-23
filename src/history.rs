@@ -126,11 +126,8 @@ impl App {
         // beside the videos where there's room, else over them
         let beside = area.width() > 940.0;
         let main = if beside { Rect::from_min_max(area.min, area.max - vec2(320.0, 0.0)) } else { area };
-        if beside {
-            let r = Rect::from_min_max(pos2(area.right() - 284.0, area.top() + 4.0), area.max - vec2(12.0, 0.0));
-            self.history_tools(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), true);
-        }
-        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(main));
+        let page = ui;
+        let ui = &mut page.new_child(egui::UiBuilder::new().max_rect(main));
         ui.horizontal(|ui| {
             title(ui, "History");
             if !beside {
@@ -138,7 +135,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        let chips = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             for (name, kind) in KINDS {
                 if topic_chip(ui, name, self.tube.past.kind == kind) {
@@ -146,11 +143,20 @@ impl App {
                 }
             }
         });
+        if beside {
+            // the search field is level with the chips
+            let r = Rect::from_min_max(pos2(area.right() - 284.0, chips.response.rect.top()), area.max - vec2(12.0, 0.0));
+            self.history_tools(&mut page.new_child(egui::UiBuilder::new().max_rect(r)), true);
+        }
         ui.add_space(8.0);
         let parts = parts(&self.lib.watched, &self.tube.past, unix_now(), when::offset());
         if parts.is_empty() {
-            ui.add_space(48.0);
+            // in the middle of the whole page, not of the part beside the search
+            let under = Rect::from_min_max(pos2(area.left(), ui.cursor().top() + 96.0), area.max);
+            let ui = &mut page.new_child(egui::UiBuilder::new().max_rect(under));
             empty::scene(ui, empty::Ghost::Look, "No videos found", 216.0, self.aura.accent, self.lib.settings.motion);
+            self.clear_window(ui.ctx());
+            return;
         }
         egui::ScrollArea::vertical().id_salt("history").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -193,7 +199,7 @@ impl App {
         let find = &mut self.tube.past.find;
         let (clear, toggle);
         if column {
-            ui.add(input(find, &format!("{}  Search history", icon::MAGNIFYING_GLASS), f32::INFINITY, 14.0));
+            ui.add_sized([ui.available_width(), 34.0], input(find, &format!("{}  Search history", icon::MAGNIFYING_GLASS), f32::INFINITY, 14.0));
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             clear = side::step(ui, icon::TRASH, "Clear history");

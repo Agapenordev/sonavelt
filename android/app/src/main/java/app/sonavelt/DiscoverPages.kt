@@ -164,7 +164,7 @@ fun AlbumPage(app: AppState, name: String) {
         item {
             CoverHeader(app, covers, release?.kind ?: "Album", name, if (songs.isEmpty()) artist else "$artist · ${count(songs.size, "song")}")
             if (songs.isNotEmpty()) PlayButtons(app, { songs }) {
-                if (release != null && name !in app.lib.playlists) IconBtn(Ic.PLUS, null, 44.dp, 22) { app.savePlaylistOf(name, songs) }
+                if (release != null) HeartBtn(name in app.lib.playlists, 22) { app.keep(name, songs) }
             }
         }
         if (songs.isEmpty() && release != null) item {

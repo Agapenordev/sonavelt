@@ -65,7 +65,18 @@ data class Settings(
     val dislikes: Boolean = true,
     /** Watch videos without keeping them in the history. */
     val pauseHistory: Boolean = false,
-)
+    /** Which sides are there; null until asked, and then both are. */
+    val sides: Sides? = null,
+    /** With both sides there, the app opens on YouTube instead of music. */
+    val opensYoutube: Boolean = false,
+) {
+    val music get() = sides != Sides.YouTube
+    val youtube get() = sides != Sides.Music
+    val startsOnYoutube get() = youtube && (opensYoutube || !music)
+}
+
+/** What Sonavelt is used for: a side that isn't is out of sight and does nothing. */
+@Serializable enum class Sides { Both, Music, YouTube }
 
 /** Your name and picture (a small square JPEG in base64), the same on every device you sync. */
 @Serializable
