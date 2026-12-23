@@ -47,7 +47,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 fun still(c: Clip) = Track(c.title, c.channel, "y:${c.id}")
-fun dotted(vararg parts: String) = parts.filter { it.isNotEmpty() }.joinToString(" · ")
+
+/** Parts of a line. An Arabic or Hebrew name is set apart, or it takes the number after it to its other side. */
+fun dotted(vararg parts: String) = parts.filter { it.isNotEmpty() }.joinToString(" · ") { p ->
+    if (p.any { Character.getDirectionality(it) in RIGHT_TO_LEFT }) "\u2068$p\u2069" else p
+}
+private val RIGHT_TO_LEFT = listOf(Character.DIRECTIONALITY_RIGHT_TO_LEFT, Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC)
 
 // ---------- pages ----------
 

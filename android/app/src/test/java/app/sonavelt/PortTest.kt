@@ -658,4 +658,9 @@ class PortTest {
         val all = listOf(Chapter("Start", 0.0), Chapter("Middle", 60.0))
         assertEquals(listOf("Start", "Middle", null), listOf(chapterAt(all, 59.9), chapterAt(all, 60.0), chapterAt(emptyList(), 5.0)).map { it?.title })
     }
+
+    @Test fun anArabicNameLeavesTheNumbersAfterItInPlace() {
+        assertEquals("\u2068أثير\u2069 · 243K views", dotted("أثير", "", "243K views"))
+        assertEquals("Atheer · 243K views", dotted("Atheer", "243K views"))
+    }
 }

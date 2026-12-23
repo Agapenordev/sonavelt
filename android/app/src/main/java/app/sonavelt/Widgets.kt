@@ -75,6 +75,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -86,7 +88,7 @@ fun fmtTime(s: Double): String { val t = s.coerceAtLeast(0.0).toLong(); return i
 
 @Composable
 fun T(s: String, size: Int, color: Color = TEXT, font: FontFamily = Sans, lines: Int = 1, modifier: Modifier = Modifier) =
-    BasicText(s, modifier, TextStyle(fontFamily = font, fontSize = size.sp, color = color, lineHeight = (size * 1.25f).sp), overflow = TextOverflow.Ellipsis, maxLines = lines)
+    BasicText(s, modifier, TextStyle(fontFamily = font, fontSize = size.sp, color = color, lineHeight = (size * 1.25f).sp, textAlign = TextAlign.Left, textDirection = TextDirection.Content), overflow = TextOverflow.Ellipsis, maxLines = lines)
 
 @Composable
 fun Icon(glyph: String, size: Int = 19, color: Color = TEXT2, modifier: Modifier = Modifier) =

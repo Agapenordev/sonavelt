@@ -24,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -158,7 +160,7 @@ private fun CommentRow(app: AppState, talk: Talk, c: Comment, side: Int, modifie
         val whole = c.id in talk.whole
         var cut by remember { mutableStateOf(false) }
         BasicText(
-            c.text, Modifier.padding(top = 3.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, lineHeight = 20.sp, color = white(220)),
+            c.text, Modifier.padding(top = 3.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, lineHeight = 20.sp, color = white(220), textAlign = TextAlign.Left, textDirection = TextDirection.Content),
             onTextLayout = { if (!whole) cut = it.hasVisualOverflow }, overflow = TextOverflow.Ellipsis, maxLines = if (whole) Int.MAX_VALUE else 5,
         )
         val likes = c.likes.takeIf { it != "0" }.orEmpty()

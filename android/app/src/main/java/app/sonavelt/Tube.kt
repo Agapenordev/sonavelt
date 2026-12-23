@@ -74,6 +74,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -642,7 +643,7 @@ private fun Description(app: AppState, page: VideoPage) {
         T(dotted(page.views, page.date, if (page.likes.isEmpty()) "" else "${page.likes} likes"), 14, TEXT, SemiBold, lines = 2)
         if (page.description.isBlank()) return@Column
         BasicText(
-            text, Modifier.padding(top = 8.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, color = TEXT2, lineHeight = 20.sp),
+            text, Modifier.padding(top = 8.dp), TextStyle(fontFamily = Sans, fontSize = 14.sp, color = TEXT2, lineHeight = 20.sp, textAlign = TextAlign.Left, textDirection = TextDirection.Content),
             onTextLayout = { if (!open) cut = it.hasVisualOverflow }, overflow = TextOverflow.Ellipsis, maxLines = if (open) Int.MAX_VALUE else 3,
         )
         if (cut) T(if (open) "Show less" else "Show more", 14, TEXT, SemiBold, modifier = Modifier.padding(top = 8.dp))
@@ -682,7 +683,7 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
         val chapters = tube.page?.chapters.orEmpty()
         Words(tube, full, if (full) 56.dp * a else 44.dp * a + if (chapters.isEmpty()) 0.dp else 16.dp * a)
         if (a == 0f) { if (wait) Spinner(36.dp, TEXT); return@Box }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a }.background(black(120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a }.background(black(if (tube.error != null) 190 else 120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.back() }
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
@@ -758,7 +759,7 @@ private fun BoxScope.Words(tube: Tube, full: Boolean, up: Dp) {
     BasicText(
         said.joinToString("\n") { it.text },
         Modifier.align(Alignment.BottomCenter).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(start = 24.dp, end = 24.dp, bottom = up + 8.dp).clip(RoundedCornerShape(6.dp)).background(black(180)).padding(horizontal = 8.dp, vertical = 3.dp),
-        (if (full) 18 else 14).let { TextStyle(fontFamily = SemiBold, fontSize = it.sp, lineHeight = (it * 1.3f).sp, color = TEXT, textAlign = TextAlign.Center) },
+        (if (full) 18 else 14).let { TextStyle(fontFamily = SemiBold, fontSize = it.sp, lineHeight = (it * 1.3f).sp, color = TEXT, textAlign = TextAlign.Center, textDirection = TextDirection.Content) },
     )
 }
 
