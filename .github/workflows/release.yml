@@ -194,6 +194,8 @@ jobs:
           ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
           cp app/build/outputs/apk/release/app-release.apk sonavelt-android.apk
           sha256sum sonavelt-android.apk > SHA256SUMS-android
+          # the GPL text goes out with the APK, as the GPL asks for copies of the licence
+          cp LICENSE sonavelt-android-LICENSE.txt
         env:
           KEYSTORE_B64: ${{ secrets.SONAVELT_KEYSTORE_B64 }}
           SONAVELT_KEYSTORE_PASSWORD: ${{ secrets.SONAVELT_KEYSTORE_PASSWORD }}
@@ -207,10 +209,11 @@ jobs:
           path: |
             android/sonavelt-android.apk
             android/SHA256SUMS-android
+            android/sonavelt-android-LICENSE.txt
 
       - name: Add to release
         if: needs.release.outputs.exists == 'false' && !inputs.dry_run
-        run: gh release upload "v${{ needs.release.outputs.version }}" sonavelt-android.apk SHA256SUMS-android
+        run: gh release upload "v${{ needs.release.outputs.version }}" sonavelt-android.apk SHA256SUMS-android sonavelt-android-LICENSE.txt
         env:
           GH_TOKEN: ${{ github.token }}
 

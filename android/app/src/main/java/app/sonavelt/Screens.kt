@@ -731,7 +731,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             }
                         }
                         SettingRow("What's new", "What changed in the version you're on") { Pill("Show", white(26), TEXT) { app.openNotices() } }
-                        SettingRow("YouTube downloads", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB of songs saved for instant replay") {
+                        SettingRow("Replay cache", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB of songs saved for instant replay") {
                             Pill("Clear", white(26), TEXT) { app.clearCache() }
                         }
                         SettingRow("Tour", "A short look around the app, as on the first day") { Pill("Start", white(26), TEXT) { app.startTour() } }

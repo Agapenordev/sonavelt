@@ -281,7 +281,7 @@ fun curatedRadios(): List<Track> = listOf(
     listOf("WFMU", "New Jersey · freeform", "https://stream0.wfmu.org/freeform-128k", "https://www.wfmu.org/apple-touch-icon.png"),
     listOf(
         "BBC Radio 1", "UK · pop & dance",
-        "http://as-hls-ww-live.akamaized.net/pool_904/live/ww/bbc_radio_one/bbc_radio_one.isml/bbc_radio_one-audio%3d96000.norewind.m3u8",
+        "https://as-hls-ww-live.akamaized.net/pool_904/live/ww/bbc_radio_one/bbc_radio_one.isml/bbc_radio_one-audio%3d96000.norewind.m3u8",
         "https://cdn-radiotime-logos.tunein.com/s24939q.png",
     ),
 ).map { (name, desc, url, art) -> Track(name, desc, "r:$url", art = art) }
@@ -310,10 +310,10 @@ fun radioSearch(cache: File, q: String, byTag: Boolean): List<Track> {
     // a name search is a station you asked for; lists and genres should hold music only
     val stations = (0 until list.length()).map { list.getJSONObject(it) }.filter { q.isNotEmpty() && !byTag || musicStation(it) }.mapNotNull(::station)
     // radio-browser still lists some streams that have moved or died; check them all at once
-    val alive = runBlocking(Dispatchers.IO) { stations.map { async { streamAlive(it.ref) != false } }.awaitAll() }
+    val checked = runBlocking(Dispatchers.IO) { stations.map { async { secured(it) } }.awaitAll() }
     // radio-browser often lists one station several times: each once, with the most votes
     val seen = HashSet<String>()
-    val live = stations.filterIndexed { i, t -> alive[i] && seen.add(sameName(t.title)) }
+    val live = checked.filterNotNull().filter { seen.add(sameName(it.title)) }
     radioListFile(cache, q, byTag)?.let { f -> f.parentFile?.mkdirs(); runCatching { f.writeText(Library.json.encodeToString(live)) } }
     return live
 }
@@ -348,6 +348,19 @@ fun streamAlive(url: String): Boolean? = try {
     val c = open(url, 5_000)
     try { c.responseCode < 400 } finally { c.disconnect() }
 } catch (e: java.net.UnknownHostException) { false } catch (e: java.net.ConnectException) { false } catch (e: Exception) { null }
+
+/** The https address of a plain http one; any other address comes back as it is. */
+fun httpsOf(url: String): String = if (url.startsWith("http://")) "https://" + url.removePrefix("http://") else url
+
+/** A station on its https address when its host answers there (the phone may refuse the plain one); null when it's dead. */
+fun secured(t: Track): Track? {
+    val secure = httpsOf(t.ref)
+    if (secure != t.ref && streamAlive(secure) == true) return t.copy(src = "r:$secure")
+    return t.takeIf { streamAlive(t.ref) != false }
+}
+
+/** Android's cleartext rules refused the address: the station is fine, so it isn't offline. */
+fun cleartextRefused(e: Throwable?): Boolean = generateSequence(e) { it.cause }.take(8).any { it.message?.contains("CLEARTEXT", ignoreCase = true) == true }
 
 /** A working stream for a station whose address stopped answering: radio-browser often lists it twice. */
 fun stationMoved(name: String, dead: String): Track? = runCatching {

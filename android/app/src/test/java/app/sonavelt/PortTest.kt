@@ -126,6 +126,19 @@ class PortTest {
         assertEquals("Runaway", radioName(yt("Runaway", "x")))
     }
 
+    @Test fun radioStreamsGoOverHttpsWhenTheyCan() {
+        assertTrue("curated stations", curatedRadios().all { it.ref.startsWith("https://") })
+        assertEquals("https://live.example/stream", httpsOf("http://live.example/stream"))
+        assertEquals("https://live.example/stream", httpsOf("https://live.example/stream"))
+    }
+
+    @Test fun cleartextRefusalIsNotAnOfflineStation() {
+        val refused = RuntimeException("Playback failed", java.io.IOException("HTTP fetch failed", java.net.UnknownServiceException("CLEARTEXT communication to live.example not permitted")))
+        assertTrue(cleartextRefused(refused))
+        assertFalse(cleartextRefused(java.io.IOException("HTTP 404")))
+        assertFalse(cleartextRefused(null))
+    }
+
     private fun tasteWith(scripts: Set<String> = emptySet()) =
         Taste(emptyList(), emptySet(), emptySet(), false, emptyList(), emptyList(), emptyList(), emptyMap(), emptySet(), null, scripts)
 

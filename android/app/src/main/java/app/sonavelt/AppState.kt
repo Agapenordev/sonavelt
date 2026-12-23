@@ -1018,7 +1018,7 @@ class AppState(val ctx: Context) {
     fun clearCache() = main.launch {
         io { playback.clearCache() }
         cacheBytes = 0
-        toast("Cleared YouTube downloads")
+        toast("Cleared the replay cache")
     }
 
     fun savePlaylistOf(title: String, tracks: List<Track>) {
@@ -1371,6 +1371,8 @@ class AppState(val ctx: Context) {
                     YouTube.forget(t.ref)
                     player.prepare()
                 }
+                // the phone refused the plain address: another station won't fix that, so say so
+                t != null && t.isRadio && cleartextRefused(error) -> toast("Android blocks this station's plain http stream")
                 // a station stopped answering: look for where it moved, once per play
                 t != null && t.isRadio && !fallbackTried -> {
                     fallbackTried = true
