@@ -106,9 +106,10 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Built, in the next version
 
-- **A YouTube side.** Beside the music, not in it: a home feed, search, channels and subscriptions with
-  import, comments to read, likes, Watch later, history with where you stopped, subtitles, quality and
-  chapters, on desktop and Android, synced between them.
+- **A YouTube side.** Beside the music, not in it: a home feed, search, channels and subscriptions,
+  playlists of your own, comments to read, likes, Watch later, history with where you stopped, subtitles,
+  quality and chapters, on desktop and Android, synced between them. All of what you have on YouTube comes
+  along from a Google Takeout file.
 
 ## Next
 

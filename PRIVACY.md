@@ -2,7 +2,7 @@
 
 Sonavelt has no accounts, no telemetry and no server of its own. Your library stays on your device by default.
 If you turn on sync, your devices send encrypted copies of your profile (name and picture), favorites, playlists, recently played
-songs, recommendation feedback, the YouTube channels you subscribed to, and the videos you watched (with where you stopped), saved,
+songs, recommendation feedback, the YouTube channels you subscribed to, your playlists of videos, and the videos you watched (with where you stopped), saved,
 liked or disliked to your chosen Nostr relays. Songs and videos played in a private session aren't recorded, so they aren't
 sent. Local files, downloads, play counts and settings stay on each device. Keep the pairing code and link private. Either gives access to your synced library.
 Turning sync off removes the key from that device. Relays may keep encrypted copies.
@@ -12,7 +12,7 @@ Sonavelt connects to these services:
 | Service | When | What it receives |
 |---|---|---|
 | YouTube (directly and through yt-dlp) | You search, stream or download a song, Home finds picks, a playlist suggests songs, similar songs follow the last one in the queue (*Keep playing* in Settings), or the desktop player prepares a likely next song | Search terms and video IDs, including the title and artist of your own files when songs like them are looked up, and songs at the top of a list, next in the queue or under the pointer |
-| YouTube, on the YouTube side (directly, signed out) | You open its Home, search, open a video, a channel or comments, turn on subtitles, or look at a page with videos on it; every 15 minutes while you are on that side, for new videos of your channels | Search terms, the videos and channels you open, a few videos you watched (to find ones like them for Home), and the channels you subscribed to, one request each |
+| YouTube, on the YouTube side (directly, signed out) | You open its Home, search, open a video, a channel or comments, turn on subtitles, or look at a page with videos on it; every 15 minutes while you are on that side, for new videos of your channels | Search terms, the videos and channels you open, a few videos you watched (to find ones like them for Home), the channels you subscribed to, one request each, playlists you open by a link, and the videos of playlists you imported, to find their names |
 | [radio-browser.info](https://www.radio-browser.info) | You open Radio or search stations | Genre or station names you search for |
 | Radio stations | You play a station; station logos are looked up | The usual request to play the stream or load the station's website |
 | [LRCLIB](https://lrclib.net) | A song starts playing | The song's title and artist, to find its lyrics |
@@ -24,7 +24,7 @@ Sonavelt connects to these services:
 To know whether it is offline, the desktop player opens a connection to `www.youtube.com` every
 30 seconds and closes it without sending anything.
 
-Subscriptions, likes, dislikes, Watch later and your watch history are kept by Sonavelt. YouTube isn't told about them, though it can
+Subscriptions, playlists, likes, dislikes, Watch later and your watch history are kept by Sonavelt. A file you import them from is read on your device. YouTube isn't told about them, though it can
 see what is asked of it from your address, as listed above.
 
 The desktop player uses a temporary guest session from YouTube to request stream addresses.

@@ -181,16 +181,41 @@ object Videos {
     /** `newest` from the channel's own page, for when the feeds are down. When they came out is only about right. */
     fun latest(channelId: String, now: Long): List<Clip> = channel(channelId).found.clips.take(15).map { c -> c.copy(published = since(c.age)?.let { now - it } ?: 0) }
 
-    /** The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is. */
-    fun lengths(ids: List<String>): Map<String, Double> {
+    /** What up to 50 videos are called, whose they are and how long: YouTube makes a playlist of any videos you name, and
+     *  a playlist says that of each. Those that are gone are left out. */
+    fun named(ids: List<String>): List<Clip> {
         val c = open("https://www.youtube.com/watch_videos?video_ids=${ids.joinToString(",")}", 12_000).apply { instanceFollowRedirects = false }
-        val list = try { c.getHeaderField("Location") } finally { c.disconnect() }?.split('?', '&')?.firstOrNull { it.startsWith("list=") }?.removePrefix("list=") ?: return emptyMap()
-        return under(ask("browse", JSONObject().put("browseId", "VL$list")), "lockupViewModel").mapNotNull(::fromLockup).associate { it.id to it.length }
+        val to = (try { c.getHeaderField("Location") } finally { c.disconnect() })?.takeIf { "/watch?v=" in it } ?: throw java.io.IOException("Couldn't reach YouTube")
+        val list = to.split('?', '&').firstOrNull { it.startsWith("list=") }?.removePrefix("list=")
+            // one id that never was a video spoils the whole list
+            ?: return if (ids.size < 2) emptyList() else named(ids.take(ids.size / 2)) + named(ids.drop(ids.size / 2))
+        return listed(ask("browse", JSONObject().put("browseId", "VL$list")))
     }
+
+    /** A public playlist's name and all its videos, a hundred at a time. */
+    fun playlist(id: String): Pair<String, List<Clip>> {
+        val gone = java.io.IOException("This playlist is private or gone")
+        var answer = runCatching { ask("browse", JSONObject().put("browseId", "VL$id")) }.getOrElse { throw gone }
+        val name = answer["metadata"]["playlistMetadataRenderer"]["title"] as? String ?: throw gone
+        var clips = listed(answer)
+        while (clips.size < 5000) {
+            answer = ask("browse", JSONObject().put("continuation", next(answer) ?: break))
+            val all = (clips + listed(answer)).distinctBy { it.id }
+            if (all.size == clips.size) break
+            clips = all
+        }
+        return plainText(name) to clips
+    }
+
+    private fun listed(answer: JSONObject) = under(answer, "lockupViewModel").mapNotNull(::fromLockup).distinctBy { it.id }
 }
 
 /** The first of each list, then the second of each, and so on; every video once. */
 fun inTurn(lists: List<List<Clip>>): List<Clip> = List(lists.maxOfOrNull { it.size } ?: 0) { i -> lists.mapNotNull { it.getOrNull(i) } }.flatten().distinctBy { it.id }
+
+/** The playlist a pasted link leads to, unless it leads to a video in one. */
+fun playlistId(link: String): String? = link.trim().takeIf { it.startsWith("http") }?.substringAfter("youtube.com/playlist?", "")?.split('&', '#')
+    ?.firstOrNull { it.startsWith("list=") }?.removePrefix("list=")?.takeIf { id -> id.length > 10 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' } }
 
 /** The video a pasted YouTube link leads to. */
 fun videoId(link: String): String? {
@@ -205,7 +230,7 @@ fun videoId(link: String): String? {
     return id?.split('?', '&', '#', '/')?.first()?.takeIf(::isId)
 }
 
-private fun isId(id: String) = id.length == 11 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+fun isId(id: String) = id.length == 11 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
 
 /** Null where JSONObject's own would throw: call it on an `Any?`. */
 private operator fun Any?.get(key: String): Any? = (this as? JSONObject)?.opt(key)

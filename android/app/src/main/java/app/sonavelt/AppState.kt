@@ -77,13 +77,17 @@ sealed interface View {
     data object Watched : View
     data object Later : View
     data object Liked : View
+    data object VideoLists : View
+    data class VideoList(val id: String) : View
+    /** A playlist on YouTube, opened by its link. */
+    data class LinkedList(val id: String) : View
     data class Channel(val id: String) : View
     data class Watch(val clip: Clip) : View
 
     /** On the YouTube side (true) or the music side; Settings belongs to both. */
     val videos: Boolean? get() = when (this) {
         Settings, is SettingsCat -> null
-        Videos, VideoSearch, Subscriptions, Channels, You, Watched, Later, Liked, is Channel, is Watch -> true
+        Videos, VideoSearch, Subscriptions, Channels, You, Watched, Later, Liked, VideoLists, is VideoList, is LinkedList, is Channel, is Watch -> true
         else -> false
     }
 }
@@ -291,6 +295,16 @@ class AppState(val ctx: Context) {
     var menu by mutableStateOf<TrackMenu?>(null)
     /** The video whose menu is open */
     var clipMenu by mutableStateOf<Clip?>(null)
+    /** The video being put in playlists */
+    var savingClip by mutableStateOf<Clip?>(null)
+    /** The playlist of videos getting a name, by id; empty for a new one */
+    var namingList by mutableStateOf<String?>(null)
+    /** The playlist that's playing is shown as a list */
+    var lineOpen by mutableStateOf(false)
+    /** Import from YouTube is open, with what was found in the chosen file or what was wrong with it. */
+    var bringing by mutableStateOf(false)
+    var brought by mutableStateOf<Brought?>(null); private set
+    var bringProblem by mutableStateOf<String?>(null); private set
     var level by mutableFloatStateOf(0f)
     val aura = Aura()
     var cacheBytes by mutableStateOf<Long?>(null)
@@ -422,6 +436,13 @@ class AppState(val ctx: Context) {
         if (stack.removeAll { it is View.Watch }) entered()
     }
 
+    /** The next video of a playlist plays: the page of the one before, open or not, is that one's now. */
+    fun watching(c: Clip) {
+        fun at(v: View) = if (v is View.Watch) View.Watch(c) else v
+        aside = aside.map(::at)
+        stack.replaceAll(::at)
+    }
+
     /** Started last, and so the one you hear: the other one pauses. */
     fun lead(video: Boolean) {
         if (video) player.pause() else tube.pause()
@@ -461,6 +482,7 @@ class AppState(val ctx: Context) {
             is View.Watch -> tube.play(v.clip)
             View.Videos -> tube.freshFeed()
             is View.Channel -> tube.channel(v.id)
+            is View.LinkedList -> if (tube.linked[v.id]?.isSuccess != true) tube.openLinked(v.id)
             View.Discover -> discover(discoverTab)
             is View.Artist -> {
                 findArtistPhotos(listOf(v.name))
@@ -683,10 +705,10 @@ class AppState(val ctx: Context) {
         changed()
     }
 
-    fun later(c: Clip) {
+    fun later(c: Clip, quiet: Boolean = false) {
         val had = raw.watchLater.removeAll { it.id == c.id }
         if (!had) raw.watchLater.add(0, c)
-        toast(if (had) "Removed from Watch later" else "Saved to Watch later")
+        if (!quiet) toast(if (had) "Removed from Watch later" else "Saved to Watch later")
         changed()
     }
 
@@ -700,15 +722,89 @@ class AppState(val ctx: Context) {
         tube.channelsChanged()
     }
 
-    /** Add the channels in a file with subscriptions from another app. */
-    fun importSubscriptions(uri: Uri) = task("channels-file") {
-        io { (ctx.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't open the file")).use(::importChannels) }.onSuccess { found ->
-            val new = found.filter { c -> raw.channels.none { it.id == c.id } }
-            raw.channels += new
-            toast(if (new.isEmpty()) "You're already subscribed to all of these" else "Subscribed to ${count(new.size, "channel")}")
-            changed()
-            tube.channelsChanged()
-        }.onFailure { toast(if (it is IOException) why(it) else "Couldn't open the file") }
+    // ---------- playlists of videos ----------
+
+    /** What a page of videos is called and holds. */
+    fun kept(v: View): Pair<String, List<Clip>>? = when (v) {
+        // copied: the library changes its lists in place
+        View.Later -> "Watch later" to lib.watchLater.toList()
+        View.Liked -> "Liked videos" to lib.liked.toList()
+        View.Watched -> "History" to lib.watched.toList()
+        is View.VideoList -> lib.videoLists.firstOrNull { it.id == v.id }?.let { it.name to it.clips }
+        is View.LinkedList -> tube.linked[v.id]?.getOrNull()
+        else -> null
+    }
+
+    private fun changeList(id: String, change: (List<Clip>) -> List<Clip>) { raw.changeList(id) { it.copy(clips = change(it.clips)) }; changed() }
+
+    /** Into the playlist, or out of it again. */
+    fun putIn(id: String, c: Clip) = changeList(id) { all -> if (all.any { it.id == c.id }) all.filter { it.id != c.id } else all + c }
+
+    fun putInNew(name: String, c: Clip) = changeList(raw.videoList(name).id) { all -> if (all.any { it.id == c.id }) all else all + c }
+
+    /** A video to where another one is. */
+    fun moveClip(list: String, id: String, to: String) = changeList(list) { all ->
+        val at = all.indexOfFirst { it.id == to }
+        val c = all.firstOrNull { it.id == id }
+        if (c == null || at < 0) all else all.filter { it.id != id }.toMutableList().apply { add(at, c) }
+    }
+
+    /** Names a playlist, or makes one when there's no `id`. False when the name is taken. */
+    fun nameVideoList(id: String, name: String): Boolean {
+        if (raw.videoLists.any { it.name == name && it.id != id }) { toast("You already have a playlist called $name"); return false }
+        if (id.isEmpty()) go(View.VideoList(raw.videoList(name).id)) else raw.changeList(id) { it.copy(name = name) }
+        changed()
+        return true
+    }
+
+    fun deleteVideoList(l: VideoList) {
+        raw.videoLists.removeAll { it.id == l.id }
+        if (view == View.VideoList(l.id)) back()
+        stack.removeAll { it == View.VideoList(l.id) }
+        toast("Deleted ${l.name}")
+        changed()
+    }
+
+    /** Keep a playlist that was opened by its link. */
+    fun keepLinked(name: String, clips: List<Clip>) {
+        val own = raw.videoList(name).id
+        changeList(own) { all -> (all + clips).distinctBy { it.id } }
+        toast("Saved $name")
+        replace(View.VideoList(own))
+    }
+
+    /** The names of videos that came as ids alone. */
+    fun nameClips(found: Map<String, Clip>) {
+        fun named(c: Clip) = if (c.title.isEmpty()) found[c.id]?.copy(stopped = c.stopped) ?: c else c
+        raw.watchLater.replaceAll(::named)
+        raw.liked.replaceAll(::named)
+        raw.videoLists.replaceAll { it.copy(clips = it.clips.map(::named)) }
+        changed()
+    }
+
+    /** A moment awake with the screen off, for the next video to be looked up. */
+    fun stayAwake() {
+        ctx.getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "sonavelt:next").apply { setReferenceCounted(false) }.acquire(20_000)
+    }
+
+    fun closeBring() { bringing = false; brought = null; bringProblem = null }
+
+    /** Look through a file with what you have on YouTube or in another app. */
+    fun readKept(uri: Uri, name: String) {
+        bringProblem = null
+        task("bring-file") {
+            io { (ctx.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't open the file")).use { readTakeout(name, it) } }
+                .onSuccess { if (bringing) brought = it }.onFailure { bringProblem = if (it is IOException) why(it) else "Couldn't open the file" }
+        }
+    }
+
+    fun bring(b: Brought) {
+        raw.bring(b)
+        closeBring()
+        changed()
+        tube.channelsChanged()
+        toast("Imported from your file")
+        go(if (b.lists.isNotEmpty()) View.VideoLists else if (b.channels.isNotEmpty()) View.Subscriptions else if (b.later.isNotEmpty()) View.Later else if (b.liked.isNotEmpty()) View.Liked else View.Watched)
     }
 
     fun hideVideo(c: Clip, wholeChannel: Boolean) {

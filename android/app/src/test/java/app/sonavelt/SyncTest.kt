@@ -27,7 +27,7 @@ class SyncTest {
     private fun favs(s: SyncSet<TrackEntry>) = Docs(favorites = s)
     private fun ids(s: SyncSet<TrackEntry>) = s.items.map { it.id }
     private fun entry(id: String, at: Long, name: String) = ListEntry(id, at, name)
-    private fun lists(index: SyncSet<ListEntry>, vararg lists: Pair<String, ListDoc>) = Docs(index = index, lists = mapOf(*lists))
+    private fun lists(index: SyncSet<ListEntry>, vararg lists: Pair<String, ListDoc<TrackEntry>>) = Docs(index = index, lists = mapOf(*lists))
     private fun list(orderAt: Long, order: List<String>, items: List<TrackEntry>) = ListDoc(orderAt, order, SyncSet(items))
     private fun yt(id: String) = Track("Song $id", "Band", "y:$id")
     private fun local(path: String) = Track(path, "", "l:$path")
@@ -335,6 +335,35 @@ class SyncTest {
         val merged = merge(diff(view(lib, snapshot), snapshot, now), remote)
         apply(merged, lib)
         return merged
+    }
+
+    @Test fun videoPlaylistsSyncWithTheirOrderNamesAndRemovals() {
+        fun Library.edit(change: (VideoList) -> VideoList) = changeList(videoLists[0].id, change)
+        val a = Library()
+        a.videoList("Trips")
+        a.edit { it.copy(clips = listOf(Clip("2", "Two"), Clip("1"), Clip("3", "Three"))) }
+        var sa = syncOnce(a, Docs(), Docs(), 10)
+        val b = Library()
+        // the same playlist made there under its own id becomes one with it
+        b.videoList("Trips")
+        b.edit { it.copy(clips = listOf(Clip("1", "One"))) }
+        var sb = syncOnce(b, Docs(), sa, 20)
+        sa = syncOnce(a, sa, sb, 30)
+        assertEquals(a.videoLists, b.videoLists)
+        assertEquals(1, a.videoLists.size)
+        assertTrue("a name another device knows fills the gap", a.videoLists[0].clips.any { it.title == "One" })
+        b.edit { l -> l.copy(name = "Travel", clips = l.clips.filter { it.id != "2" }.reversed()) }
+        sb = syncOnce(b, sb, sa, 40)
+        sa = syncOnce(a, sa, sb, 50)
+        assertEquals("Travel", a.videoLists[0].name)
+        assertEquals(b.videoLists, a.videoLists)
+        val back = Docs()
+        for (name in listOf("video-playlists") + sb.videoLists.keys.map { "video-playlist:$it" }) assertNull(back.putDoc(name, sb.docJson(name, 50)!!))
+        assertEquals(sb.videoIndex to sb.videoLists, back.videoIndex to back.videoLists)
+        a.videoLists.clear()
+        sa = syncOnce(a, sa, sb, 60)
+        syncOnce(b, sb, sa, 70)
+        assertTrue(b.videoLists.isEmpty())
     }
 
     @Test fun twoDevicesConverge() {

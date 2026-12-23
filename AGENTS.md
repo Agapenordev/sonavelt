@@ -46,8 +46,11 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/viz.rs` | Aura and blurred-cover backgrounds, palettes, the playing equalizer, fallback covers |
 | `src/tube.rs` | The YouTube side: which side is showing (`Side`), a video's page and player, its place and its sound (an `Engine` of its own, so the queue is never touched) |
 | `src/youtube.rs` | YouTube's own website, asked signed out: search, a video's page, channels, comments, the Home topics |
-| `src/clips.rs` | The YouTube side's lists: cards, Home, search, Subscriptions, channel pages, History, Watch later and Liked videos |
-| `src/channels.rs` | New videos of the channels you subscribed to (`~/.cache/sonavelt/new-videos.json`), and importing a list of channels |
+| `src/clips.rs` | The YouTube side's lists: cards, Home, search, Subscriptions and channel pages |
+| `src/lists.rs` | Playlists of videos: their pages (also History, Watch later and Liked videos), saving to them, playing them through, and the import window |
+| `src/side.rs` | The YouTube side's sidebar: places, yours, playlists and channels; full, folded to icons, or sliding out over a video |
+| `src/takeout.rs` | Reading what you kept elsewhere: Google Takeout, FreeTube, NewPipe, LibreTube, Invidious and OPML files |
+| `src/channels.rs` | New videos of the channels you subscribed to (`~/.cache/sonavelt/new-videos.json`) |
 | `src/comments.rs` | The comments under a video, to read |
 | `src/subtitles.rs` | A video's subtitles: reading them, and which belong to a moment |
 | `src/video.rs` | The picture of a video: a second ffmpeg decodes it, and the sound is the clock |

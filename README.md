@@ -69,7 +69,7 @@ Sonavelt adds itself to your app launcher on first run. Keep the binary where yo
 
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
-- **Watch YouTube too.** The button beside the name switches from music to a YouTube side of its own: a home feed, channels and subscriptions (import them from Google Takeout, NewPipe or FreeTube), history that goes on where you stopped, Watch later, likes, comments to read, subtitles, chapters and up to 1440p. No Google account, and your music stays as you left it.
+- **Watch YouTube too.** The button beside the name switches from music to a YouTube side of its own: a home feed, channels and subscriptions, playlists of your own that play through, history that goes on where you stopped, Watch later, likes, comments to read, subtitles, chapters and up to 1440p. No Google account, and your music stays as you left it.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
 - **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
 - **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
@@ -92,6 +92,14 @@ On desktop, select **+** beside **Your library**, then **Import from Spotify, Yo
 Spotify links provide track names and artists for up to 100 songs. Sonavelt looks for matching
 recordings on YouTube. It doesn't stream audio from Spotify or sync changes back to your account.
 Some matches may be different versions or missing.
+
+### Bring what you have on YouTube
+
+On the YouTube side, choose **Import** (on desktop beside **Channels** or on the Playlists page, on Android under **You**).
+Google makes the file for you at [Takeout](https://takeout.google.com/settings/takeout/custom/youtube); choose the zip as
+it is. Sonavelt shows what it found, and you pick what to take: subscriptions, playlists, Watch later, liked videos and
+history (the newest 1,000 videos). Exports from FreeTube, NewPipe (its subscriptions), LibreTube and Invidious work too, and
+so does the link of a single public or unlisted playlist. The file is read on your device and sent nowhere.
 
 <details>
 <summary><strong>Desktop keyboard shortcuts</strong></summary>

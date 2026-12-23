@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -113,7 +114,7 @@ fun SubscriptionsPage(app: AppState) = Page { width ->
     val tube = app.tube
     item { TopRow(app) }
     if (channels.isEmpty()) {
-        item { EmptyState(app, Ghost.Faces, "Your channels' new videos", "Subscribe to channels, or bring yours from YouTube with a Google Takeout file", listOf(Go.Channels, Go.Takeout)) }
+        item { EmptyState(app, Ghost.Faces, "Your channels' new videos", "Subscribe to channels, or bring yours from YouTube", listOf(Go.Bring)) }
         return@Page
     }
     item {
@@ -146,24 +147,20 @@ fun SubscriptionsPage(app: AppState) = Page { width ->
 fun ChannelsPage(app: AppState) = Page {
     val channels = app.lib.channels.toList()
     item {
-        val import = rememberChannelImport(app)
-        BackRow(app, "Your channels") { if ("channels-file" in app.busy) Spinner() else T("Import", 14, TEXT2, modifier = Modifier.tap(onClick = import).padding(8.dp)) }
-        if (channels.isEmpty()) EmptyState(app, Ghost.Faces, "No channels yet", "Subscribe to channels, or bring yours from YouTube with a Google Takeout file", listOf(Go.Channels, Go.Takeout))
+        BackRow(app, "Your channels") { T("Import", 14, TEXT2, modifier = Modifier.tap { app.bringing = true }.padding(8.dp)) }
+        if (channels.isEmpty()) EmptyState(app, Ghost.Faces, "No channels yet", "Subscribe to channels, or bring yours from YouTube", listOf(Go.Bring))
     }
     items(channels, key = { it.id }) { ChannelRow(app, it) }
 }
 
-/** What's yours on this side: the videos you watched, saved and liked, and your channels. */
+/** What's yours on this side: the videos you watched, saved and liked, your playlists and channels. */
 @Composable
 fun YouPage(app: AppState) = Page {
     val lib = app.lib
     val watched = lib.watched.take(12)
     item {
         TopRow(app)
-        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            T("History", 22, TEXT, SemiBold, modifier = Modifier.weight(1f))
-            if (watched.isNotEmpty()) T("See all", 14, TEXT2, modifier = Modifier.tap { app.go(View.Watched) }.padding(8.dp))
-        }
+        RailHead("History") { if (watched.isNotEmpty()) T("See all", 14, TEXT2, modifier = Modifier.tap { app.go(View.Watched) }.padding(8.dp)) }
         if (watched.isEmpty()) T("What you watch is listed here, with where you stopped", 14, MUTED, lines = 2, modifier = Modifier.padding(bottom = 16.dp))
         else LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(watched, key = { it.id }) { c ->
@@ -173,6 +170,15 @@ fun YouPage(app: AppState) = Page {
                     T(c.channel, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
                 }
             }
+        }
+        val lists = lib.videoLists.toList()
+        RailHead("Playlists") {
+            if (lists.isNotEmpty()) T("See all", 14, TEXT2, modifier = Modifier.tap { app.go(View.VideoLists) }.padding(8.dp))
+            IconBtn(Ic.PLUS, TEXT, 40.dp, 18) { app.namingList = "" }
+        }
+        if (lists.isEmpty()) T("Put videos together to watch one after another", 14, MUTED, lines = 2, modifier = Modifier.padding(bottom = 16.dp))
+        else LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(lists.take(12), key = { it.id }) { VideoListCard(app, it, Modifier.width(168.dp)) }
         }
         for ((glyph, label, n, view) in listOf(
             Kept(Ic.CLOCK, "Watch later", lib.watchLater.size, View.Later),
@@ -184,34 +190,17 @@ fun YouPage(app: AppState) = Page {
             if (n > 0) T("$n", 14, MUTED)
             Icon(Ic.CARET_RIGHT, 16, MUTED, Modifier.padding(start = 10.dp))
         }
+        Pill("Import from YouTube", white(22), TEXT, Ic.DOWNLOAD_SIMPLE, Modifier.padding(top = 16.dp).fillMaxWidth()) { app.bringing = true }
     }
+}
+
+@Composable
+private fun RailHead(title: String, action: @Composable () -> Unit) = Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    T(title, 22, TEXT, SemiBold, modifier = Modifier.weight(1f))
+    action()
 }
 
 private data class Kept(val glyph: String, val label: String, val n: Int, val view: View)
-
-/** Videos kept in the library, newest first: what you watched, saved or liked. */
-@Composable
-fun KeptPage(app: AppState, view: View) {
-    val lib = app.lib
-    val (name, list) = when (view) {
-        View.Later -> "Watch later" to lib.watchLater
-        View.Liked -> "Liked videos" to lib.liked
-        else -> "History" to lib.watched
-    }
-    // copied: the library changes its lists in place
-    val clips = list.toList()
-    Page {
-        item {
-            BackRow(app, name) { if (view == View.Watched && clips.isNotEmpty()) T("Clear", 14, TEXT2, modifier = Modifier.tap { app.forgetClip(list, null) }.padding(8.dp)) }
-            if (clips.isEmpty()) when (view) {
-                View.Later -> EmptyState(app, Ghost.Covers(Ic.CLOCK), "Nothing saved yet", "Save a video from its menu, to watch it when you have time")
-                View.Liked -> EmptyState(app, Ghost.Covers(Ic.THUMBS_UP), "No liked videos yet", "Like a video under its picture and it's kept here")
-                else -> EmptyState(app, Ghost.Covers(Ic.CLOCK_COUNTER_CLOCKWISE), "No videos watched yet", "What you watch is listed here, with where you stopped")
-            }
-        }
-        items(clips, key = { it.id }) { c -> ClipRow(app, c) { app.forgetClip(list, c.id) } }
-    }
-}
 
 /** A channel: its banner, who it is, and its videos in the order you pick. */
 @Composable
@@ -253,7 +242,7 @@ fun ChannelPage(app: AppState, id: String) {
 
 /** The way back, the page's name, and what there is to do on it. */
 @Composable
-private fun BackRow(app: AppState, title: String, action: @Composable () -> Unit) = Row(Modifier.fillMaxWidth().bleed(12.dp).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+fun BackRow(app: AppState, title: String, action: @Composable () -> Unit) = Row(Modifier.fillMaxWidth().bleed(12.dp).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
     IconBtn(Ic.CARET_LEFT, TEXT, 44.dp, 20) { app.back() }
     T(title, 22, TEXT, SemiBold, modifier = Modifier.weight(1f).padding(start = 4.dp))
     action()
@@ -308,7 +297,7 @@ private fun LazyListScope.ghostCards(width: Dp) {
 
 /** A video's still with its length in the corner, and how far you got. */
 @Composable
-private fun Still(app: AppState, c: Clip, radius: Int, modifier: Modifier, size: Int = ArtCache.CARD) = Box(modifier.aspectRatio(16 / 9f)) {
+fun Still(app: AppState, c: Clip, radius: Int, modifier: Modifier, size: Int = ArtCache.CARD) = Box(modifier.aspectRatio(16 / 9f)) {
     ArtImage(still(c), radius, Modifier.fillMaxSize(), size)
     val seen = app.lib.watched.firstOrNull { it.id == c.id && it.length > 0 }?.let { (it.stopped / it.length).toFloat().coerceIn(0f, 1f) } ?: 0f
     if (c.length > 0) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = if (seen > 0) 14.dp else 6.dp).clip(RoundedCornerShape(5.dp)).background(black(200)).padding(horizontal = 6.dp, vertical = 2.dp)) { T(fmtTime(c.length), 12, TEXT, SemiBold) }
@@ -343,11 +332,12 @@ private fun MenuBtn(app: AppState, c: Clip) = Box(Modifier.size(36.dp, 40.dp).ta
 
 /** A video as a row; with `remove`, a cross takes it off the list it's on. */
 @Composable
-fun ClipRow(app: AppState, c: Clip, remove: (() -> Unit)? = null) = Row(Modifier.fillMaxWidth().tap(onLong = { app.clipMenu = c }) { app.tube.open(c) }.padding(vertical = 6.dp)) {
-    Still(app, c, 8, Modifier.width(150.dp))
+fun ClipRow(app: AppState, c: Clip, still: Dp = 150.dp, remove: (() -> Unit)? = null, open: () -> Unit = { app.tube.open(c) }) = Row(Modifier.fillMaxWidth().tap(onLong = { app.clipMenu = c }, onClick = open).padding(vertical = 6.dp)) {
+    Still(app, c, 8, Modifier.width(still))
     Column(Modifier.weight(1f).padding(start = 12.dp)) {
-        T(c.title, 14, TEXT, SemiBold, lines = 2)
-        T(c.channel, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
+        // one that's gone has no name to be found
+        T(c.title.ifEmpty { if (c.id in app.tube.namesAsked) "Unavailable video" else "Video" }, 14, if (c.title.isEmpty()) TEXT2 else TEXT, SemiBold, lines = 2)
+        if (c.channel.isNotEmpty()) T(c.channel, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
         T(dotted(c.views, c.aged(unixNow())), 13, MUTED)
     }
     if (remove == null) MenuBtn(app, c) else IconBtn(Ic.X, size = 36.dp, iconSize = 15, onClick = remove)
@@ -388,6 +378,13 @@ fun ClipSheet(app: AppState, c: Clip) {
             }
         }
         MenuItem(Ic.CLOCK, if (app.lib.watchLater.any { it.id == c.id }) "Remove from Watch later" else "Save to Watch later") { act { app.later(c) } }
+        MenuItem(Ic.QUEUE, "Save to playlist") { act { app.savingClip = c } }
+        val own = (app.view as? View.VideoList)?.let { v -> app.lib.videoLists.firstOrNull { it.id == v.id } }?.takeIf { l -> l.clips.any { it.id == c.id } }
+        if (own != null) {
+            if (own.clips.first().id != c.id) MenuItem(Ic.ARROW_LINE_UP, "Move to the top") { act { app.moveClip(own.id, c.id, own.clips.first().id) } }
+            if (own.clips.last().id != c.id) MenuItem(Ic.ARROW_LINE_DOWN, "Move to the end") { act { app.moveClip(own.id, c.id, own.clips.last().id) } }
+            MenuItem(Ic.X, "Remove from this playlist") { act { app.putIn(own.id, c) } }
+        }
         if (isChannel(c.channelId)) MenuItem(Ic.USER, "Go to channel") { act { app.go(View.Channel(c.channelId)) } }
         MenuItem(Ic.EXPORT, "Share") { act { shareClip(ctx, c) } }
         Box(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(1.dp).background(HAIR))

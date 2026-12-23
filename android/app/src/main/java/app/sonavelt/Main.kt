@@ -143,7 +143,11 @@ fun Root(app: AppState) {
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
             app.clipMenu?.let { c -> BackHandler { app.clipMenu = null }; ClipSheet(app, c) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
-            app.listMenu?.let { v -> BackHandler { app.listMenu = null }; PlaylistSheet(app, v) }
+            app.listMenu?.let { v -> BackHandler { app.listMenu = null }; if (v is View.VideoList) VideoListSheet(app, v) else PlaylistSheet(app, v) }
+            app.savingClip?.let { c -> BackHandler { app.savingClip = null }; SaveSheet(app, c) }
+            app.namingList?.let { id -> BackHandler { app.namingList = null }; NameListSheet(app, id) }
+            if (app.lineOpen) { BackHandler { app.lineOpen = false }; LineSheet(app) }
+            if (app.bringing) { BackHandler { app.closeBring() }; BringSheet(app) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
             if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
             app.syncAsk?.let { SyncAskSheet(app, it.n) }
@@ -174,7 +178,8 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Subscriptions -> SubscriptionsPage(app)
     View.Channels -> ChannelsPage(app)
     View.You -> YouPage(app)
-    View.Watched, View.Later, View.Liked -> KeptPage(app, view)
+    View.Watched, View.Later, View.Liked, is View.VideoList, is View.LinkedList -> KeptPage(app, view)
+    View.VideoLists -> VideoListsPage(app)
     is View.Channel -> ChannelPage(app, view.id)
     is View.Watch -> WatchPage(app)
 }

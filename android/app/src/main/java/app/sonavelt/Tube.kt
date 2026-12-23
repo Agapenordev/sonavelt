@@ -180,6 +180,7 @@ class Tube(private val app: AppState) {
         val text = q.trim()
         query = text
         if (text.isEmpty()) return
+        playlistId(text)?.let { query = ""; return app.go(View.LinkedList(it)) }
         videoId(text)?.let { query = ""; return open(Clip(it)) }
         app.searchedVideos(text)
         find(Listing.Search(text))
@@ -257,6 +258,37 @@ class Tube(private val app: AppState) {
         find(Listing.Feed)
     }
 
+    // ---------- playlists ----------
+
+    /** Playlists opened by their link: name and videos, or why not. */
+    val linked = mutableStateMapOf<String, Result<Pair<String, List<Clip>>>>()
+
+    fun openLinked(id: String) {
+        linked.remove(id)
+        app.task("linked-$id") { linked[id] = app.io { Videos.playlist(id) } }
+    }
+
+    /** Videos whose names were asked for; those still without one are gone. */
+    val namesAsked = mutableStateMapOf<String, Unit>()
+    private var namesAt = 0L
+
+    /** Ask what videos are called that came as ids alone, a few at a time: those on this page first. */
+    private fun namesTick() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < namesAt || "video-names" in app.busy) return
+        namesAt = now + 2_000
+        val lib = app.lib
+        val here = (app.view as? View.VideoList)?.let { v -> lib.videoLists.firstOrNull { it.id == v.id } }
+        val ids = (listOfNotNull(here?.clips, lib.watchLater, lib.liked) + lib.videoLists.map { it.clips }).asSequence().flatten()
+            .filter { it.title.isEmpty() && it.id !in namesAsked }.map { it.id }.distinct().take(50).toList()
+        if (ids.isEmpty()) return
+        app.task("video-names") {
+            val found = app.io { Videos.named(ids) }.getOrNull()?.associateBy { it.id } ?: run { namesAt = SystemClock.elapsedRealtime() + 60_000; return@task }
+            for (id in ids) namesAsked[id] = Unit
+            if (found.isNotEmpty()) app.nameClips(found)
+        }
+    }
+
     // ---------- your channels ----------
 
     private val newsFile = File(app.ctx.cacheDir, "new-videos.json")
@@ -318,7 +350,7 @@ class Tube(private val app: AppState) {
     /** Each second. */
     fun tick(open: Boolean) {
         if (playing && ++sinceKept >= 15) keepPlace()
-        if (open && app.onVideos) newsTick()
+        if (open && app.onVideos) { newsTick(); namesTick() }
     }
 
     // ---------- watching ----------
@@ -355,6 +387,27 @@ class Tube(private val app: AppState) {
     /** How often in a row an address was refused and looked up again. */
     private var again = 0
 
+    /** The playlist that's playing through. */
+    var line by mutableStateOf<Line?>(null)
+
+    /** Play a page's videos one after another, from `first` or the beginning. */
+    fun playThrough(view: View, first: Clip?, mix: Boolean = false) {
+        val (name, all) = app.kept(view) ?: return
+        val clips = all.filter { it.title.isNotEmpty() || it.id !in namesAsked }.let { if (mix) it.shuffled() else it }
+        val c = first ?: clips.firstOrNull() ?: return
+        line = Line(name, view, clips)
+        open(c)
+    }
+
+    /** The video `by` places on in the playlist. */
+    fun along(by: Int) = clip?.let { line?.near(it.id, by) }
+
+    /** On with another video of the playlist, on its page or behind another one. */
+    fun goOn(c: Clip) { app.watching(c); play(c) }
+
+    /** Back to the start of the video, or to the one before it. */
+    fun last() { along(-1)?.takeIf { position() < 4 }?.let(::goOn) ?: seek(0.0) }
+
     /** To a video's page. From another video's page it takes that one's place, so going back leads to where you found them. */
     fun open(c: Clip) {
         if (app.view is View.Watch) app.replace(View.Watch(c)) else app.go(View.Watch(c))
@@ -371,6 +424,7 @@ class Tube(private val app: AppState) {
     fun play(c: Clip) {
         if (clip?.id == c.id) return
         keepPlace()
+        if (line?.clips?.none { it.id == c.id } == true) line = null
         val p = player ?: build().also { player = it }
         // the old one is told off before the new one is in its place, or it would leave its place there
         p.stop()
@@ -495,6 +549,7 @@ class Tube(private val app: AppState) {
         lookup?.cancel()
         full = false
         clip = null; page = null; error = null; found = null
+        line = null
         loading = false
         app.lead(video = false)
         player?.release()
@@ -510,6 +565,7 @@ class Tube(private val app: AppState) {
             ended = state == Player.STATE_ENDED
             if (ended && keepPlace()) app.syncSoon()
             if (state != Player.STATE_IDLE) loading = state == Player.STATE_BUFFERING
+            if (ended) along(1)?.let { app.stayAwake(); goOn(it) }
         }
         override fun onVideoSizeChanged(size: VideoSize) { if (size.height > 0) aspect = size.width * size.pixelWidthHeightRatio / size.height }
         override fun onRenderedFirstFrame() { shown = true }
@@ -571,6 +627,7 @@ private fun LazyListScope.about(app: AppState, clip: Clip, talking: Boolean, tal
     item {
         val lib = app.lib
         val channel = Channel(page?.channelId ?: clip.channelId, page?.channel ?: clip.channel, page?.avatar ?: clip.avatar)
+        tube.line?.let { LineRow(app, it) }
         T(clip.title, 20, TEXT, SemiBold, lines = 4)
         Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).tap { if (channel.id.isNotEmpty()) app.go(View.Channel(channel.id)) }, verticalAlignment = Alignment.CenterVertically) {
@@ -584,8 +641,8 @@ private fun LazyListScope.about(app: AppState, clip: Clip, talking: Boolean, tal
         }
         Row(Modifier.padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Thumbs(page?.likes.orEmpty(), lib.liked.any { it.id == clip.id }, clip.id in lib.disliked, { app.like(clip) }, { app.dislike(clip) })
-            val saved = lib.watchLater.any { it.id == clip.id }
-            Act(if (saved) Ic.CHECK else Ic.CLOCK, if (saved) "Saved" else "Save") { app.later(clip) }
+            val saved = lib.watchLater.any { it.id == clip.id } || lib.videoLists.any { l -> l.clips.any { it.id == clip.id } }
+            Act(if (saved) Ic.CHECK else Ic.PLUS, if (saved) "Saved" else "Save") { app.savingClip = clip }
             val ctx = LocalContext.current
             Act(Ic.EXPORT, "Share") { shareClip(ctx, clip) }
         }
@@ -699,11 +756,16 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
             }
             if (tube.error != null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 T(tube.error.orEmpty(), 15, TEXT, modifier = Modifier.padding(horizontal = 24.dp))
-                Pill("Try again", TEXT, INK) { tube.toggle() }
-            } else Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("Try again", TEXT, INK) { tube.toggle() }
+                    tube.along(1)?.let { next -> Pill("Next video", white(40), TEXT) { tube.goOn(next) } }
+                }
+            } else Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (tube.line != null && !full) 8.dp else 28.dp)) {
+                if (tube.line != null) IconBtn(Ic.SKIP_BACK, TEXT, 48.dp, 24) { tube.last() }
                 IconBtn(Ic.REWIND, TEXT, 48.dp, 24) { jump(-10) }
                 Box(Modifier.size(64.dp).tap { tube.toggle() }, contentAlignment = Alignment.Center) { if (wait) Spinner(36.dp, TEXT) else FillIcon(if (tube.playing) Ic.PAUSE else Ic.PLAY, 44, TEXT) }
                 IconBtn(Ic.FAST_FORWARD, TEXT, 48.dp, 24) { jump(10) }
+                if (tube.line != null) tube.along(1).let { next -> IconBtn(Ic.SKIP_FORWARD, if (next == null) MUTED else TEXT, 48.dp, 24) { next?.let(tube::goOn) } }
             }
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 12.dp)) {
                 val at = rememberVideoPosition(tube)

@@ -604,25 +604,94 @@ class PortTest {
         assertNull(pickCaption(all, ""))
     }
 
+    private fun brought(vararg files: Pair<String, String>) = Takeout().apply { files.forEach { (name, text) -> take(name, text) } }.all()
+    private fun ids(clips: List<Clip>) = clips.map { it.id }
+
     @Test fun channelsAreReadFromEveryKindOfFile() {
         val both = listOf(Channel(a24, "One, \"two\""), Channel(b24, "Three & four"))
         val csv = "Channel Id,Channel Url,Channel Title\n$a24,http://www.youtube.com/channel/$a24,\"One, \"\"two\"\"\"\n$b24,http://www.youtube.com/channel/$b24,Three & four\n\n"
-        assertEquals(both, readChannels(csv))
-        assertEquals(both, readChannels("""{"app_version":"0.27","subscriptions":[{"service_id":0,"url":"https://www.youtube.com/channel/$a24","name":"One, \"two\""},
-            {"service_id":1,"url":"https://soundcloud.com/x","name":"No"},{"service_id":0,"url":"https://www.youtube.com/channel/$b24","name":"Three & four"}]}"""))
-        assertEquals(both, readChannels("""{"_id":"allChannels","subscriptions":[{"id":"$a24","name":"One, \"two\""}]}
-{"subscriptions":[{"id":"$b24","name":"Three & four"},{"id":"$a24","name":"again"}]}"""))
-        assertEquals(both, readChannels("""<opml><outline text="x"><outline text="One, &quot;two&quot;" type="rss" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$a24"/>
-            <outline title="Three &amp; four" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$b24"/></outline></opml>"""))
+        val opml = """<opml><outline text="x"><outline text="One, &quot;two&quot;" type="rss" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$a24"/>
+            <outline title="Three &amp; four" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$b24"/></outline></opml>"""
+        val newpipe = """{"app_version":"0.27","subscriptions":[{"service_id":0,"url":"https://www.youtube.com/channel/$a24","name":"One, \"two\""},
+            {"service_id":1,"url":"https://soundcloud.com/x","name":"No"},{"service_id":0,"url":"https://www.youtube.com/channel/$b24","name":"Three & four"}]}"""
+        val freetube = """{"_id":"allChannels","subscriptions":[{"id":"$a24","name":"One, \"two\""}]}
+{"subscriptions":[{"id":"$b24","name":"Three & four"},{"id":"$a24","name":"again"}]}"""
+        for (text in listOf(csv, opml, newpipe, freetube)) assertEquals(both, brought("x" to text).channels)
         val zip = java.io.ByteArrayOutputStream()
-        java.util.zip.ZipOutputStream(zip).use { z -> for ((name, text) in listOf("Takeout/comments.csv" to "Comment ID,Channel ID\nx,$a24", "Takeout/abos.csv" to csv)) { z.putNextEntry(java.util.zip.ZipEntry(name)); z.write(text.toByteArray()) } }
-        assertEquals(both, importChannels(zip.toByteArray().inputStream()))
-        assertEquals(both, importChannels(csv.byteInputStream()))
-        assertThrows(java.io.IOException::class.java) { importChannels("".byteInputStream()) }
+        java.util.zip.ZipOutputStream(zip).use { z ->
+            for ((name, text) in listOf("Takeout/comments.csv" to "Comment ID,Channel ID\nx,$a24", "Takeout/abos.csv" to csv, "Takeout/playlists/Trips-videos.csv" to "Video ID,Time\naaaaaaaaaaa,2023-07-17T17:52:49+00:00\n")) { z.putNextEntry(java.util.zip.ZipEntry(name)); z.write(text.toByteArray()) }
+        }
+        val all = readTakeout("takeout.zip", zip.toByteArray().inputStream())
+        assertEquals(both to listOf("Trips" to listOf(Clip("aaaaaaaaaaa"))), all.channels to all.lists)
+        assertEquals(both, readTakeout("x.csv", csv.byteInputStream()).channels)
+        assertThrows(java.io.IOException::class.java) { readTakeout("x", "".byteInputStream()) }
     }
 
-    @Test fun otherTablesOfAnExportAreNoChannels() {
-        for (s in listOf("Comment ID,Channel ID,Text\nx,$a24,hello\n$a24,2024-01-01,hello", "", "{\"a\":1}", "{broken")) assertEquals(s, emptyList<Channel>(), readChannels(s))
+    @Test fun otherTablesOfAnExportAreNothingOfYours() {
+        for (s in listOf("Comment ID,Channel ID,Text\nx,$a24,hello\n$a24,2024-01-01,hello", "Video ID,Approx Duration (ms),Title\naaaaaaaaaaa,1234,Mine", "", "{\"a\":1}", "{broken", "<html><body>hi</body></html>")) assertEquals(s, Brought(), brought("x.csv" to s))
+    }
+
+    @Test fun playlistsComeWithTheirOwnNames() {
+        fun table(vararg ids: String) = ids.fold("Video ID,Playlist Video Creation Timestamp\n") { s, id -> "$s$id,2023-07-17T17:52:49+00:00\n" }
+        val b = brought(
+            "Takeout/YouTube/playlists/Rock_Pop-videos.csv" to table("aaaaaaaaaaa", "bbbbbbbbbbb", "aaaaaaaaaaa"),
+            "Takeout/YouTube/playlists/Trip-to - Oslo-videos.csv" to table("ccccccccccc"),
+            "Takeout/YouTube/playlists/Watch later-videos.csv" to table("ddddddddddd"),
+            "Takeout/YouTube/playlists/playlists.csv" to "Playlist ID,Add new videos to top,Playlist Title (Original),Language,Created,Updated,Order,Visibility\nPLabc,False,Rock/Pop,,2023-01-01,2023-01-01,Manual,Private\n",
+        )
+        assertEquals(listOf("Rock/Pop" to listOf("aaaaaaaaaaa", "bbbbbbbbbbb"), "Trip-to - Oslo" to listOf("ccccccccccc")), b.lists.map { (n, c) -> n to ids(c) })
+        assertEquals(listOf("ddddddddddd"), ids(b.later))
+        // before 2023 a table told about its playlist first
+        val old = "Playlist Id,Channel Id,Time Created,Time Updated,Title,Description,Visibility\nPLabc,UCx,2020-01-01 00:00:00 UTC,2020-01-01,Old,,Private\n\nVideo Id,Time Added\naaaaaaaaaaa,2020-01-01 00:00:00 UTC\n"
+        assertEquals("Old", brought("Old.csv" to old).lists[0].first)
+        // another language: every table ends the same way
+        val de = brought("A-B-Filme.csv" to table("aaaaaaaaaaa"), "C-Filme.csv" to table("bbbbbbbbbbb"), "Später ansehen-Filme.csv" to table("ccccccccccc"))
+        assertEquals(Triple("A-B", "C", 1), Triple(de.lists[0].first, de.lists[1].first, de.later.size))
+    }
+
+    @Test fun historyIsReadAsAPageAndAsJson() {
+        val page = """<html><div class="outer-cell mdl-cell"><p class="mdl-typography--title">YouTube<br></p><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=aaaaaaaaaaa">Tom &amp; Jerry</a><br><a href="https://www.youtube.com/channel/$a24">Toons</a><br>Jan 1</div></div>
+            <div class="outer-cell"><p class="mdl-typography--title">YouTube Music<br></p>Watched <a href="https://www.youtube.com/watch?v=bbbbbbbbbbb">Song</a></div>
+            <div class="outer-cell"><p>YouTube</p>Watched <a href="https://www.youtube.com/watch?v=ccccccccccc">Buy</a> From Google Ads</div>
+            <div class="outer-cell"><p>YouTube</p>Watched <a href="https://www.youtube.com/watch?v=ddddddddddd">https://www.youtube.com/watch?v=ddddddddddd</a></div></html>"""
+        assertEquals(listOf(Clip("aaaaaaaaaaa", "Tom & Jerry", "Toons", a24)), brought("watch-history.html" to page).watched)
+        fun line(id: String, title: String) = """{"header":"YouTube","title":"$title","titleUrl":"https://www.youtube.com/watch?v=$id","subtitles":[{"name":"Toons","url":"https://www.youtube.com/channel/$a24"}]}"""
+        fun json(all: List<String>) = brought("watch-history.json" to all.joinToString(",", "[", "]")).watched
+        assertEquals(listOf(Clip("aaaaaaaaaaa", "One", "Toons", a24), Clip("bbbbbbbbbbb", "One two", "Toons", a24)), json(listOf(line("aaaaaaaaaaa", "Watched One"), line("bbbbbbbbbbb", "Watched One two"))))
+        val german = json(List(30) { line("aaaaaaaaa%02d".format(it), "${if (it % 2 == 0) "Eins" else "Zwei"} mal angesehen") })
+        assertEquals(Triple(30, "Eins", "Zwei"), Triple(german.size, german[0].title, german[1].title))
+        // one cut short still gives what it holds
+        assertEquals(1, brought("watch-history.json" to "[" + line("aaaaaaaaaaa", "Watched One") + ",{\"title\":\"Wat").watched.size)
+    }
+
+    @Test fun otherAppsBringPlaylistsAndHistory() {
+        val b = brought("freetube-playlists.db" to """{"playlistName":"Trips","videos":[{"videoId":"aaaaaaaaaaa","title":"Oslo","author":"Me","lengthSeconds":61}]}
+            {"playlistName":"Empty","videos":[]}""")
+        assertEquals(listOf("Trips" to listOf(Clip("aaaaaaaaaaa", "Oslo", "Me", length = 61.0))), b.lists)
+        val w = brought("freetube-history.db" to """{"videoId":"aaaaaaaaaaa","title":"Old","timeWatched":5,"watchProgress":30.5,"lengthSeconds":60}
+            {"videoId":"bbbbbbbbbbb","title":"New","timeWatched":9}""").watched
+        assertEquals(listOf("bbbbbbbbbbb", "aaaaaaaaaaa") to 30.5, ids(w) to w[1].stopped)
+        val i = brought("x.json" to """{"subscriptions":["$a24"],"watch_history":["aaaaaaaaaaa","bbbbbbbbbbb"],"playlists":[{"title":"P","videos":["ccccccccccc"]}]}""")
+        assertEquals(Triple(1, listOf("bbbbbbbbbbb", "aaaaaaaaaaa"), listOf("ccccccccccc")), Triple(i.channels.size, ids(i.watched), ids(i.lists[0].second)))
+        assertEquals(listOf("ccccccccccc"), ids(brought("x.json" to """{"format":"Piped","version":1,"playlists":[{"name":"Q","type":"playlist","videos":["https://youtube.com/watch?v=ccccccccccc"]}]}""").lists[0].second))
+    }
+
+    @Test fun whatAFileBringsJoinsWhatIsThere() {
+        val lib = Library()
+        lib.watchLater += Clip("a", "Mine")
+        lib.changeList(lib.videoList("Trips").id) { it.copy(clips = listOf(Clip("x", "Mine"))) }
+        lib.bring(Brought(listOf(Channel(a24)), listOf("New" to listOf(Clip("z")), "Trips" to listOf(Clip("x"), Clip("y"))), listOf(Clip("a"), Clip("b")), watched = List(WATCHED + 5) { Clip("$it") }))
+        assertEquals(listOf("New" to listOf("z"), "Trips" to listOf("x", "y")), lib.videoLists.map { it.name to ids(it.clips) })
+        assertEquals(Triple("Mine", listOf("a", "b"), WATCHED), Triple(lib.watchLater[0].title, ids(lib.watchLater), lib.watched.size))
+        assertEquals(1, lib.channels.size)
+    }
+
+    @Test fun aPlaylistPlaysOnUntilItsEnd() {
+        val line = Line("x", View.Later, listOf(Clip("a"), Clip("b")))
+        assertEquals(listOf("b", null, "a", null), listOf(line.near("a", 1), line.near("b", 1), line.near("b", -1), line.near("other", 1)).map { it?.id })
+        assertEquals(listOf("1 min", "45 min", "2 hr", "3 hr 20 min"), listOf(10.0, 2700.0, 7200.0, 12_000.0).map(::long))
+        assertEquals("PL1234567890abc", playlistId("https://www.youtube.com/playlist?list=PL1234567890abc&si=x"))
+        assertNull(playlistId("https://www.youtube.com/watch?v=aaaaaaaaaaa&list=PL1234567890abc"))
     }
 
     @Test fun newVideosComeNewestFirstAndMarkTheirChannel() {

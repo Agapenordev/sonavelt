@@ -14,7 +14,7 @@ import kotlin.math.roundToLong
 /** How many songs Recently played keeps, and as many of your files. */
 const val RECENT = 50
 /** How many videos the history keeps. */
-const val WATCHED = 200
+const val WATCHED = 1000
 
 /** `src` is the track's key and its source in one: "y:<video id>", "r:<stream url>" or "l:<content uri>". */
 @Serializable
@@ -67,6 +67,10 @@ data class Settings(
 @Serializable
 data class Profile(val name: String = "", val picture: String = "")
 
+/** A playlist of videos. */
+@Serializable
+data class VideoList(val id: String, val name: String = "", val clips: List<Clip> = emptyList())
+
 /** What you've told Sonavelt you don't want, so recommendations stop offering it. */
 @Serializable
 data class Feedback(
@@ -110,6 +114,8 @@ class Library(
     val watchLater: MutableList<Clip> = mutableListOf(),
     val liked: MutableList<Clip> = mutableListOf(),
     val disliked: MutableList<String> = mutableListOf(),
+    /** Your playlists of videos, newest first. */
+    val videoLists: MutableList<VideoList> = mutableListOf(),
     /** Channels you subscribed to, newest first. */
     val channels: MutableList<Channel> = mutableListOf(),
     /** The subtitles you turned on ("en", or "en:auto" for those YouTube heard), empty when they're off. */
@@ -136,6 +142,20 @@ class Library(
     /** What a playlist's tile shows: its own picture, else its first four songs' covers. */
     fun playlistCovers(name: String): List<Track> =
         covers[name]?.let { listOf(picture(it, name)) } ?: playlists[name].orEmpty().take(4)
+
+    /** The playlist of videos with this name, made when there is none. */
+    fun videoList(name: String): VideoList = videoLists.firstOrNull { it.name == name } ?: VideoList(newPlaylistId(), name).also { videoLists.add(0, it) }
+
+    fun changeList(id: String, change: (VideoList) -> VideoList) { videoLists.replaceAll { if (it.id == id) change(it) else it } }
+
+    /** Adds what a file brought, without what's here already. */
+    fun bring(b: Brought) {
+        channels += b.channels.filter { c -> channels.none { it.id == c.id } }
+        // the first of the file ends up first
+        for ((name, clips) in b.lists.asReversed()) changeList(videoList(name).id) { l -> l.copy(clips = (l.clips + clips).distinctBy { it.id }) }
+        for ((to, new) in listOf(watchLater to b.later, liked to b.liked, watched to b.watched)) to.map { it.id }.toSet().let { known -> to += new.filter { it.id !in known } }
+        while (watched.size > WATCHED) watched.removeAt(watched.lastIndex)
+    }
 
     fun isFav(t: Track) = favorites.any { it.src == t.src }
 

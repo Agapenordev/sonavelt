@@ -3,7 +3,7 @@
 The same player on your phone: YouTube, internet radio and your own files, with synced lyrics,
 picks that learn from what you play, Discover (your artists, new songs and albums) and playlists
 imported from Spotify, YouTube or a file. A YouTube side beside the music has a home feed, your channels,
-history, comments and subtitles. Kotlin and Jetpack Compose; playback through Media3
+playlists, history, comments and subtitles, and takes in what you have on YouTube from a Google Takeout file. Kotlin and Jetpack Compose; playback through Media3
 (ExoPlayer), YouTube through [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor).
 
 Download `sonavelt-android.apk` from the [latest release](https://github.com/Agapenordev/sonavelt/releases/latest).
