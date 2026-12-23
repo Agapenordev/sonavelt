@@ -490,7 +490,8 @@ impl App {
             let id = id.clone();
             self.spawn("dislikes", move || Msg::Dislikes(id.clone(), youtube::dislikes(&id)));
         }
-        self.spawn("video-page", move || Msg::VideoPage(id.clone(), youtube::page(&id)));
+        // without it there are no likes, comments or related videos, nor a place in your history: worth asking twice
+        self.spawn("video-page", move || Msg::VideoPage(id.clone(), youtube::page(&id).or_else(|_| youtube::page(&id))));
     }
 
     /// Keep where the open video is, to go on from there next time.
@@ -619,7 +620,7 @@ impl App {
             }
         }
         // its page is off the screen: the sound goes on alone
-        if w.picture.is_some() && w.seen.elapsed() > Duration::from_secs(1) {
+        if w.picture.is_some() && w.seen.elapsed() > Duration::from_secs(5) {
             w.picture = None;
         }
         let playing = w.playing();
@@ -1232,6 +1233,8 @@ impl App {
 
     /// Draw the picture as large as fits. False when there's none yet.
     fn paint_video(&mut self, ui: &Ui, w: &mut Watch, area: Rect, radius: u8) -> bool {
+        // drawn once a second: the window is on another workspace, where some desktops slow it down
+        let unseen = w.seen.elapsed() > Duration::from_millis(900);
         w.seen = Instant::now();
         // scrolled past: the frame it's on stays, and it catches up when it's back
         if !ui.is_rect_visible(area) {
@@ -1249,11 +1252,14 @@ impl App {
             h if h <= 800.0 => 720,
             _ => 1080,
         };
+        let length = w.duration();
         let v = w.picture.get_or_insert_with(|| video::Video::new(&w.clip.id, height, at));
         if v.gave_up() {
             self.toast("Couldn't load the picture");
         }
-        v.show(ui.ctx(), at, height);
+        if !unseen {
+            v.show(ui.ctx(), at, length, height);
+        }
         if w.engine.as_ref().is_some_and(|e| e.active() && !e.paused()) && !w.ended {
             // a little early, to be there when the frame is
             let wait = v.wait(at) / self.tube.speed - 0.006;

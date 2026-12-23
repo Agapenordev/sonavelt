@@ -6,11 +6,11 @@ use crate::subtitles::Caption;
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::VecDeque;
 use std::io::Read;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Frames kept ready. They're big (8 MB at 1080p), and ffmpeg holds a few more itself.
 const AHEAD: usize = 3;
@@ -28,6 +28,7 @@ struct Shared {
     cancelled: AtomicBool,
     ended: AtomicBool,
     broken: AtomicBool,
+    ffmpeg: Mutex<Option<Child>>,
 }
 
 struct Decoder {
@@ -39,6 +40,10 @@ struct Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.shared.cancelled.store(true, Relaxed);
+        // its thread may be waiting for a first frame, and those left behind took the time the next one needs
+        if let Some(c) = self.shared.ffmpeg.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
     }
 }
 
@@ -94,6 +99,12 @@ impl Decoder {
         self.shared.broken.load(Relaxed) && f64::from_bits(self.shared.decoded.load(Relaxed)) <= self.from
     }
 
+    /// It stopped before the end: a connection that breaks off is a normal end to ffmpeg.
+    fn cut_short(&self, at: f64, length: f64) -> bool {
+        let decoded = f64::from_bits(self.shared.decoded.load(Relaxed));
+        self.shared.ended.load(Relaxed) && at > decoded + 1.0 && length > decoded + 5.0
+    }
+
     fn jumped(&self, at: f64) -> bool {
         let decoded = f64::from_bits(self.shared.decoded.load(Relaxed));
         let last = f64::from_bits(self.shared.clock.load(Relaxed));
@@ -125,7 +136,8 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
     let mut out = child.stdout.take().unwrap();
     let mut bytes = vec![0u8; f.width * f.height + 2 * f.width.div_ceil(2) * f.height.div_ceil(2)];
-    let mut n = 0u64;
+    *sh.ffmpeg.lock().unwrap() = Some(child);
+    let (mut n, mut kept) = (0u64, Instant::now());
     while !sh.cancelled.load(Relaxed) {
         if sh.frames.lock().unwrap().len() >= AHEAD {
             thread::sleep(Duration::from_millis(8));
@@ -137,13 +149,15 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
         let at = from + n as f64 / f.fps as f64;
         n += 1;
         sh.decoded.store(at.to_bits(), Relaxed);
-        // behind the sound: straight on to the next one
-        if at + 1.0 / (f.fps as f64) < f64::from_bits(sh.clock.load(Relaxed)) {
+        // behind the sound: straight on to the next one, but for a few a second, or a slow computer shows none at all
+        if at + 1.0 / (f.fps as f64) < f64::from_bits(sh.clock.load(Relaxed)) && kept.elapsed() < Duration::from_millis(250) {
             continue;
         }
+        kept = Instant::now();
         let frame = rgb(&bytes, f.width, f.height);
         sh.frames.lock().unwrap().push_back((at, frame));
     }
+    let Some(mut child) = sh.ffmpeg.lock().unwrap().take() else { return false };
     let cancelled = sh.cancelled.load(Relaxed);
     if cancelled {
         let _ = child.kill();
@@ -235,14 +249,16 @@ impl Video {
         }
     }
 
-    /// Bring the picture to where the sound is.
-    pub fn show(&mut self, ctx: &Context, at: f64, height: u32) {
+    /// Bring the picture to where the sound is, in a video of this `length`.
+    pub fn show(&mut self, ctx: &Context, at: f64, length: f64, height: u32) {
         if self.now.jumped(at) {
             self.now = Decoder::start(&self.id, &self.looks, height, at);
             self.next = None;
             self.tries = 1;
-        } else if self.now.shared.broken.load(Relaxed) && self.tries < TRIES {
-            self.tries += 1;
+        } else if (self.now.shared.broken.load(Relaxed) || self.now.cut_short(at, length)) && self.tries < TRIES {
+            // one that went well for a while doesn't count against the next
+            let far = f64::from_bits(self.now.shared.decoded.load(Relaxed)) > self.now.from + 5.0;
+            self.tries = if far { 2 } else { self.tries + 1 };
             if self.now.refused() {
                 self.looks.slow = Some(Default::default());
             }
@@ -305,6 +321,36 @@ mod tests {
         assert!(d.jumped(12.0), "back, though after where it began");
         d.shared.ended.store(true, Relaxed);
         assert!(!d.jumped(40.0), "a picture shorter than the sound stays on its last frame");
+    }
+
+    #[test]
+    fn a_picture_that_broke_off_is_told_from_one_that_is_over() {
+        let d = decoder(10.0, &[10.0, 20.0]);
+        assert!(!d.cut_short(30.0, 600.0), "still at it");
+        d.shared.ended.store(true, Relaxed);
+        assert!(!d.cut_short(20.5, 600.0), "its last frames are still being shown");
+        assert!(d.cut_short(21.5, 600.0));
+        assert!(!d.cut_short(23.0, 23.0), "the end of the video");
+        assert!(!d.cut_short(30.0, 0.0), "no telling");
+    }
+
+    #[test]
+    fn a_dropped_picture_takes_its_ffmpeg_along() {
+        // an address that never answers: ffmpeg would wait on it for seconds
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let d = decoder(0.0, &[]);
+        let sh = d.shared.clone();
+        let f = VideoFormat { url, width: 2, height: 2, fps: 24, vp9: false, pieces: false };
+        let t = thread::spawn(move || decode(&sh, &f, 0.0));
+        while d.shared.ffmpeg.lock().unwrap().is_none() {
+            assert!(!t.is_finished(), "ffmpeg didn't start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        drop(d);
+        t.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]

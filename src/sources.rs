@@ -677,9 +677,9 @@ pub struct VideoFormat {
     pub width: usize,
     pub height: usize,
     pub fps: u32,
-    vp9: bool,
+    pub vp9: bool,
     /// In pieces from a list (HLS), which YouTube still sends when it refuses the plain files.
-    pieces: bool,
+    pub pieces: bool,
 }
 
 impl VideoFormat {
