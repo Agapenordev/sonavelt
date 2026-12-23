@@ -353,7 +353,9 @@ mod tests {
         assert!(!d.cut_short(30.0, 0.0), "no telling");
     }
 
+    // ffmpeg: cargo test -- --ignored dropped_picture
     #[test]
+    #[ignore]
     fn a_dropped_picture_takes_its_ffmpeg_along() {
         // an address that never answers: ffmpeg would wait on it for seconds
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
