@@ -300,8 +300,18 @@ data class Wanted(val title: String, val artist: String, val secs: Double?)
 
 /** The 11-character video id in a YouTube link (watch, youtu.be, shorts). */
 fun youtubeId(url: String): String? {
-    val rest = listOf("youtu.be/", "v=", "/shorts/").firstNotNullOfOrNull { k -> url.indexOf(k).takeIf { it >= 0 }?.let { url.substring(it + k.length) } } ?: return null
-    val id = rest.split('&', '?', '#', '/').first()
+    // the host decides: a `v=` in another site's link (a station's `?dev=`) is not a video
+    val rest = url.substringAfter("://", url)
+    val raw = rest.takeWhile { it !in "/?#" }
+    val host = raw.lowercase()
+    val after = rest.substring(raw.length)
+    val part = when {
+        host == "youtu.be" -> after.removePrefix("/")
+        host != "youtube.com" && !host.endsWith(".youtube.com") -> return null
+        after.startsWith("/shorts/") -> after.removePrefix("/shorts/")
+        else -> after.substringAfter('?', "").split('&').firstOrNull { it.startsWith("v=") }?.removePrefix("v=") ?: return null
+    }
+    val id = part.split('&', '?', '#', '/').first()
     return id.takeIf { it.length == 11 && it.all { c -> c.isLetterOrDigit() && c.code < 128 || c == '-' || c == '_' } }
 }
 
