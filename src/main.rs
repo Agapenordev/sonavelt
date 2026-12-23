@@ -22,6 +22,7 @@ mod recommend;
 mod relay;
 mod rtl;
 mod side;
+mod single;
 mod sources;
 mod subtitles;
 mod sync;
@@ -77,6 +78,7 @@ const NEEDED_TOOLS: [(&str, &str); 3] =
 fn main() -> eframe::Result {
     give_memory_back();
     library::migrate_from_rustwave();
+    let Some(_running) = single::claim(&library::dir()) else { return Ok(()) };
     #[cfg(target_os = "linux")]
     install_desktop_entry();
     let mut app: Option<App> = None;
@@ -370,6 +372,8 @@ struct App {
     level: f32,
     view: View,
     station_retried: bool,
+    /// The failed save you were told about.
+    save_error: Option<String>,
     downloads: std::collections::VecDeque<Track>,
     download_failures: usize,
     warm: HashMap<String, (sources::Address, Instant)>,
@@ -568,6 +572,7 @@ impl App {
         ctx.set_zoom_factor(lib.settings.ui_scale);
         let (tray_tx, tray_rx) = channel();
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
+        single::answer(library::dir(), tray_tx.clone());
         let tray = tray::spawn(tray_tx, ctx.clone());
         let mut aside_note = None;
         let mut sync_note = None;
@@ -589,8 +594,8 @@ impl App {
                 })
             };
             match lib.set_aside(reset) {
-                Ok(()) if unreadable => aside_note = Some(format!("Couldn't read your library. A copy was kept as {}", library::UNREADABLE)),
-                Ok(()) => {}
+                Ok(kept) if unreadable => aside_note = Some(format!("Couldn't read your library. A copy was kept as {kept}")),
+                Ok(_) => {}
                 Err(e) if unreadable => {
                     sync_status.error = Some(format!("Your library couldn't be read, so sync is paused: {e}"));
                     aside_note = Some("Couldn't read your library. Changes won't be saved".into());
@@ -677,6 +682,7 @@ impl App {
             level: 0.0,
             view: View::Home,
             station_retried: false,
+            save_error: None,
             downloads: Default::default(),
             download_failures: 0,
             warm: HashMap::new(),
@@ -738,17 +744,7 @@ impl App {
         app.scan();
         if !app.lib.downloads.is_empty() {
             let saved = app.lib.downloads.clone();
-            app.spawn("check-downloads", move || {
-                let missing = saved
-                    .into_iter()
-                    .filter(|t| match &t.source {
-                        Source::YouTube(id) => sources::offline_path(id).is_none_or(|p| matches!(p.try_exists(), Ok(false))),
-                        _ => true,
-                    })
-                    .map(|t| t.key())
-                    .collect();
-                Msg::MissingDownloads(missing)
-            });
+            app.spawn("check-downloads", move || check_downloads(saved));
         }
         // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
         if (app.lib.profile.picture.is_empty() || app.lib.profile_dropped)
@@ -2822,12 +2818,22 @@ impl App {
                             self.sync_confirm = None;
                             self.sync_due = Instant::now();
                         }
+                        // an unreadable library is kept under its own name before the backup can take its place
+                        let kept = self.lib.load_failed;
+                        if kept && let Err(e) = self.lib.set_aside(|| Ok(())) {
+                            self.toast(format!("Couldn't keep your unreadable library, so the backup wasn't restored: {e}"));
+                            break 'restore;
+                        }
                         self.lib = lib;
                         self.lib.save();
+                        if !self.lib.downloads.is_empty() {
+                            let saved = self.lib.downloads.clone();
+                            self.spawn("check-downloads", move || check_downloads(saved));
+                        }
                         self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
                         self.ctx.set_zoom_factor(self.lib.settings.ui_scale);
                         self.apply_sound();
-                        self.toast("Library restored from backup");
+                        self.toast(if kept { "Library restored from backup, and the unreadable one was kept" } else { "Library restored from backup" });
                     }
                     Err(e) => self.toast(e),
                 }
@@ -4511,6 +4517,19 @@ fn playable(list: Vec<Track>, i: usize, ok: impl Fn(&Track) -> bool) -> Option<(
     Some((kept, i))
 }
 
+/// Downloads whose files are not on this device, by key: a backup can list songs that were downloaded elsewhere.
+fn check_downloads(saved: Vec<Track>) -> Msg {
+    let missing = saved
+        .into_iter()
+        .filter(|t| match &t.source {
+            Source::YouTube(id) => sources::offline_path(id).is_none_or(|p| matches!(p.try_exists(), Ok(false))),
+            _ => true,
+        })
+        .map(|t| t.key())
+        .collect();
+    Msg::MissingDownloads(missing)
+}
+
 fn new_downloads<'a>(tracks: &[Track], saved: impl Iterator<Item = &'a Track>) -> Vec<Track> {
     let mut known: HashSet<_> = saved.map(Track::key).collect();
     tracks.iter().filter(|t| matches!(t.source, Source::YouTube(_)) && known.insert(t.key())).cloned().collect()
@@ -5919,12 +5938,17 @@ impl App {
     /// Start the freshly installed build, then quit this one.
     fn restart(&mut self, ctx: &egui::Context) {
         self.lib.save();
+        // before the new one looks for a running copy
+        single::LEAVING.store(true, std::sync::atomic::Ordering::Relaxed);
         match std::process::Command::new(&self.exe).spawn() {
             Ok(_) => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Err(e) => self.update = Update::Failed(format!("Couldn't restart: {e}")),
+            Err(e) => {
+                single::LEAVING.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.update = Update::Failed(format!("Couldn't restart: {e}"));
+            }
         }
     }
 
@@ -6104,6 +6128,13 @@ impl App {
     }
 
     fn tray_tick(&mut self) {
+        let failed = self.lib.save_error.borrow().clone();
+        if self.save_error != failed {
+            if let Some(e) = &failed {
+                self.toast(format!("Couldn't save your library: {e}"));
+            }
+            self.save_error = failed;
+        }
         while let Ok(cmd) = self.tray_rx.try_recv() {
             self.tray_cmd(cmd);
         }

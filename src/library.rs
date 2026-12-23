@@ -2,13 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Source {
-    Local(PathBuf),
+    // lossy, so a file name that isn't UTF-8 can't stop every save; the same text is already the track key
+    Local(#[serde(serialize_with = "lossy_path")] PathBuf),
     YouTube(String),
     Radio(String),
+}
+
+fn lossy_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
 }
 
 /// How many songs Recently played keeps, and as many of your files.
@@ -530,6 +535,9 @@ pub struct Library {
     /// `library.json` existed but didn't parse: saving over it would destroy what's there.
     #[serde(skip)]
     pub load_failed: bool,
+    /// Why the last `save` didn't reach the disk; the app says so once.
+    #[serde(skip)]
+    pub save_error: std::cell::RefCell<Option<String>>,
     /// `library.json` has no profile at all, not even an empty one: a Sonavelt from before profiles saved it.
     #[serde(skip)]
     pub profile_dropped: bool,
@@ -622,18 +630,32 @@ impl Default for Library {
             playlist_ids: BTreeMap::new(),
             profile: Profile::default(),
             load_failed: false,
+            save_error: Default::default(),
             profile_dropped: false,
             videos_dropped: false,
         }
     }
 }
 
-fn path() -> PathBuf {
-    dirs::config_dir().unwrap_or_default().join("sonavelt").join("library.json")
+pub(crate) fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_default().join("sonavelt")
 }
 
-/// Where a library.json that couldn't be read is kept.
-pub const UNREADABLE: &str = "library.unreadable.json";
+fn path() -> PathBuf {
+    dir().join("library.json")
+}
+
+/// Moves a file that couldn't be read to a free name beside it (`library.unreadable.json`, then `library.unreadable-2.json`),
+/// so an older copy stays. The name it got.
+pub(crate) fn keep_unreadable(file: &Path) -> std::io::Result<String> {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let name = (1..)
+        .map(|n| if n == 1 { format!("{stem}.unreadable.json") } else { format!("{stem}.unreadable-{n}.json") })
+        .find(|name| !file.with_file_name(name).exists())
+        .unwrap_or_default();
+    std::fs::rename(file, file.with_file_name(&name))?;
+    Ok(name)
+}
 
 /// The app used to be called rustwave: carry its library and downloads over on first launch.
 pub fn migrate_from_rustwave() {
@@ -676,7 +698,8 @@ impl Library {
     }
 
     pub fn save(&self) {
-        let _ = self.try_save();
+        // an unreadable library has a notice of its own
+        *self.save_error.borrow_mut() = self.try_save().err().filter(|_| !self.load_failed).map(|e| e.to_string());
     }
 
     /// `save`, saying whether the library reached the disk: sync must not record a state the file doesn't hold.
@@ -686,23 +709,21 @@ impl Library {
     }
 
     /// For a library that is missing or couldn't be read while sync is on: `reset` saves sync state with an empty
-    /// snapshot, so the next sync only adds, then an unreadable file moves to `library.unreadable.json`. In that order,
+    /// snapshot, so the next sync only adds, then an unreadable file is kept under another name, returned. In that order,
     /// so no launch finds an empty library beside a full snapshot, which would remove every song from your other
     /// devices. Until both work `load_failed` stays set: nothing is saved and sync waits.
-    pub fn set_aside(&mut self, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    pub fn set_aside(&mut self, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<String> {
         self.set_aside_at(&path(), reset)
     }
 
-    fn set_aside_at(&mut self, file: &std::path::Path, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    fn set_aside_at(&mut self, file: &std::path::Path, reset: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<String> {
         // held from the start, so a failed reset of a missing library still stops saves and sync
         self.load_failed = true;
         reset()?;
         // a missing library needs only the reset
-        if !self.setup_pending {
-            std::fs::rename(file, file.with_file_name(UNREADABLE))?;
-        }
+        let kept = if self.setup_pending { String::new() } else { keep_unreadable(file)? };
         self.load_failed = false;
-        Ok(())
+        Ok(kept)
     }
 
     fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
@@ -1157,7 +1178,7 @@ mod tests {
     #[test]
     fn unreadable_library_is_set_aside_only_after_the_reset() {
         let dir = lib_dir();
-        let (file, aside) = (dir.join("library.json"), dir.join(UNREADABLE));
+        let (file, aside) = (dir.join("library.json"), dir.join("library.unreadable.json"));
         std::fs::write(&file, "not json {").unwrap();
         std::fs::write(&aside, "an older unreadable copy").unwrap();
         let mut lib = Library::load_from(&file);
@@ -1171,7 +1192,9 @@ mod tests {
         })
         .unwrap();
         assert!(!lib.load_failed && !file.exists());
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not json {");
+        // the older kept copy stays; this one goes beside it
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "an older unreadable copy");
+        assert_eq!(std::fs::read_to_string(dir.join("library.unreadable-2.json")).unwrap(), "not json {");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1180,12 +1203,10 @@ mod tests {
         let dir = lib_dir();
         let file = dir.join("library.json");
         std::fs::write(&file, "not json {").unwrap();
-        // a folder in the way, so the rename fails
-        std::fs::create_dir_all(dir.join(UNREADABLE).join("x")).unwrap();
         let mut lib = Library::load_from(&file);
+        std::fs::remove_file(&file).unwrap();
         assert!(lib.set_aside_at(&file, || Ok(())).is_err());
-        assert!(lib.load_failed && lib.save_to(&file).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json {");
+        assert!(lib.load_failed && lib.save_to(&file).is_err() && !file.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1198,8 +1219,21 @@ mod tests {
         assert!(lib.set_aside_at(&file, || Err(std::io::Error::other("disk full"))).is_err());
         assert!(lib.load_failed && lib.save_to(&file).is_err() && !file.exists());
         lib.set_aside_at(&file, || Ok(())).unwrap();
-        assert!(!lib.load_failed && !dir.join(UNREADABLE).exists());
+        assert!(!lib.load_failed && !dir.join("library.unreadable.json").exists());
         lib.save_to(&file).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_that_is_not_utf8_does_not_stop_saves() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = lib_dir();
+        let file = dir.join("library.json");
+        let source = Source::Local(std::ffi::OsStr::from_bytes(b"bad-\xff.mp3").into());
+        let track = Track { title: "a".into(), artist: "b".into(), source, duration: None, art: None, album: None };
+        Library { favorites: vec![track], ..Default::default() }.save_to(&file).unwrap();
+        assert_eq!(Library::load_from(&file).favorites.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

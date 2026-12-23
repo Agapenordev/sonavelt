@@ -165,7 +165,7 @@ you have permission to save.
 
 ## Build from source
 
-**Desktop** uses Rust, egui and cpal. Install Rust 1.88 or newer. On Linux, also install
+**Desktop** uses Rust, egui and cpal. Install Rust 1.89 or newer. On Linux, also install
 the ALSA development headers (`libasound2-dev` on Debian or Ubuntu, `alsa-lib-devel` on Fedora).
 
 ```sh

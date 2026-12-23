@@ -14,7 +14,7 @@ Issues labeled `good first issue` are a good way in.
 
 ## Set up
 
-You need a recent stable Rust (1.88 or newer), the ALSA headers, and the tools Sonavelt uses at
+You need a recent stable Rust (1.89 or newer), the ALSA headers, and the tools Sonavelt uses at
 runtime:
 
 ```bash

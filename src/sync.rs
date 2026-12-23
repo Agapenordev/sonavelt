@@ -1175,9 +1175,6 @@ fn state_path() -> std::path::PathBuf {
     dirs::config_dir().unwrap_or_default().join("sonavelt").join("sync.json")
 }
 
-/// Where an unreadable state file is kept: it holds this device's only copy of the key, so it is never written over.
-pub const UNREADABLE: &str = "sync.unreadable.json";
-
 impl SyncState {
     /// `Ok(None)` when sync is off. `Err` when the state file couldn't be read: it has been moved aside, and the message says so.
     pub fn load() -> Result<Option<Self>, String> {
@@ -1241,10 +1238,10 @@ impl SyncState {
     }
 }
 
-/// Moves an unreadable state file out of the way and says where it went; sync stays off until the user turns it on again.
+/// Moves an unreadable state file out of the way, since it holds this device's only copy of the key, and says where it went; sync stays off until the user turns it on again.
 fn set_aside(p: &std::path::Path) -> String {
-    match std::fs::rename(p, p.with_file_name(UNREADABLE)) {
-        Ok(()) => format!("Couldn't read the sync key. A copy was kept as {UNREADABLE}, and sync is off"),
+    match crate::library::keep_unreadable(p) {
+        Ok(name) => format!("Couldn't read the sync key. A copy was kept as {name}, and sync is off"),
         Err(e) => format!("Couldn't read the sync key, and it couldn't be moved aside: {e}"),
     }
 }
@@ -2071,11 +2068,11 @@ mod tests {
         std::fs::write(&p, "not json").unwrap();
         assert!(SyncState::load_from(&p).is_err());
         assert!(!p.exists());
-        assert_eq!(std::fs::read_to_string(dir.0.join(UNREADABLE)).unwrap(), "not json");
+        assert_eq!(std::fs::read_to_string(dir.0.join("sync.unreadable.json")).unwrap(), "not json");
         // a new key saved after that leaves the old copy where it is
         state().save_to(&p).unwrap();
         assert!(matches!(SyncState::load_from(&p), Ok(Some(_))));
-        assert_eq!(std::fs::read_to_string(dir.0.join(UNREADABLE)).unwrap(), "not json");
+        assert_eq!(std::fs::read_to_string(dir.0.join("sync.unreadable.json")).unwrap(), "not json");
     }
 
     #[test]

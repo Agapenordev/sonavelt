@@ -40,6 +40,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/empty.rs` | Empty places: the small scene, words and next-step buttons a page shows before there is anything on it |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
+| `src/single.rs` | One running copy at a time: a second launch shows the first one's window and quits |
 | `src/sync.rs` | Sync between devices: the library as timestamped sets, diff and merge, the sync cycle, the key and relays (saved to `~/.config/sonavelt/sync.json`, never in the library or backups) and the pairing link |
 | `src/relay.rs` | Nostr for sync: the key, sealing docs (gzip, NIP-44 to our own key, hashed `d` tags, kind 30078), and fetching and publishing on the relays over websockets |
 | `src/art.rs` | Artwork workers, disk cache, textures, 4×4 color grid, eviction |
