@@ -50,6 +50,11 @@ impl Discord {
     }
 }
 
+/// Whether Discord should show the song: the setting is on, no private session is running, and it is playing.
+pub fn shown(enabled: bool, private: bool, playing: bool) -> bool {
+    enabled && !private && playing
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -152,7 +157,12 @@ fn open(i: u32) -> Option<Box<dyn Pipe>> {
         .concat()
         .into_iter()
         .find_map(|dir| std::os::unix::net::UnixStream::connect(dir.join(format!("discord-ipc-{i}"))).ok())
-        .map(|s| Box::new(s) as Box<dyn Pipe>)
+        .map(|s| {
+            // a client that stops answering must not hold the worker in a read forever; a timeout drops the pipe and retries
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+            Box::new(s) as Box<dyn Pipe>
+        })
 }
 
 #[cfg(windows)]
@@ -201,5 +211,13 @@ mod tests {
         assert_eq!(a["args"]["activity"]["timestamps"]["end"], 250_000);
         assert!(activity(None)["args"]["activity"].is_null());
         assert_eq!(fit("x"), "x ");
+    }
+
+    #[test]
+    fn presence_needs_the_setting_no_private_session_and_playback() {
+        assert!(shown(true, false, true));
+        assert!(!shown(false, false, true));
+        assert!(!shown(true, true, true));
+        assert!(!shown(true, false, false));
     }
 }
