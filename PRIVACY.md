@@ -13,14 +13,23 @@ Sonavelt connects to these services:
 |---|---|---|
 | YouTube (directly and through yt-dlp) | You search, stream or download a song, Home finds picks, a playlist suggests songs, similar songs follow the last one in the queue (*Keep playing* in Settings), or the desktop player prepares a likely next song | Search terms and video IDs, including the title and artist of your own files when songs like them are looked up, and songs at the top of a list, next in the queue or under the pointer |
 | YouTube, on the YouTube side (directly, signed out) | You open its Home, search, open a video, a channel or comments, turn on subtitles, or look at a page with videos on it; every 15 minutes while you are on that side, for new videos of your channels | Search terms, the videos and channels you open, a few videos you watched, liked or saved and new ones of your channels (to find ones like them for Home), the channels you subscribed to, one request each, playlists you open by a link, the public playlists of a channel whose link you paste to import them, and the videos of playlists you imported, to find their names |
-| [radio-browser.info](https://www.radio-browser.info) | You open Radio or search stations | Genre or station names you search for |
-| Radio stations | You play a station; station logos are looked up | The usual request to play the stream or load the station's website |
+| [radio-browser.info](https://www.radio-browser.info) | You open Radio or search stations, Home loads radio picks, or once a day at launch on desktop, when the station lists are refreshed | Genre or station names you search for, or the genres and stations Home and the daily refresh look up |
+| Radio stations | You play a station; Radio, Home and the daily refresh check that listed stations are reachable and load their logos | The usual requests: the stream, and the station's website and icons when a logo is looked up |
+| [TuneIn](https://tunein.com) | A station's logo is looked up, on desktop and Android | The station's name, to find a logo |
+| [laut.fm](https://laut.fm) | A station streamed from laut.fm has its logo looked up | The station's name, from its stream address |
+| Google (favicons; DuckDuckGo on Android) | A station has no logo, so its website's icon is looked up | The station's website domain |
+| [Deezer](https://www.deezer.com) | Discover, Albums and Artists pages open, and artist photos and related artists are loaded | Artist names from your library, including artists from your local files, and the Deezer IDs of your most played artists, to load their albums and related artists |
+| [Spotify](https://open.spotify.com) | You import a Spotify playlist or album link | The playlist or album ID from your link; its cover images come from Spotify's image servers |
+| [Discord](https://discord.com) (desktop, only with *Show on Discord* on) | While a song plays, through the Discord app on your computer | The song title, artist and album, and a link to its cover (a YouTube thumbnail or station logo) that Discord loads. Friends see it on your profile |
 | [LRCLIB](https://lrclib.net) | A song starts playing | The song's title and artist, to find its lyrics |
 | [SponsorBlock](https://sponsor.ajay.app) | A YouTube song starts playing, unless *Skip non-music parts* is off | The first 4 characters of a hash of the video's ID, shared by many videos, so it can't tell which one plays |
 | [Return YouTube Dislike](https://returnyoutubedislike.com) | You open a video on the YouTube side, unless *Show dislikes* is off in Settings > YouTube | The video's ID |
 | Nostr relays you sync through | Sync is on (it's off unless you turn it on in your profile) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
 | [GitHub](https://github.com/Agapenordev/sonavelt/releases) | At start, to check for a new version; when you install one | Only the request for the latest release |
 | [GitHub (yt-dlp)](https://github.com/yt-dlp/yt-dlp/releases) | Once a day on desktop, if Sonavelt downloaded yt-dlp for you, to keep it current | Only the request for the latest release |
+
+Artist and song names from your local files are sent to the services above when a feature looks them up. The files
+themselves are never sent.
 
 To know whether it is offline, the desktop player opens a connection to `www.youtube.com` every
 30 seconds and closes it without sending anything.
@@ -36,4 +45,8 @@ Each service handles requests under its own privacy policy:
 [radio-browser.info](https://www.radio-browser.info/faq),
 [LRCLIB](https://lrclib.net),
 [SponsorBlock](https://wiki.sponsor.ajay.app/w/Privacy_Policy),
+[Deezer](https://www.deezer.com/legal/personal-datas),
+[TuneIn](https://tunein.com/policies/privacy/),
+[Spotify](https://www.spotify.com/legal/privacy-policy/),
+[Discord](https://discord.com/privacy),
 [GitHub](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
