@@ -1,6 +1,6 @@
 //! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
 
-use crate::library::{Library, Profile, RECENT, Source, Track, WATCHED, new_playlist_id};
+use crate::library::{Library, Profile, RECENT, Source, Track, VideoList, WATCHED, new_playlist_id};
 use crate::youtube::{Channel, Clip};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -65,11 +65,13 @@ pub struct FeedbackDoc {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ListDoc {
+pub struct ListDoc<E = TrackEntry> {
     pub order_at: u64,
     pub order: Vec<String>,
-    pub set: Set<TrackEntry>,
+    pub set: Set<E>,
 }
+
+type Lists<E> = BTreeMap<String, ListDoc<E>>;
 
 /// One value and when it was set; `at` is 0 until it first syncs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -129,7 +131,7 @@ pub struct Docs {
     pub feedback: FeedbackDoc,
     pub index: Set<ListEntry>,
     /// `playlist:<id>` documents by playlist id
-    pub lists: BTreeMap<String, ListDoc>,
+    pub lists: Lists<TrackEntry>,
     pub profile: ProfileDoc,
     /// Recently played; `at` is when a song last started
     pub recent: Set<TrackEntry>,
@@ -137,6 +139,9 @@ pub struct Docs {
     pub videos: VideosDoc,
     /// Videos you watched; `at` is when one was last started or went on
     pub watched: Set<ClipEntry>,
+    /// Playlists of videos, and `video-playlist:<id>` documents
+    pub video_index: Set<ListEntry>,
+    pub video_lists: Lists<ClipEntry>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -166,10 +171,12 @@ impl Docs {
                 wire(VideosDoc { later, liked, disliked, hidden: pruned(&v.hidden, now), hidden_channels: pruned(&v.hidden_channels, now) })
             }
             "watched" => wire(InSet { set: sorted(self.watched.clone()) }),
-            _ => {
-                let l = self.lists.get(name.strip_prefix("playlist:")?)?;
-                wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
-            }
+            "video-playlists" => wire(InSet { set: pruned(&self.video_index, now) }),
+            _ => match name.split_once(':')? {
+                ("playlist", id) => list_wire(&self.lists, id, now),
+                ("video-playlist", id) => list_wire(&self.video_lists, id, now),
+                _ => None,
+            },
         }
     }
 
@@ -193,10 +200,12 @@ impl Docs {
             "channels" => self.channels = parse::<InSet<_>>(doc)?.set,
             "videos" => self.videos = parse(doc)?,
             "watched" => self.watched = parse::<InSet<_>>(doc)?.set,
-            _ => {
-                let id = name.strip_prefix("playlist:").filter(|id| !id.is_empty()).ok_or(DocError::Malformed)?;
-                self.lists.insert(id.to_owned(), parse(doc)?);
-            }
+            "video-playlists" => self.video_index = parse::<InSet<_>>(doc)?.set,
+            _ => match name.split_once(':').filter(|(_, id)| !id.is_empty()) {
+                Some(("playlist", id)) => drop(self.lists.insert(id.to_owned(), parse(doc)?)),
+                Some(("video-playlist", id)) => drop(self.video_lists.insert(id.to_owned(), parse(doc)?)),
+                _ => return Err(DocError::Malformed),
+            },
         }
         Ok(())
     }
@@ -221,6 +230,11 @@ struct InSet<S> {
 
 fn wire<T: Serialize>(doc: T) -> Option<String> {
     serde_json::to_string(&Wire { v: VERSION, doc }).ok()
+}
+
+fn list_wire<E: Entry + Serialize>(lists: &Lists<E>, id: &str, now: u64) -> Option<String> {
+    let l = lists.get(id)?;
+    wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
 }
 
 trait Entry: Clone {
@@ -463,6 +477,11 @@ pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
         }
         docs.lists.insert(pid, list);
     }
+    for l in &lib.video_lists {
+        docs.video_index.items.push(ListEntry { id: l.id.clone(), name: l.name.clone(), ..Default::default() });
+        let set = clip_set(&l.clips, false);
+        docs.video_lists.insert(l.id.clone(), ListDoc { order_at: 0, order: set.items.iter().map(|e| e.id.clone()).collect(), set });
+    }
     docs
 }
 
@@ -487,12 +506,12 @@ fn diff_set<E: Entry>(view: &Set<E>, snap: &Set<E>, now: u64, changed: impl Fn(&
     sorted(Set { items, gone })
 }
 
-fn newest_add(l: &ListDoc) -> u64 {
-    l.set.items.iter().map(|e| e.at).max().unwrap_or(0)
+fn newest_add<E: Entry>(l: &ListDoc<E>) -> u64 {
+    l.set.items.iter().map(Entry::at).max().unwrap_or(0)
 }
 
 /// When a playlist was last added to: songs added after it was deleted bring it back.
-fn effective(e: &ListEntry, lists: &BTreeMap<String, ListDoc>) -> u64 {
+fn effective<E: Entry>(e: &ListEntry, lists: &Lists<E>) -> u64 {
     e.at.max(lists.get(&e.id).map_or(0, newest_add))
 }
 
@@ -545,29 +564,36 @@ fn diff_recent<E: Entry>(view: &Set<E>, snap: &Set<E>, now: u64, most: usize, we
     capped(Set { items, gone }, most)
 }
 
-/// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
-pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
-    fn same<E>(_: &E, _: &E) -> bool {
-        false
-    }
-    let index =
-        diff_set(&view.index, &snapshot.index, now, |v, s| v.name != s.name || v.pinned != s.pinned || v.cover != s.cover, |e| effective(e, &snapshot.lists));
+fn same<E>(_: &E, _: &E) -> bool {
+    false
+}
+
+/// Playlists and what's in them, with times.
+fn diff_lists<E: Entry + Default>(view: (&Set<ListEntry>, &Lists<E>), snapshot: (&Set<ListEntry>, &Lists<E>), now: u64) -> (Set<ListEntry>, Lists<E>) {
+    let index = diff_set(view.0, snapshot.0, now, |v, s| v.name != s.name || v.pinned != s.pinned || v.cover != s.cover, |e| effective(e, snapshot.1));
     let empty = ListDoc::default();
     let mut lists = BTreeMap::new();
-    for (pid, v) in &view.lists {
+    for (pid, v) in view.1 {
         // an empty playlist whose doc never arrived must not publish an empty doc over the real one
-        if v.order.is_empty() && v.set.items.is_empty() && !snapshot.lists.contains_key(pid) {
+        if v.order.is_empty() && v.set.items.is_empty() && !snapshot.1.contains_key(pid) {
             continue;
         }
-        let old = snapshot.lists.get(pid).unwrap_or(&empty);
+        let old = snapshot.1.get(pid).unwrap_or(&empty);
         let order_at = if v.order == old.order { old.order_at } else { after(now, old.order_at) };
         lists.insert(pid.clone(), ListDoc { order_at, order: v.order.clone(), set: diff_set(&v.set, &old.set, now, same, Entry::at) });
     }
     // a deleted or folded playlist keeps its songs as they were while the index remembers it
     let known: HashSet<&str> = index.items.iter().map(|e| e.id.as_str()).chain(index.gone.iter().map(|g| g.id.as_str())).collect();
-    for (pid, old) in snapshot.lists.iter().filter(|(pid, _)| !view.lists.contains_key(*pid) && known.contains(pid.as_str())) {
-        lists.insert(pid.clone(), ListDoc { set: pruned(&old.set, now), ..old.clone() });
+    for (pid, old) in snapshot.1.iter().filter(|(pid, _)| !view.1.contains_key(*pid) && known.contains(pid.as_str())) {
+        lists.insert(pid.clone(), ListDoc { order_at: old.order_at, order: old.order.clone(), set: pruned(&old.set, now) });
     }
+    (index, lists)
+}
+
+/// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
+pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
+    let (index, lists) = diff_lists((&view.index, &view.lists), (&snapshot.index, &snapshot.lists), now);
+    let (video_index, video_lists) = diff_lists((&view.video_index, &view.video_lists), (&snapshot.video_index, &snapshot.video_lists), now);
     let (v, s) = (&view.feedback, &snapshot.feedback);
     Docs {
         favorites: diff_set(&view.favorites, &snapshot.favorites, now, same, Entry::at),
@@ -596,6 +622,8 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
             }
         },
         watched: diff_recent(&view.watched, &snapshot.watched, now, WATCHED, |v, s| v.stopped != s.stopped),
+        video_index,
+        video_lists,
     }
 }
 
@@ -623,20 +651,20 @@ fn merge_set<E: Entry>(a: &Set<E>, b: &Set<E>, eff: impl Fn(&E) -> u64) -> Set<E
 }
 
 /// The order of the side that changed it last, then what only the other side has, in its order.
-fn merge_list(a: &ListDoc, b: &ListDoc) -> ListDoc {
+fn merge_list<E: Entry>(a: &ListDoc<E>, b: &ListDoc<E>) -> ListDoc<E> {
     let set = merge_set(&a.set, &b.set, Entry::at);
     let (first, second) = if (a.order_at, &a.order) >= (b.order_at, &b.order) { (a, b) } else { (b, a) };
-    let present: HashSet<&str> = set.items.iter().map(|e| e.id.as_str()).collect();
+    let present: HashSet<&str> = set.items.iter().map(Entry::id).collect();
     let mut placed = HashSet::new();
     let mut order: Vec<String> =
         first.order.iter().chain(&second.order).filter(|id| present.contains(id.as_str()) && placed.insert(id.as_str())).cloned().collect();
     // entries no order mentions (a doc from a faulty writer) go last
-    order.extend(set.items.iter().filter(|e| !placed.contains(e.id.as_str())).map(|e| e.id.clone()));
+    order.extend(set.items.iter().map(Entry::id).filter(|id| !placed.contains(id)).map(str::to_owned));
     ListDoc { order_at: a.order_at.max(b.order_at), order, set }
 }
 
 /// Live playlists with one name become the one with the smallest id: the others hand over their songs and end.
-fn fold(index: &mut Set<ListEntry>, lists: &mut BTreeMap<String, ListDoc>) {
+fn fold<E: Entry + Default>(index: &mut Set<ListEntry>, lists: &mut Lists<E>) {
     let mut winners: HashMap<&str, &str> = HashMap::new();
     let mut losers: Vec<(ListEntry, String)> = Vec::new();
     for e in &index.items {
@@ -660,14 +688,19 @@ fn fold(index: &mut Set<ListEntry>, lists: &mut BTreeMap<String, ListDoc>) {
     index.gone.sort_by(|a, b| a.id.cmp(&b.id));
 }
 
+fn merge_lists<E: Entry + Default>(a: (&Set<ListEntry>, &Lists<E>), b: (&Set<ListEntry>, &Lists<E>)) -> (Set<ListEntry>, Lists<E>) {
+    let empty = ListDoc::default();
+    let pids: BTreeSet<&String> = a.1.keys().chain(b.1.keys()).collect();
+    let mut lists: Lists<E> = pids.into_iter().map(|pid| (pid.clone(), merge_list(a.1.get(pid).unwrap_or(&empty), b.1.get(pid).unwrap_or(&empty)))).collect();
+    let mut index = merge_set(a.0, b.0, |e| effective(e, &lists));
+    fold(&mut index, &mut lists);
+    (index, lists)
+}
+
 /// Both sides' changes together; the same result whichever side is `a`.
 pub fn merge(a: &Docs, b: &Docs) -> Docs {
-    let empty = ListDoc::default();
-    let pids: BTreeSet<&String> = a.lists.keys().chain(b.lists.keys()).collect();
-    let mut lists: BTreeMap<String, ListDoc> =
-        pids.into_iter().map(|pid| (pid.clone(), merge_list(a.lists.get(pid).unwrap_or(&empty), b.lists.get(pid).unwrap_or(&empty)))).collect();
-    let mut index = merge_set(&a.index, &b.index, |e| effective(e, &lists));
-    fold(&mut index, &mut lists);
+    let (index, lists) = merge_lists((&a.index, &a.lists), (&b.index, &b.lists));
+    let (video_index, video_lists) = merge_lists((&a.video_index, &a.video_lists), (&b.video_index, &b.video_lists));
     let (fa, fb) = (&a.feedback, &b.feedback);
     Docs {
         favorites: merge_set(&a.favorites, &b.favorites, Entry::at),
@@ -693,6 +726,8 @@ pub fn merge(a: &Docs, b: &Docs) -> Docs {
             }
         },
         watched: capped(merge_set(&a.watched, &b.watched, Entry::at), WATCHED),
+        video_index,
+        video_lists,
     }
 }
 
@@ -793,6 +828,21 @@ fn apply_videos(merged: &Docs, lib: &mut Library) {
     lib.feedback.hidden_videos = rebuild(&lib.feedback.hidden_videos, String::clone, &m.hidden.items, plain, true, never);
     lib.feedback.hidden_channels = rebuild(&lib.feedback.hidden_channels, String::clone, &m.hidden_channels.items, plain, true, never);
 
+    let mut lists = std::mem::take(&mut lib.video_lists);
+    let list = |e: &ListEntry| Some(VideoList { id: e.id.clone(), ..Default::default() });
+    lists = rebuild(&lists, |l| l.id.clone(), &merged.video_index.items, list, true, never);
+    for l in &mut lists {
+        l.name = merged.video_index.items.iter().find(|e| e.id == l.id).map(|e| e.name.clone()).unwrap_or_default();
+        let mut own: HashMap<String, Clip> = l.clips.drain(..).map(|c| (c.id.clone(), c)).collect();
+        if let Some(doc) = merged.video_lists.get(&l.id) {
+            let by_id: HashMap<&str, &ClipEntry> = doc.set.items.iter().map(|e| (e.id.as_str(), e)).collect();
+            // what this device knows of a video says more, once it knows its name
+            let one = |id: &String| Some(own.remove(id).filter(|c| !c.title.is_empty()).unwrap_or(clip(by_id.get(id.as_str())?)));
+            l.clips = doc.order.iter().filter_map(one).collect();
+        }
+    }
+    lib.video_lists = lists;
+
     let mut own: HashMap<String, Clip> = lib.watched.drain(..).map(|c| (c.id.clone(), c)).collect();
     let mut seen: Vec<&ClipEntry> = merged.watched.items.iter().collect();
     seen.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
@@ -811,17 +861,21 @@ fn losses(snapshot: &Docs, local: &Docs) -> Vec<(usize, usize)> {
         let had: HashSet<&str> = had.items.iter().map(|e| e.id()).collect();
         now.gone.iter().filter(|g| had.contains(g.id.as_str())).count()
     }
-    let live: HashSet<&str> = snapshot.index.items.iter().map(|e| e.id.as_str()).collect();
-    let deleted: HashSet<&str> = local.index.gone.iter().map(|g| g.id.as_str()).filter(|id| live.contains(id)).collect();
+    fn of_lists<E: Entry>(had: (&Set<ListEntry>, &Lists<E>), now: (&Set<ListEntry>, &Lists<E>), out: &mut Vec<(usize, usize)>) {
+        let live: HashSet<&str> = had.0.items.iter().map(|e| e.id.as_str()).collect();
+        let deleted: HashSet<&str> = now.0.gone.iter().map(|g| g.id.as_str()).filter(|id| live.contains(id)).collect();
+        for (pid, had) in had.1 {
+            let lost = if deleted.contains(pid.as_str()) { had.set.items.len() } else { now.1.get(pid).map_or(0, |l| newly_gone(&had.set, &l.set)) };
+            out.push((lost, had.set.items.len()));
+        }
+    }
     let mut out = vec![
         (newly_gone(&snapshot.favorites, &local.favorites), snapshot.favorites.items.len()),
         (newly_gone(&snapshot.videos.liked, &local.videos.liked), snapshot.videos.liked.items.len()),
         (newly_gone(&snapshot.channels, &local.channels), snapshot.channels.items.len()),
     ];
-    for (pid, had) in &snapshot.lists {
-        let lost = if deleted.contains(pid.as_str()) { had.set.items.len() } else { local.lists.get(pid).map_or(0, |l| newly_gone(&had.set, &l.set)) };
-        out.push((lost, had.set.items.len()));
-    }
+    of_lists((&snapshot.index, &snapshot.lists), (&local.index, &local.lists), &mut out);
+    of_lists((&snapshot.video_index, &snapshot.video_lists), (&local.video_index, &local.video_lists), &mut out);
     out
 }
 
@@ -859,6 +913,9 @@ pub fn fingerprint(lib: &Library) -> u64 {
     // where a video stopped is left out: it changes all along, and goes with a pause or the next sync
     for clips in [&lib.watched, &lib.watch_later, &lib.liked] {
         clips.iter().map(|c| &c.id).collect::<Vec<_>>().hash(&mut h);
+    }
+    for l in &lib.video_lists {
+        (&l.id, &l.name, l.clips.iter().map(|c| (&c.id, &c.title)).collect::<Vec<_>>()).hash(&mut h);
     }
     lib.channels.iter().map(|c| (&c.id, &c.name, &c.avatar)).collect::<Vec<_>>().hash(&mut h);
     (&lib.disliked, &fb.hidden_videos, &fb.hidden_channels).hash(&mut h);
@@ -928,6 +985,10 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     if lists_held {
         theirs.lists.clear();
     }
+    let video_lists_held = held.contains("video-playlists");
+    if video_lists_held {
+        theirs.video_lists.clear();
+    }
     let ids = lib.playlist_ids.clone();
     let mut local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
     // a device that joins takes the profile that is already there; its own only fills what that one lacks
@@ -951,18 +1012,24 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     let profile = (merged.profile != ProfileDoc::default()).then(|| "profile".to_string());
     let recent = (merged.recent != Set::default()).then(|| "recent".to_string());
     // like the history: nothing goes out for a side of the app you don't use
-    let videos =
-        [(merged.channels != Set::default(), "channels"), (merged.videos != VideosDoc::default(), "videos"), (merged.watched != Set::default(), "watched")];
+    let videos = [
+        (merged.channels != Set::default(), "channels"),
+        (merged.videos != VideosDoc::default(), "videos"),
+        (merged.watched != Set::default(), "watched"),
+        (merged.video_index != Set::default(), "video-playlists"),
+    ];
     let names = ["favorites", "feedback", "playlists"]
         .map(String::from)
         .into_iter()
         .chain(profile)
         .chain(recent)
         .chain(videos.into_iter().filter(|(any, _)| *any).map(|(_, name)| name.to_string()))
-        .chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
+        .chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")))
+        .chain(merged.video_lists.keys().map(|pid| format!("video-playlist:{pid}")));
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
-    let publish = names.filter(|name| !held.contains(name.as_str()) && !(lists_held && name.starts_with("playlist:")) && stale(name)).collect();
+    let hidden = |name: &str| lists_held && name.starts_with("playlist:") || video_lists_held && name.starts_with("video-playlist:");
+    let publish = names.filter(|name| !held.contains(name.as_str()) && !hidden(name) && stale(name)).collect();
     st.snapshot = merged;
     st.unsupported = unsupported;
     Cycle::Done { publish }
@@ -975,7 +1042,10 @@ pub fn restore_dropped(lib: &mut Library, snapshot: &Docs) {
         lib.profile = Profile { name: snapshot.profile.name.value.clone(), picture: snapshot.profile.picture.value.clone() };
     }
     // nothing there yet when this is the first start since YouTube mode came
-    if lib.videos_dropped && (&snapshot.channels, &snapshot.videos, &snapshot.watched) != (&Set::default(), &VideosDoc::default(), &Set::default()) {
+    if lib.videos_dropped
+        && (&snapshot.channels, &snapshot.videos, &snapshot.watched, &snapshot.video_index)
+            != (&Set::default(), &VideosDoc::default(), &Set::default(), &Set::default())
+    {
         apply_videos(snapshot, lib);
     }
 }
@@ -1002,11 +1072,14 @@ pub fn keep_removed(lib: &mut Library, snapshot: &Docs, now: u64) {
     unremove(&mut v.disliked, &s.disliked);
     unremove(&mut v.hidden, &s.hidden);
     unremove(&mut v.hidden_channels, &s.hidden_channels);
-    for (pid, l) in &mut local.lists {
-        if let Some(old) = snapshot.lists.get(pid) {
+    fn in_lists<E: Entry>(local: &mut Lists<E>, snap: &Lists<E>) {
+        for (l, old) in local.iter_mut().filter_map(|(pid, l)| Some((l, snap.get(pid)?))) {
             unremove(&mut l.set, &old.set);
         }
     }
+    in_lists(&mut local.lists, &snapshot.lists);
+    unremove(&mut local.video_index, &snapshot.video_index);
+    in_lists(&mut local.video_lists, &snapshot.video_lists);
     apply(&merge(&local, snapshot), lib);
 }
 
@@ -1322,6 +1395,33 @@ mod tests {
         assert_eq!(m.index.gone, vec![gone("b1", 6)]);
         assert_eq!(ids(&m.lists["a1"].set), ["y:a", "y:b"]);
         assert_eq!(m.lists["a1"].order, ["y:b", "y:a"]);
+    }
+
+    #[test]
+    fn video_playlists_sync_with_their_order_names_and_removals() {
+        let v = |id: &str, title: &str| Clip { id: id.into(), title: title.into(), ..Default::default() };
+        let (mut a, mut sa) = (Library::default(), Docs::default());
+        a.video_list("Trips").clips = vec![v("2", "Two"), v("1", ""), v("3", "Three")];
+        sync_once(&mut a, &mut sa, &Docs::default(), 10);
+        let (mut b, mut sb) = (Library::default(), Docs::default());
+        // the same playlist made there under its own id becomes one with it
+        b.video_list("Trips").clips = vec![v("1", "One")];
+        sync_once(&mut b, &mut sb, &sa.clone(), 20);
+        sync_once(&mut a, &mut sa, &sb.clone(), 30);
+        assert_eq!(a.video_lists, b.video_lists);
+        assert_eq!(a.video_lists.len(), 1);
+        assert!(a.video_lists[0].clips.iter().any(|c| c.title == "One"), "a name another device knows fills the gap");
+        b.video_lists[0].name = "Travel".into();
+        b.video_lists[0].clips.retain(|c| c.id != "2");
+        b.video_lists[0].clips.reverse();
+        sync_once(&mut b, &mut sb, &sa.clone(), 40);
+        sync_once(&mut a, &mut sa, &sb.clone(), 50);
+        assert_eq!((a.video_lists[0].name.as_str(), &a.video_lists), ("Travel", &b.video_lists));
+        assert!(sb.doc_json("video-playlists", 50).is_some() && sb.doc_json(&format!("video-playlist:{}", a.video_lists[0].id), 50).is_some());
+        a.video_lists.clear();
+        sync_once(&mut a, &mut sa, &sb.clone(), 60);
+        sync_once(&mut b, &mut sb, &sa.clone(), 70);
+        assert!(b.video_lists.is_empty());
     }
 
     #[test]

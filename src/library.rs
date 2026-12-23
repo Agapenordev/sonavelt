@@ -14,7 +14,7 @@ pub enum Source {
 /// How many songs Recently played keeps, and as many of your files.
 pub const RECENT: usize = 50;
 /// How many videos the history keeps
-pub const WATCHED: usize = 200;
+pub const WATCHED: usize = 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Track {
@@ -29,6 +29,15 @@ pub struct Track {
     /// The album, when known (tags of your files, Spotify albums you import).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+}
+
+/// A playlist of the YouTube side. Its id stays when it's renamed; no two have one name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoList {
+    pub id: String,
+    pub name: String,
+    pub clips: Vec<crate::youtube::Clip>,
 }
 
 /// Small-capital look-alikes for A..Z (`x` has none, so a NUL placeholder keeps the order).
@@ -491,10 +500,14 @@ pub struct Library {
     pub watch_later: Vec<crate::youtube::Clip>,
     pub liked: Vec<crate::youtube::Clip>,
     pub disliked: Vec<String>,
+    /// Your playlists of videos, newest first
+    pub video_lists: Vec<VideoList>,
     /// The subtitles you turned on ("en", or "en:auto" for those YouTube heard), empty when they're off
     pub video_subtitles: String,
     /// The picture quality you chose (720 for 720p); 0 fits it to its size on screen
     pub video_quality: u32,
+    /// The YouTube side's sidebar is folded to its marks
+    pub video_rail: bool,
     /// Channels you subscribed to, newest first
     pub channels: Vec<crate::youtube::Channel>,
     /// Queue preserved across restarts, with `qpos` pointing at the current entry.
@@ -590,8 +603,10 @@ impl Default for Library {
             watch_later: vec![],
             liked: vec![],
             disliked: vec![],
+            video_lists: vec![],
             video_subtitles: String::new(),
             video_quality: 0,
+            video_rail: false,
             channels: vec![],
             queue: vec![],
             qpos: 0,
@@ -757,6 +772,15 @@ impl Library {
             self.playlist_ids.insert(name.to_owned(), id);
         }
         Some(name.to_owned())
+    }
+
+    /// A new playlist of videos, or the one that has this name already.
+    pub fn video_list(&mut self, name: &str) -> &mut VideoList {
+        let i = self.video_lists.iter().position(|l| l.name == name).unwrap_or_else(|| {
+            self.video_lists.insert(0, VideoList { id: new_playlist_id(), name: name.to_owned(), clips: vec![] });
+            0
+        });
+        &mut self.video_lists[i]
     }
 
     pub fn toggle_mute(&mut self) {
@@ -962,7 +986,7 @@ fn youtube_id_from_url(url: &str) -> Option<&str> {
 }
 
 /// Parse a single CSV line handling quoted fields and escaped quotes (`""`).
-fn parse_csv_row(line: &str) -> Vec<String> {
+pub fn parse_csv_row(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();

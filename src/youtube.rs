@@ -260,13 +260,47 @@ pub fn latest(channel_id: &str, now: u64) -> Result<Vec<Clip>, String> {
     Ok(channel(channel_id)?.found.clips.into_iter().take(15).map(dated).collect())
 }
 
-/// The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is.
-pub fn lengths(ids: &[String]) -> Option<std::collections::HashMap<String, f64>> {
+/// What up to 50 videos are called, whose they are and how long: YouTube makes a playlist of any videos you name, and a
+/// playlist says that of each. Those that are gone are left out. `None` when YouTube didn't answer.
+pub fn named(ids: &[String]) -> Option<Vec<Clip>> {
     let url = format!("https://www.youtube.com/watch_videos?video_ids={}", ids.join(","));
     let answer = ureq::AgentBuilder::new().redirects(0).build().get(&url).timeout(std::time::Duration::from_secs(12)).call().ok()?;
-    let list = answer.header("location")?.split(['?', '&']).find_map(|p| p.strip_prefix("list="))?.to_owned();
+    let to = answer.header("location").filter(|to| to.contains("/watch?v="))?;
+    let Some(list) = to.split(['?', '&']).find_map(|p| p.strip_prefix("list=")) else {
+        // one id that never was a video spoils the whole list
+        let (a, b) = ids.split_at(ids.len() / 2);
+        return if a.is_empty() { Some(vec![]) } else { Some([named(a)?, named(b)?].concat()) };
+    };
     let answer = ask("browse", json!({ "browseId": format!("VL{list}") })).ok()?;
-    Some(under(&answer, "lockupViewModel").into_iter().filter_map(from_lockup).map(|c| (c.id, c.length)).collect())
+    Some(listed(&answer))
+}
+
+fn listed(answer: &Value) -> Vec<Clip> {
+    unique(under(answer, "lockupViewModel").into_iter().filter_map(from_lockup))
+}
+
+/// A public playlist's name and all its videos, a hundred at a time.
+pub fn playlist(id: &str) -> Result<(String, Vec<Clip>), String> {
+    let gone = || "This playlist is private or gone".to_owned();
+    let mut answer = ask("browse", json!({ "browseId": format!("VL{id}") })).map_err(|_| gone())?;
+    let name = answer["metadata"]["playlistMetadataRenderer"]["title"].as_str().map(crate::library::plain_text).ok_or_else(gone)?;
+    let mut clips = listed(&answer);
+    while let Some(more) = next(&answer).filter(|_| clips.len() < 5000) {
+        answer = ask("browse", json!({ "continuation": more }))?;
+        let before = clips.len();
+        clips = unique(clips.into_iter().chain(listed(&answer)));
+        if clips.len() == before {
+            break;
+        }
+    }
+    Ok((name, clips))
+}
+
+/// The playlist a pasted link leads to, unless it leads to a video in one.
+pub fn playlist_id(link: &str) -> Option<String> {
+    let link = link.trim();
+    let id = link.split_once("youtube.com/playlist?")?.1.split(['&', '#']).find_map(|p| p.strip_prefix("list="))?;
+    (link.starts_with("http") && id.len() > 10 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).then(|| id.to_owned())
 }
 
 /// The video a pasted YouTube link leads to.
@@ -285,7 +319,7 @@ pub fn video_id(link: &str) -> Option<String> {
     is_id(id).then(|| id.to_owned())
 }
 
-fn is_id(id: &str) -> bool {
+pub fn is_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
@@ -849,7 +883,7 @@ mod tests {
         // the feeds have days when YouTube sends none
         let new = newest(&p.channel_id).or_else(|e| latest(&p.channel_id, 1 << 31).inspect(|_| println!("feed: {e}"))).unwrap();
         assert!(new.len() == 15 && new.iter().all(|c| c.published > 0));
-        assert_eq!(lengths(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
+        assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         assert_eq!(search("practical engineering").unwrap().channels[0].id, "UCMOqf8ab-42UUQIdVoKwjlQ");
         assert!(topic("Science").unwrap().clips.len() >= 10);
         assert!(feed(&[], vec![]).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()], vec![]).unwrap().clips.len() >= 10);

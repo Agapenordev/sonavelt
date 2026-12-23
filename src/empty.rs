@@ -20,9 +20,9 @@ pub(crate) enum Go {
     Search,
     Radio,
     Import,
-    /// A file with your YouTube subscriptions, and where YouTube makes one
-    Channels,
-    Takeout,
+    /// What you have on YouTube, from a file
+    Bring,
+    NewList,
 }
 
 impl Go {
@@ -31,8 +31,8 @@ impl Go {
             Go::Search => format!("{}  Search for a song", icon::MAGNIFYING_GLASS),
             Go::Radio => format!("{}  Tune in to radio", icon::RADIO),
             Go::Import => format!("{}  Import a playlist", icon::DOWNLOAD_SIMPLE),
-            Go::Channels => format!("{}  Import subscriptions", icon::DOWNLOAD_SIMPLE),
-            Go::Takeout => format!("{}  Get the file from Google", icon::ARROW_SQUARE_OUT),
+            Go::Bring => format!("{}  Import from YouTube", icon::DOWNLOAD_SIMPLE),
+            Go::NewList => format!("{}  New playlist", icon::PLUS),
         }
     }
 }
@@ -146,8 +146,8 @@ impl App {
             }
             Some(Go::Radio) => self.set_view(View::Radio),
             Some(Go::Import) => self.import_modal = Some((String::new(), true)),
-            Some(Go::Channels) => self.import_channels(),
-            Some(Go::Takeout) => self.ctx.open_url(egui::OpenUrl::new_tab("https://takeout.google.com/settings/takeout/custom/youtube")),
+            Some(Go::Bring) => self.open_import(),
+            Some(Go::NewList) => self.name_list(None),
             None => {}
         }
     }

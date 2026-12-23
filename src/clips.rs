@@ -32,6 +32,11 @@ pub(crate) struct Shelf {
     pub(crate) ask_at: Instant,
     /// Channels whose name and picture were asked for
     named: HashSet<String>,
+    /// Videos whose names were asked for, and when to ask for more
+    pub(crate) asked: HashSet<String>,
+    pub(crate) names_at: Instant,
+    /// Playlists opened by their link
+    pub(crate) linked: HashMap<String, Result<library::VideoList, String>>,
 }
 
 impl Default for Shelf {
@@ -46,6 +51,9 @@ impl Default for Shelf {
             new: vec![],
             ask_at: Instant::now(),
             named: HashSet::new(),
+            asked: HashSet::new(),
+            names_at: Instant::now(),
+            linked: HashMap::new(),
         }
     }
 }
@@ -126,6 +134,7 @@ fn clip_menu(ui: &mut Ui, lib: &Library, c: &Clip, act: &mut Option<Do>) {
     };
     let later = lib.watch_later.iter().any(|w| w.id == c.id);
     item(ui, icon::CLOCK, if later { "Remove from Watch later" } else { "Save to Watch later" }, Do::Later(c.clone()));
+    item(ui, icon::LIST_PLUS, "Save to playlist", Do::Save(c.clone()));
     if !c.channel_id.is_empty() {
         item(ui, icon::USER, "Go to channel", Do::Channel(c.channel_id.clone()));
     }
@@ -292,7 +301,7 @@ fn grid(
     more && out.state.offset.y + out.inner_rect.height() * 2.0 > out.content_size.y
 }
 
-fn title(ui: &mut Ui, s: &str) {
+pub(crate) fn title(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(FontId::new(24.0, semibold())).color(TEXT));
 }
 
@@ -466,35 +475,6 @@ impl App {
         self.tube.shelf.ask_at = Instant::now();
     }
 
-    /// Choose a file with subscriptions from another app, and add the channels in it.
-    pub(crate) fn import_channels(&mut self) {
-        if !self.busy.contains("channels-file") {
-            self.spawn("channels-file", || {
-                Msg::ChannelsFile(
-                    picker::file("Choose your subscriptions", "Subscriptions", &["zip", "csv", "json", "db", "opml", "xml"]).map(|p| channels::import(&p)),
-                )
-            });
-        }
-    }
-
-    pub(crate) fn channels_imported(&mut self, r: Option<Result<Vec<Channel>, String>>) {
-        self.busy.remove("channels-file");
-        match r {
-            Some(Ok(found)) => {
-                let new: Vec<Channel> = found.into_iter().filter(|c| !self.lib.channels.iter().any(|o| o.id == c.id)).collect();
-                self.toast(if new.is_empty() {
-                    "You're already subscribed to all of these".into()
-                } else {
-                    format!("Subscribed to {}", count(new.len(), "channel"))
-                });
-                self.lib.channels.extend(new);
-                self.channels_changed();
-            }
-            Some(Err(e)) => self.toast(e),
-            None => {}
-        }
-    }
-
     pub(crate) fn hide_video(&mut self, c: Clip, whole_channel: bool) {
         let fb = &mut self.lib.feedback;
         if whole_channel {
@@ -517,13 +497,19 @@ impl App {
 
     /// Home: a feed, and topics to look into instead.
     pub(crate) fn videos_page(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            for (name, list) in std::iter::once(("All", List::Feed)).chain(youtube::TOPICS.iter().map(|t| (*t, List::Topic(t)))) {
-                if topic_chip(ui, name, self.tube.shelf.home == list) {
-                    self.tube.shelf.home = list;
-                }
-            }
+        ui.scope(|ui| {
+            // one line: the wheel moves it where it doesn't fit
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal().id_salt("topics").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (name, list) in std::iter::once(("All", List::Feed)).chain(youtube::TOPICS.iter().map(|t| (*t, List::Topic(t)))) {
+                        if topic_chip(ui, name, self.tube.shelf.home == list) {
+                            self.tube.shelf.home = list;
+                        }
+                    }
+                });
+            });
         });
         ui.add_space(16.0);
         self.list_page(ui, self.tube.shelf.home.clone());
@@ -594,8 +580,8 @@ impl App {
     pub(crate) fn subscriptions_page(&mut self, ui: &mut Ui) {
         if self.lib.channels.is_empty() {
             ui.add_space(24.0);
-            let words = "Subscribe to channels, or bring yours from YouTube with a Google Takeout file";
-            return self.empty_state(ui, Ghost::Faces, "Your channels' new videos", words, &[empty::Go::Channels, empty::Go::Takeout]);
+            let words = "Subscribe to channels, or bring yours from YouTube";
+            return self.empty_state(ui, Ghost::Faces, "Your channels' new videos", words, &[empty::Go::Bring]);
         }
         ui.horizontal(|ui| {
             title(ui, "Subscriptions");
@@ -605,8 +591,8 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
-                if ui.button(format!("{}  Import", icon::DOWNLOAD_SIMPLE)).on_hover_text("From Google Takeout, NewPipe or FreeTube").clicked() {
-                    self.import_channels();
+                if pill(ui, &format!("{}  Import", icon::DOWNLOAD_SIMPLE), white(26), TEXT).clicked() {
+                    self.open_import();
                 }
             });
         });
@@ -620,91 +606,6 @@ impl App {
         grid(ui, &mut self.art, &self.lib, "subscriptions", &shelf.new, (waiting, false), &mut act, |_, _, _| {});
         if let Some(what) = act {
             self.act(what);
-        }
-    }
-
-    /// Videos kept in the library, newest first: what you watched, saved or liked.
-    pub(crate) fn kept_page(&mut self, ui: &mut Ui, view: &View) {
-        let (name, remove, clips) = match view {
-            View::Later => ("Watch later", "Remove from Watch later", &self.lib.watch_later),
-            View::Liked => ("Liked videos", "Remove from Liked videos", &self.lib.liked),
-            _ => ("History", "Remove from history", &self.lib.watched),
-        };
-        if clips.is_empty() {
-            let (ic, what, words) = match view {
-                View::Later => (icon::CLOCK, "Nothing saved yet", "Save a video from its menu, to watch it when you have time"),
-                View::Liked => (icon::THUMBS_UP, "No liked videos yet", "Like a video under its picture and it's kept here"),
-                _ => (icon::CLOCK_COUNTER_CLOCKWISE, "No videos watched yet", "What you watch is listed here, with where you stopped"),
-            };
-            ui.add_space(24.0);
-            return self.empty_state(ui, Ghost::Covers(ic), what, words, &[]);
-        }
-        let (mut act, mut forget) = (None, None);
-        egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(900.0);
-            ui.horizontal(|ui| {
-                title(ui, name);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if *view == View::Watched && ui.button("Clear history").clicked() {
-                        forget = Some(usize::MAX);
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            ui.spacing_mut().item_spacing.y = 12.0;
-            for (i, c) in clips.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui(vec2(ui.available_width() - 48.0, 132.0), |ui| clip_row(ui, &mut self.art, &self.lib, c, 234.0, &mut act));
-                    if icon_btn(ui, icon::X, None, 32.0).on_hover_text(remove).clicked() {
-                        forget = Some(i);
-                    }
-                });
-            }
-            ui.add_space(24.0);
-        });
-        if let Some(i) = forget {
-            let clips = match view {
-                View::Later => &mut self.lib.watch_later,
-                View::Liked => &mut self.lib.liked,
-                _ => &mut self.lib.watched,
-            };
-            if i == usize::MAX {
-                clips.clear();
-            } else {
-                clips.remove(i);
-            }
-            self.lib.save();
-        }
-        if let Some(what) = act {
-            self.act(what);
-        }
-    }
-
-    /// The channels you subscribed to, down the side.
-    pub(crate) fn channel_nav(&mut self, ui: &mut Ui) {
-        let mut open = None;
-        for c in &self.lib.channels {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-            if !ui.is_rect_visible(r) {
-                continue;
-            }
-            let here = matches!(&self.view, View::Channel(id) if *id == c.id);
-            let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
-            let p = ui.painter();
-            p.rect_filled(r, 8, white((13.0 * h + if here { 18.0 } else { 0.0 }) as u8));
-            face(p, &mut self.art, &c.id, &c.name, &c.avatar, Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), Vec2::splat(26.0)));
-            let family = if here { semibold() } else { FontFamily::Proportional };
-            text(p, r.left_center() + vec2(48.0, -9.0), &c.name, 14.0, lerp(TEXT2, TEXT, if here { 1.0 } else { h }), r.width() - 76.0, family);
-            if self.tube.shelf.news.unseen(&c.id) {
-                p.circle_filled(r.right_center() - vec2(16.0, 0.0), 3.5, LINK_BLUE);
-            }
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.name));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                open = Some(c.id.clone());
-            }
-        }
-        if let Some(id) = open {
-            self.set_view(View::Channel(id));
         }
     }
 }

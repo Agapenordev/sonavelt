@@ -46,6 +46,10 @@ pub(crate) struct Tube {
     started: u64,
     /// Held while a video plays, so the screen stays on
     awake: Option<awake::Awake>,
+    /// The playlist the open video is played from
+    pub(crate) line: Option<lists::Line>,
+    pub(crate) windows: lists::Windows,
+    pub(crate) drawer: side::Drawer,
 }
 
 impl Default for Tube {
@@ -62,6 +66,9 @@ impl Default for Tube {
             speed: 1.0,
             started: 0,
             awake: None,
+            line: None,
+            windows: Default::default(),
+            drawer: Default::default(),
         }
     }
 }
@@ -135,6 +142,19 @@ pub(crate) enum Do {
     Like(Clip),
     Dislike(Clip),
     Later(Clip),
+    /// Choose the playlists it's in
+    Save(Clip),
+    Go(View),
+    /// Everything on a playlist's page, one after another, in order or mixed
+    PlayAll(View, bool),
+    /// The video before or after this one in the playlist
+    Along(isize),
+    LeaveLine,
+    /// A name for a playlist, or for a new one
+    NameList(Option<String>),
+    DeleteList(String),
+    KeepLinked(String),
+    Import,
     Hide(Clip),
     HideChannel(Clip),
     /// The pointer rests on it: have its sound ready
@@ -217,9 +237,8 @@ impl View {
     fn side(&self) -> Option<Side> {
         match self {
             View::Settings => None,
-            View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) | View::Subscriptions | View::Channel(_) | View::Later | View::Liked => {
-                Some(Side::YouTube)
-            }
+            View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) | View::Subscriptions | View::Channel(_) => Some(Side::YouTube),
+            View::Later | View::Liked | View::VideoLists | View::VideoList(_) | View::LinkedList(_) => Some(Side::YouTube),
             _ => Some(Side::Music),
         }
     }
@@ -279,53 +298,10 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 32, top: 20, bottom: 12 }))
             .show(ui, |ui| self.tube_top(ui));
-        if !matches!(self.view, View::Watch(_)) {
-            egui::Panel::left("tube-nav")
-                .exact_size(224.0)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 8 }))
-                .show(ui, |ui| self.tube_nav(ui));
-        }
+        self.tube_side(ui);
         let left = if matches!(self.view, View::Watch(_)) { 32 } else { 16 };
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left, right: 20, top: 4, bottom: 0 })).show(ui, |ui| self.central(ui));
         self.mini_player(ui.ctx());
-    }
-
-    fn tube_nav(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let heading = |ui: &mut Ui, s: &str| {
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new(s).font(FontId::new(14.0, semibold())).color(TEXT2));
-                });
-                ui.add_space(6.0);
-            };
-            for (ic, label, v) in [
-                (icon::HOUSE, "Home", View::Videos),
-                (icon::MONITOR_PLAY, "Subscriptions", View::Subscriptions),
-                (icon::CLOCK_COUNTER_CLOCKWISE, "History", View::Watched),
-                (icon::CLOCK, "Watch later", View::Later),
-                (icon::THUMBS_UP, "Liked videos", View::Liked),
-            ] {
-                if v == View::Watched {
-                    heading(ui, "You");
-                }
-                if nav_item(ui, ic, label, None, self.view == v, None, TEXT) {
-                    if v == View::Videos && self.view == v {
-                        self.fresh_feed();
-                    }
-                    self.set_view(v);
-                }
-            }
-            if !self.lib.channels.is_empty() {
-                heading(ui, "Your channels");
-                self.channel_nav(ui);
-            }
-            ui.add_space(16.0);
-        });
     }
 
     fn tube_top(&mut self, ui: &mut Ui) {
@@ -338,7 +314,9 @@ impl App {
         if music {
             self.music_chip(ui, Rect::from_min_size(pos2(end + 16.0, bar.top() + 2.0), vec2(200.0, 36.0)));
         }
-        let start = bar.left() + 264.0;
+        let fold = Rect::from_min_size(pos2(bar.left() + 200.0, bar.top()), Vec2::splat(36.0));
+        self.side_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(fold)));
+        let start = bar.left() + 300.0;
         let w = (end - start).clamp(200.0, 600.0);
         // in the middle of the window, unless something there needs the room
         let x = (ui.ctx().content_rect().center().x - w / 2.0).min(end - w).max(start);
@@ -464,6 +442,8 @@ impl App {
         }
         let address = address.0.clone();
         self.keep_place();
+        // another video was chosen than one of the playlist
+        self.tube.line.take_if(|l| l.near(&clip.id, 0).is_none());
         let from = self.lib.watched.iter().find(|w| w.id == clip.id).map_or(0.0, resume_at);
         let old = self.tube.watch.take().and_then(|w| w.engine);
         let (engine, error) = match old.map_or_else(audio::Engine::new, Ok) {
@@ -552,10 +532,28 @@ impl App {
         }
     }
 
-    /// The first related video.
+    /// The video `by` places along in the playlist.
+    fn along(&self, by: isize) -> Option<Clip> {
+        self.tube.line.as_ref()?.near(&self.tube.watch.as_ref()?.clip.id, by).cloned()
+    }
+
+    /// The next one of the playlist, or the first related video.
     pub(crate) fn next_video(&mut self) {
-        let next = self.tube.watch.as_ref().and_then(|w| w.page.as_ref()?.as_ref().ok()?.related.first().cloned());
-        let Some(next) = next else { return };
+        let related = || self.tube.watch.as_ref().and_then(|w| w.page.as_ref()?.as_ref().ok()?.related.first().cloned());
+        if let Some(next) = self.along(1).or_else(related) {
+            self.go_on_with(next);
+        }
+    }
+
+    /// Back to the start of the video, or to the one before it in the playlist.
+    pub(crate) fn last_video(&mut self) {
+        match self.along(-1).filter(|_| self.tube.watch.as_ref().is_some_and(|w| w.position() < 4.0)) {
+            Some(last) => self.go_on_with(last),
+            None => self.seek_video(0.0),
+        }
+    }
+
+    fn go_on_with(&mut self, next: Clip) {
         if matches!(self.view, View::Watch(_)) {
             self.open_clip(next);
         } else {
@@ -576,7 +574,7 @@ impl App {
     fn close_video(&mut self) {
         self.keep_place();
         self.set_video_full(false);
-        self.tube.watch = None;
+        (self.tube.watch, self.tube.line) = (None, None);
         (self.tube.lead, self.tube.awake) = (false, None);
         self.left_page();
     }
@@ -591,6 +589,7 @@ impl App {
     pub(crate) fn tube_tick(&mut self) {
         let volume = self.lib.volume;
         self.news_tick();
+        self.names_tick();
         let Some(w) = &mut self.tube.watch else { return };
         let was_over = w.ended;
         if let Some(e) = &w.engine {
@@ -616,6 +615,12 @@ impl App {
         }
         if playing && w.kept.elapsed() > Duration::from_secs(15) || w.ended && !was_over {
             self.keep_place();
+        }
+        if self.tube.watch.as_ref().is_some_and(|w| w.ended)
+            && !was_over
+            && let Some(next) = self.along(1)
+        {
+            self.go_on_with(next);
         }
     }
 
@@ -707,6 +712,19 @@ impl App {
                 }
                 self.lib.save();
             }
+            Do::Save(c) => self.save_to_lists(c),
+            Do::Go(view) => self.set_view(view),
+            Do::PlayAll(view, mix) => self.play_through(&view, None, mix),
+            Do::Along(by) => {
+                if let Some(c) = self.along(by) {
+                    self.go_on_with(c);
+                }
+            }
+            Do::LeaveLine => self.tube.line = None,
+            Do::NameList(id) => self.name_list(id),
+            Do::DeleteList(id) => self.delete_list(&id),
+            Do::KeepLinked(id) => self.keep_linked(&id),
+            Do::Import => self.open_import(),
             Do::Hide(c) => self.hide_video(c, false),
             Do::HideChannel(c) => self.hide_video(c, true),
             Do::Warm(c) => self.warm_up([&track(&c)]),
@@ -735,6 +753,10 @@ impl App {
             // the rest is filled in from its page
             self.tube.query.clear();
             return self.open_clip(Clip { id, ..Default::default() });
+        }
+        if let Some(id) = youtube::playlist_id(&q) {
+            self.tube.query.clear();
+            return self.open_linked(id);
         }
         if !self.private && library::remember_search(&mut self.lib.video_searches, &q) {
             self.lib.save();
@@ -873,6 +895,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(side);
                     ui.spacing_mut().item_spacing.y = 12.0;
+                    self.line_panel(ui, &clip.id, &mut act);
                     match &page {
                         Some(Ok(p)) if !p.related.is_empty() => {
                             ui.label(RichText::new("Related").font(FontId::new(18.0, semibold())).color(TEXT));
@@ -934,6 +957,9 @@ impl App {
             let (ic, tip) = if later { (icon::CHECK, "Remove from Watch later") } else { (icon::CLOCK, "Save to Watch later") };
             if icon_btn(ui, ic, later.then_some(TEXT), 36.0).on_hover_text(tip).clicked() {
                 *act = Some(Do::Later(clip.clone()));
+            }
+            if icon_btn(ui, icon::LIST_PLUS, None, 36.0).on_hover_text("Save to playlist").clicked() {
+                *act = Some(Do::Save(clip.clone()));
             }
             let liked = self.lib.liked.iter().any(|c| c.id == clip.id);
             let disliked = self.lib.disliked.contains(&clip.id);
@@ -1051,6 +1077,14 @@ impl App {
                     for (ic, tip, by) in [(icon::REWIND, "Back 10 seconds", -10.0), (icon::FAST_FORWARD, "Forward 10 seconds", 10.0)] {
                         if icon_btn(ui, ic, None, 36.0).on_hover_text(tip).clicked() {
                             act = Some(Do::Seek(at + by));
+                        }
+                    }
+                    if self.tube.line.is_some() {
+                        for (ic, tip, by) in [(icon::SKIP_BACK, "The one before", -1), (icon::SKIP_FORWARD, "Next video", 1)] {
+                            let there = self.tube.line.as_ref().is_some_and(|l| l.near(&w.clip.id, by).is_some());
+                            if ui.add_enabled_ui(there, |ui| icon_btn(ui, ic, None, 36.0).on_hover_text(tip).clicked()).inner {
+                                act = Some(Do::Along(by));
+                            }
                         }
                     }
                     ui.add_space(8.0);

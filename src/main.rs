@@ -12,15 +12,18 @@ mod discover;
 mod empty;
 mod home;
 mod library;
+mod lists;
 mod logo;
 mod mpris;
 mod picker;
 mod recommend;
 mod relay;
 mod rtl;
+mod side;
 mod sources;
 mod subtitles;
 mod sync;
+mod takeout;
 mod theme;
 mod tools;
 mod tour;
@@ -197,8 +200,11 @@ enum Msg {
     /// New videos by channel, and channels with their name and picture.
     News(Vec<(String, Vec<youtube::Clip>)>),
     Channels(Vec<youtube::Channel>),
-    /// The channels in a file; None when no file was chosen.
-    ChannelsFile(Option<Result<Vec<youtube::Channel>, String>>),
+    /// What's in a file from YouTube or another app; None when no file was chosen.
+    Brought(Option<Result<takeout::Brought, String>>),
+    /// The ids that were asked for, and those videos with their names.
+    VideoNames(Vec<String>, Option<Vec<youtube::Clip>>),
+    LinkedList(String, Result<library::VideoList, String>),
     /// Subtitles, by the video and their language.
     Subtitles(String, String, Option<Vec<subtitles::Cue>>),
     /// Comments of a video, and which.
@@ -236,6 +242,10 @@ enum View {
     Channel(String),
     Later,
     Liked,
+    /// Every playlist of videos, one by its id, and one on YouTube by its id there.
+    VideoLists,
+    VideoList(String),
+    LinkedList(String),
 }
 
 /// What the Search page shows for a query.
@@ -1241,7 +1251,11 @@ impl App {
     /// Back (or forward) one page, like a browser.
     fn go(&mut self, forward: bool) {
         let (from, to) = if forward { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
-        let gone = |v: &View| matches!(v, View::Playlist(n) if !self.lib.playlists.contains_key(n));
+        let gone = |v: &View| match v {
+            View::Playlist(n) => !self.lib.playlists.contains_key(n),
+            View::VideoList(id) => !self.lib.video_lists.iter().any(|l| l.id == *id),
+            _ => false,
+        };
         while let Some(v) = from.pop() {
             if !gone(&v) {
                 to.push(std::mem::replace(&mut self.view, v));
@@ -2046,7 +2060,9 @@ impl App {
                 Msg::News(found) => self.news_found(found),
                 Msg::Channels(found) => self.named_channels(found),
                 Msg::Subtitles(id, key, cues) => self.subtitles_ready(&id, &key, cues),
-                Msg::ChannelsFile(r) => self.channels_imported(r),
+                Msg::Brought(r) => self.brought(r),
+                Msg::VideoNames(ids, found) => self.names_found(ids, found),
+                Msg::LinkedList(id, r) => self.linked_found(id, r),
                 Msg::Comments(id, part, r) => {
                     self.busy.remove("comments");
                     if let Some((_, _, talk)) = self.tube.talk().filter(|t| t.0 == id) {
@@ -2228,7 +2244,7 @@ impl App {
                 Action::SeekBack => return self.skip_video(-5.0),
                 Action::SeekForward => return self.skip_video(5.0),
                 Action::Next => return self.next_video(),
-                Action::Prev => return self.seek_video(0.0),
+                Action::Prev => return self.last_video(),
                 // about the song, which isn't what you're looking at
                 Action::Favorite | Action::Lyrics | Action::Queue => return,
                 _ => {}
@@ -4130,7 +4146,8 @@ impl App {
             View::VideoSearch(q) => self.list_page(ui, tube::List::Search(q)),
             View::Channel(id) => self.channel_page(ui, &id),
             View::Subscriptions => self.subscriptions_page(ui),
-            v @ (View::Watched | View::Later | View::Liked) => self.kept_page(ui, &v),
+            View::VideoLists => self.lists_page(ui),
+            v @ (View::Watched | View::Later | View::Liked | View::VideoList(_) | View::LinkedList(_)) => self.kept_page(ui, &v),
             View::Watch(_) => self.watch_page(ui),
             View::Radio => {
                 self.radio_filters(ui);
@@ -4232,6 +4249,7 @@ impl eframe::App for App {
         self.picker_modal(&ctx);
         self.rename_modal(&ctx);
         self.path_modals(&ctx);
+        self.tube_windows(&ctx);
         self.sync_confirm_modal(&ctx);
         self.tools_modal(&ctx);
         if self.keys_open {
@@ -4373,7 +4391,7 @@ fn track_source<'a>(
         View::Found => found,
         View::Songs | View::Album(_) => songs,
         View::Artists | View::Albums | View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => &[],
-        View::Subscriptions | View::Channel(_) | View::Later | View::Liked => &[],
+        View::Subscriptions | View::Channel(_) | View::Later | View::Liked | View::VideoLists | View::VideoList(_) | View::LinkedList(_) => &[],
     }
 }
 

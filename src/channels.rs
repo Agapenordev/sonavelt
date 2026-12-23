@@ -1,12 +1,10 @@
-//! The channels you subscribed to: their new videos, kept between visits, and reading a list of them from another app's
-//! file. All functions that ask YouTube block; call them from a worker thread.
+//! The channels you subscribed to: their new videos, kept between visits.
+//! All functions that ask YouTube block; call them from a worker thread.
 
-use crate::tools;
 use crate::youtube::{self, Channel, Clip};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Seconds before a channel is asked again.
@@ -124,7 +122,7 @@ impl News {
         new.sort_by_key(|c| std::cmp::Reverse(c.published));
         let ids: Vec<String> = new.iter().take(SHOWN).map(|c| c.id.clone()).collect();
         for some in ids.chunks(50) {
-            lengths.extend(youtube::lengths(some).unwrap_or_default());
+            lengths.extend(youtube::named(some).unwrap_or_default().into_iter().map(|c| (c.id, c.length)));
         }
         for c in found.iter_mut().flat_map(|(_, v)| v) {
             c.length = lengths.get(&c.id).copied().unwrap_or(0.0);
@@ -156,114 +154,12 @@ fn side_by_side<T: Send, R: Send>(all: Vec<T>, threads: usize, f: impl Fn(T) -> 
     out.into_inner().unwrap()
 }
 
-/// The channels in a file from Google Takeout (the zip, or subscriptions.csv out of it), NewPipe, FreeTube or a feed reader.
-pub fn import(path: &Path) -> Result<Vec<Channel>, String> {
-    let few = |b: Vec<u8>| Some(read(&String::from_utf8_lossy(&b))).filter(|c| !c.is_empty());
-    let head = std::fs::metadata(path).map_err(|_| "Couldn't open the file")?;
-    let found = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-        // Takeout names the file in your language, and puts others beside it
-        tools::unzip_find(path, |name| name.ends_with(".csv") || name.ends_with(".json"), few)?
-    } else if head.len() > 32 << 20 {
-        None
-    } else {
-        few(std::fs::read(path).map_err(|_| "Couldn't open the file")?)
-    };
-    found.ok_or_else(|| "No YouTube channels in this file".into())
-}
-
-/// The channel id in an address like youtube.com/channel/UC… or a feed's.
-fn id_in(s: &str) -> Option<&str> {
-    let id = ["channel/", "channel_id="].iter().find_map(|k| s.split_once(k)).map_or(s, |(_, id)| id).get(..24)?;
-    youtube::is_channel(id).then_some(id)
-}
-
-fn read(text: &str) -> Vec<Channel> {
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    let mut out = vec![];
-    if text.starts_with(['{', '[']) {
-        // FreeTube writes one object a line
-        for v in serde_json::Deserializer::from_str(text).into_iter::<Value>().map_while(Result::ok) {
-            from_json(&v, &mut out);
-        }
-    } else if text.starts_with('<') {
-        for outline in text.split("<outline").skip(1) {
-            let tag = outline.split('>').next().unwrap_or_default();
-            let attr = |name: &str| tag.split_once(&format!(" {name}=\"")).and_then(|(_, v)| v.split('"').next());
-            if let Some(id) = attr("xmlUrl").and_then(id_in) {
-                out.push((id.to_owned(), youtube::entities(attr("title").or(attr("text")).unwrap_or_default())));
-            }
-        }
-    } else {
-        // id, address, name. Takeout's other tables have ids too, but not with their address beside them
-        for line in text.lines() {
-            let mut parts = line.splitn(3, ',');
-            let (Some(id), Some(url), Some(name)) = (parts.next(), parts.next(), parts.next()) else { continue };
-            if let Some(id) = id_in(url).filter(|u| *u == id.trim()) {
-                let name = name.trim();
-                let quoted = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
-                out.push((id.to_owned(), quoted.map_or(name.to_owned(), |n| n.replace("\"\"", "\""))));
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    let channel = |(id, name): (String, String)| Channel { id, name: crate::library::plain_text(&name), ..Default::default() };
-    out.into_iter().filter(|(id, _)| seen.insert(id.clone())).map(channel).collect()
-}
-
-fn from_json(v: &Value, out: &mut Vec<(String, String)>) {
-    match v {
-        Value::Array(a) => a.iter().for_each(|v| from_json(v, out)),
-        Value::Object(o) => {
-            let id = ["url", "id", "channelId"].iter().find_map(|k| id_in(o.get(*k)?.as_str()?));
-            let name = ["name", "title"].iter().find_map(|k| o.get(*k)?.as_str());
-            match (id, name) {
-                (Some(id), Some(name)) => out.push((id.to_owned(), name.to_owned())),
-                _ => o.values().for_each(|v| from_json(v, out)),
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const A: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "UCbbbbbbbbbbbbbbbbbbbbbb";
-
-    fn names(text: &str) -> Vec<(String, String)> {
-        read(text).into_iter().map(|c| (c.id, c.name)).collect()
-    }
-
-    #[test]
-    fn channels_are_read_from_every_kind_of_file() {
-        let both = vec![(A.to_owned(), "One, \"two\"".to_owned()), (B.to_owned(), "Three & four".to_owned())];
-        let csv = format!(
-            "Channel Id,Channel Url,Channel Title\n{A},http://www.youtube.com/channel/{A},\"One, \"\"two\"\"\"\n{B},http://www.youtube.com/channel/{B},Three & four\n\n"
-        );
-        assert_eq!(names(&csv), both);
-        let newpipe = format!(
-            r#"{{"app_version":"0.27","subscriptions":[{{"service_id":0,"url":"https://www.youtube.com/channel/{A}","name":"One, \"two\""}},
-            {{"service_id":1,"url":"https://soundcloud.com/x","name":"No"}},{{"service_id":0,"url":"https://www.youtube.com/channel/{B}","name":"Three & four"}}]}}"#
-        );
-        assert_eq!(names(&newpipe), both);
-        let freetube = format!(
-            "{{\"_id\":\"allChannels\",\"subscriptions\":[{{\"id\":\"{A}\",\"name\":\"One, \\\"two\\\"\"}}]}}\n{{\"subscriptions\":[{{\"id\":\"{B}\",\"name\":\"Three & four\"}},{{\"id\":\"{A}\",\"name\":\"again\"}}]}}"
-        );
-        assert_eq!(names(&freetube), both);
-        let opml = format!(
-            r#"<opml><outline text="x"><outline text="One, &quot;two&quot;" type="rss" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id={A}"/>
-            <outline title="Three &amp; four" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id={B}"/></outline></opml>"#
-        );
-        assert_eq!(names(&opml), both);
-    }
-
-    #[test]
-    fn other_tables_of_an_export_are_no_channels() {
-        assert!(read(&format!("Comment ID,Channel ID,Text\nx,{A},hello\n{A},2024-01-01,hello")).is_empty());
-        assert!(read("").is_empty() && read("{\"a\":1}").is_empty());
-    }
 
     #[test]
     fn new_videos_come_newest_first_and_mark_their_channel() {

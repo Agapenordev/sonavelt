@@ -210,12 +210,12 @@ fn file_hash(path: &Path) -> std::io::Result<String> {
 
 fn unzip_one(zip: &Path, suffix: &str) -> Result<Vec<u8>, String> {
     let wanted = |name: &str| name == suffix || name.ends_with(&format!("/{}", suffix.trim_start_matches('/')));
-    unzip_find(zip, wanted, Some)?.ok_or_else(|| format!("{suffix} isn't in the download"))
+    unzip_find(zip, wanted, |_, b| Some(b))?.ok_or_else(|| format!("{suffix} isn't in the download"))
 }
 
-/// The first wanted file in a zip that `read` makes something of: found through the central directory (local headers
+/// The first wanted file in a zip that `read`, given its name and contents, makes something of: found through the central directory (local headers
 /// may leave sizes out), stored or deflated.
-pub(crate) fn unzip_find<T>(zip: &Path, wanted: impl Fn(&str) -> bool, read: impl Fn(Vec<u8>) -> Option<T>) -> Result<Option<T>, String> {
+pub(crate) fn unzip_find<T>(zip: &Path, wanted: impl Fn(&str) -> bool, mut read: impl FnMut(&str, Vec<u8>) -> Option<T>) -> Result<Option<T>, String> {
     let bad = || "This isn't a readable zip".to_string();
     let mut f = std::fs::File::open(zip).map_err(|e| e.to_string())?;
     let len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
@@ -251,7 +251,7 @@ pub(crate) fn unzip_find<T>(zip: &Path, wanted: impl Fn(&str) -> bool, read: imp
             _ => return Err(bad()),
         }
         .map_err(|_| bad())?;
-        if let Some(found) = read(out) {
+        if let Some(found) = read(&name, out) {
             return Ok(Some(found));
         }
     }
