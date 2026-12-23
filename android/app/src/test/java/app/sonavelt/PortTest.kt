@@ -663,4 +663,13 @@ class PortTest {
         assertEquals("\u2068أثير\u2069 · 243K views", dotted("أثير", "", "243K views"))
         assertEquals("Atheer · 243K views", dotted("Atheer", "243K views"))
     }
+
+    @Test fun aFewPagesStandInForFeedsThatAreDown() {
+        val n = News()
+        n.add(listOf("old" to emptyList()), 5)
+        n.add(listOf("late" to emptyList()), 9)
+        assertEquals(listOf("new", "old", "late"), n.instead(listOf("late", "old", "new")))
+        assertEquals(12, n.instead((0 until 40).map { "$it" }).size)
+        assertEquals(listOf(25_200L, 86_400L, 1_209_600L, null, null), listOf("7 hours ago", "1 day ago", "Streamed 2 weeks ago", "just now", "").map(::since))
+    }
 }

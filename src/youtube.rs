@@ -54,6 +54,15 @@ fn ago(secs: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// About how many seconds "3 hours ago" is.
+fn since(age: &str) -> Option<u64> {
+    let mut words = age.split_whitespace().skip_while(|w| w.parse::<u64>().is_err());
+    let n: u64 = words.next()?.parse().ok()?;
+    let units = [("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400), ("week", 604_800), ("month", 2_592_000), ("year", 31_536_000)];
+    let unit = words.next()?;
+    units.iter().find(|(name, _)| unit.trim_end_matches('s') == *name).map(|(_, secs)| n * secs)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Channel {
@@ -243,6 +252,12 @@ pub fn newest(channel_id: &str) -> Result<Vec<Clip>, String> {
         Err(ureq::Error::Status(404, _)) => Ok(vec![]),
         Err(_) => Err("Couldn't reach YouTube".into()),
     }
+}
+
+/// `newest` from the channel's own page, for when the feeds are down. When they came out is only about right.
+pub fn latest(channel_id: &str, now: u64) -> Result<Vec<Clip>, String> {
+    let dated = |c: Clip| Clip { published: since(&c.age).map_or(0, |s| now.saturating_sub(s)), ..c };
+    Ok(channel(channel_id)?.found.clips.into_iter().take(15).map(dated).collect())
 }
 
 /// The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is.
@@ -658,6 +673,11 @@ mod tests {
     }
 
     #[test]
+    fn an_age_in_words_is_a_time() {
+        assert_eq!(["7 hours ago", "1 day ago", "Streamed 2 weeks ago", "just now", ""].map(since), [Some(25_200), Some(86_400), Some(1_209_600), None, None]);
+    }
+
+    #[test]
     fn a_length_is_read_and_live_has_none() {
         assert_eq!(seconds("7:20"), Some(440.0));
         assert_eq!(seconds("1:02:03"), Some(3723.0));
@@ -826,8 +846,9 @@ mod tests {
         assert!(c.found.clips.len() >= 20 && c.found.clips[0].channel == c.channel.name);
         assert!(channel_more(&c.orders[1].1, &c.channel).unwrap().clips[0].id != c.found.clips[0].id);
         assert!(channel_more(&c.found.more.unwrap(), &c.channel).unwrap().clips.len() >= 5);
-        let new = newest(&p.channel_id).unwrap();
-        assert!(new.len() == 15 && new.iter().all(|c| c.published > 0 && c.length == 0.0));
+        // the feeds have days when YouTube sends none
+        let new = newest(&p.channel_id).or_else(|e| latest(&p.channel_id, 1 << 31).inspect(|_| println!("feed: {e}"))).unwrap();
+        assert!(new.len() == 15 && new.iter().all(|c| c.published > 0));
         assert_eq!(lengths(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         assert_eq!(search("practical engineering").unwrap().channels[0].id, "UCMOqf8ab-42UUQIdVoKwjlQ");
         assert!(topic("Science").unwrap().clips.len() >= 10);

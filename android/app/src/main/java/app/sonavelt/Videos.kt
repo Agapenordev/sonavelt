@@ -34,6 +34,13 @@ data class Clip(
     fun aged(now: Long) = if (published == 0L) age else ago(maxOf(now - published, 0))
 }
 
+/** About how many seconds "3 hours ago" is. */
+fun since(age: String): Long? {
+    val words = age.split(' ').dropWhile { it.toLongOrNull() == null }
+    val unit = mapOf("second" to 1L, "minute" to 60L, "hour" to 3600L, "day" to 86400L, "week" to 604_800L, "month" to 2_592_000L, "year" to 31_536_000L)[words.getOrNull(1)?.removeSuffix("s")]
+    return unit?.let { it * words[0].toLong() }
+}
+
 /** Seconds as YouTube says them: "3 hours ago". */
 private fun ago(secs: Long): String {
     val (n, unit) = when {
@@ -170,6 +177,9 @@ object Videos {
             }
         } finally { c.disconnect() }
     }
+
+    /** `newest` from the channel's own page, for when the feeds are down. When they came out is only about right. */
+    fun latest(channelId: String, now: Long): List<Clip> = channel(channelId).found.clips.take(15).map { c -> c.copy(published = since(c.age)?.let { now - it } ?: 0) }
 
     /** The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is. */
     fun lengths(ids: List<String>): Map<String, Double> {

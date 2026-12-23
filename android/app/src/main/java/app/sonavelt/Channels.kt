@@ -46,7 +46,10 @@ class News(private val by: MutableMap<String, Uploads> = mutableMapOf()) {
     /** Its page was opened. True when that changed something. */
     fun saw(id: String, now: Long): Boolean = unseen(id).also { if (it) by[id] = by.getValue(id).copy(seen = now) }
 
-    fun lengths(): Map<String, Double> = by.values.flatMap { it.clips }.filter { it.length > 0 }.associate { it.id to it.length }
+    fun known(): List<Clip> = by.values.flatMap { it.clips }
+
+    /** Whose own page to read when their feeds failed: a few at a time, those waiting longest first. */
+    fun instead(failed: List<String>) = failed.sortedBy { by[it]?.asked ?: 0 }.take(12)
 
     companion object {
         fun load(file: File) = runCatching { Library.json.decodeFromString<News>(file.readText()) }.getOrDefault(News())
@@ -54,10 +57,14 @@ class News(private val by: MutableMap<String, Uploads> = mutableMapOf()) {
 }
 
 /** Ask these channels for their new videos, a few at a time. One that doesn't answer is left out. */
-fun askNews(channels: List<Channel>, known: Map<String, Double>): List<Pair<String, List<Clip>>> {
-    val found = sideBySide(channels, 6) { it.id to Videos.newest(it.id) }
+fun askNews(news: News, channels: List<Channel>): List<Pair<String, List<Clip>>> {
+    val known = news.known().associateBy { it.id }
+    val fed = sideBySide(channels, 6) { it.id to Videos.newest(it.id) }
+    val failed = channels.map { it.id } - fed.map { it.first }.toSet()
+    val read = sideBySide(news.instead(failed), 3) { it to Videos.latest(it, unixNow()).map { c -> c.copy(published = known[c.id]?.published ?: c.published) } }
+    val found = fed + read
     // the feeds don't say how long a video is
-    val lengths = known.toMutableMap()
+    val lengths = (known.values + read.flatMap { it.second }).filter { it.length > 0 }.associate { it.id to it.length }.toMutableMap()
     val new = found.flatMap { it.second }.filter { it.id !in lengths }.sortedByDescending { it.published }.take(SHOWN)
     for (some in new.chunked(50)) runCatching { Videos.lengths(some.map { it.id }) }.onSuccess(lengths::putAll)
     return found.map { (id, clips) -> id to clips.map { it.copy(length = lengths[it.id] ?: 0.0) } }

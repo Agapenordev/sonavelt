@@ -288,8 +288,7 @@ class Tube(private val app: AppState) {
             shownNews()
             val due = news.due(app.lib.channels, unixNow())
             if (due.isEmpty()) return@task
-            val known = news.lengths()
-            news.add(app.io { askNews(due, known) }.getOrDefault(emptyList()), unixNow())
+            news.add(app.io { askNews(news, due) }.getOrDefault(emptyList()), unixNow())
             val text = news.json()
             app.io { newsFile.writeText(text) }
             shownNews()

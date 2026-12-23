@@ -48,12 +48,12 @@ type Found = Arc<OnceLock<Looks>>;
 #[derive(Clone, Default)]
 struct Sources {
     quick: Found,
-    slow: Option<Arc<OnceLock<Vec<VideoFormat>>>>,
+    slow: Option<Found>,
 }
 
 impl Sources {
     fn formats(&self) -> &[VideoFormat] {
-        self.slow.as_ref().map_or_else(|| self.quick.get().map_or(&[][..], |l| &l.formats), |s| s.get().map_or(&[], Vec::as_slice))
+        self.slow.as_ref().unwrap_or(&self.quick).get().map_or(&[], |l| &l.formats)
     }
 }
 
@@ -65,9 +65,9 @@ impl Decoder {
         let (sh, id, looks) = (shared.clone(), id.to_owned(), looks.clone());
         thread::spawn(move || {
             match &looks.slow {
-                Some(s) => drop(s.get_or_init(|| sources::slow_formats(&id))),
-                None => drop(looks.quick.get_or_init(|| sources::video_looks(&id))),
-            }
+                Some(s) => s.get_or_init(|| sources::slow_looks(&id)),
+                None => looks.quick.get_or_init(|| sources::video_looks(&id)),
+            };
             // when an address is refused the next best may not be
             let ok = sources::video_choices(looks.formats(), height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
             sh.broken.store(!ok, Relaxed);
@@ -185,7 +185,13 @@ impl Video {
 
     /// The languages it has subtitles in, once that's known.
     pub fn captions(&self) -> &[Caption] {
-        self.looks.quick.get().map_or(&[], |l| &l.captions)
+        [Some(&self.looks.quick), self.looks.slow.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.get())
+            .map(|l| &l.captions[..])
+            .find(|c| !c.is_empty())
+            .unwrap_or_default()
     }
 
     /// The qualities there are up to 1440p (a larger picture takes too long to decode here), best first.
@@ -322,6 +328,7 @@ mod tests {
             }
             println!("{height}p from {at} s, by yt-dlp {slow}: first picture after {:.2} s, {shown} in 4 s", first.unwrap_or(f64::NAN));
             assert!(shown > 80);
+            assert!(!slow || looks.slow.as_ref().and_then(|l| l.get()).is_some_and(|l| !l.captions.is_empty()));
         }
     }
 }

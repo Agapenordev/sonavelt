@@ -90,15 +90,36 @@ impl News {
         unseen
     }
 
-    fn known_lengths(&self) -> HashMap<String, f64> {
-        self.0.values().flat_map(|u| &u.clips).filter(|c| c.length > 0.0).map(|c| (c.id.clone(), c.length)).collect()
+    fn known(&self) -> impl Iterator<Item = &Clip> {
+        self.0.values().flat_map(|u| &u.clips)
+    }
+
+    /// Whose own page to read when their feeds failed: a few at a time, those waiting longest first.
+    fn instead(&self, mut failed: Vec<String>) -> Vec<String> {
+        failed.sort_by_key(|id| self.0.get(id).map_or(0, |u| u.asked));
+        failed.truncate(12);
+        failed
     }
 
     /// Ask these channels for their new videos, a few at a time. One that doesn't answer is left out.
     pub fn ask(&self, channels: Vec<Channel>) -> Vec<(String, Vec<Clip>)> {
-        let mut found = side_by_side(channels, 6, |c| Some((c.id.clone(), youtube::newest(&c.id).ok()?)));
+        let (mut found, mut failed) = (vec![], vec![]);
+        for (id, clips) in side_by_side(channels, 6, |c| Some((c.id.clone(), youtube::newest(&c.id)))) {
+            match clips {
+                Ok(clips) => found.push((id, clips)),
+                Err(_) => failed.push(id),
+            }
+        }
         // the feeds don't say how long a video is
-        let mut lengths = self.known_lengths();
+        let mut lengths: HashMap<String, f64> = self.known().filter(|c| c.length > 0.0).map(|c| (c.id.clone(), c.length)).collect();
+        let times: HashMap<&str, u64> = self.known().map(|c| (c.id.as_str(), c.published)).collect();
+        for (id, mut clips) in side_by_side(self.instead(failed), 3, |id| Some((id.clone(), youtube::latest(&id, crate::unix_now()).ok()?))) {
+            for c in &mut clips {
+                lengths.insert(c.id.clone(), c.length);
+                c.published = times.get(c.id.as_str()).copied().unwrap_or(c.published);
+            }
+            found.push((id, clips));
+        }
         let mut new: Vec<&Clip> = found.iter().flat_map(|(_, v)| v).filter(|c| !lengths.contains_key(&c.id)).collect();
         new.sort_by_key(|c| std::cmp::Reverse(c.published));
         let ids: Vec<String> = new.iter().take(SHOWN).map(|c| c.id.clone()).collect();
@@ -256,6 +277,15 @@ mod tests {
         n.add(vec![(A.into(), vec![v("4", 2000)])], 2100);
         assert!(n.unseen(A) && !n.unseen(B) && n.saw(A, 2200) && !n.unseen(A));
         assert_eq!(n.list(&all[1..]).len(), 1, "a channel you left takes its videos along");
+    }
+
+    #[test]
+    fn a_few_pages_stand_in_for_feeds_that_are_down() {
+        let mut n = News::default();
+        n.add(vec![("old".into(), vec![])], 5);
+        n.add(vec![("late".into(), vec![])], 9);
+        assert_eq!(n.instead(vec!["late".into(), "old".into(), "new".into()]), ["new", "old", "late"]);
+        assert_eq!(n.instead((0..40).map(|i| i.to_string()).collect()).len(), 12);
     }
 
     // Network: cargo test -- --ignored channels_live --nocapture

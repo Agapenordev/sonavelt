@@ -733,12 +733,32 @@ fn parse_video_formats(data: &Value, id: &str) -> Vec<VideoFormat> {
         .collect()
 }
 
-/// The pictures as yt-dlp finds them: it takes a few seconds, but works when YouTube refuses `video_looks`.
-pub fn slow_formats(id: &str) -> Vec<VideoFormat> {
-    let Ok(mut cmd) = audio_command(id, false) else { return vec![] };
+/// `video_looks` as yt-dlp finds them: it takes a few seconds, but works when YouTube refuses the quick way.
+pub fn slow_looks(id: &str) -> Looks {
+    let Ok(mut cmd) = audio_command(id, false) else { return Looks::default() };
     let list = "%(formats.:.{url,width,height,fps,vcodec,protocol,dynamic_range})j";
-    let Ok(out) = cmd.args(["--extractor-retries", "0", "--retries", "1", "-O", list]).output() else { return vec![] };
-    parse_slow_formats(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+    let Ok(out) = cmd.args(["--extractor-retries", "0", "--retries", "1", "-O", list, "-O", "%(subtitles)j", "-O", "%(automatic_captions)j"]).output() else {
+        return Looks::default();
+    };
+    let mut lines = out.stdout.split(|b| *b == b'\n').map(|l| serde_json::from_slice(l).unwrap_or_default());
+    let mut next = || lines.next().unwrap_or_default();
+    let formats = parse_slow_formats(&next());
+    let captions = [slow_captions(&next(), false), slow_captions(&next(), true)].concat();
+    Looks { formats, captions }
+}
+
+/// Subtitles by language. Of those YouTube heard only the one it wrote down counts, not its translations.
+fn slow_captions(all: &Value, auto: bool) -> Vec<Caption> {
+    let read = |(lang, kinds): (&String, &Value)| {
+        let lang = if auto { lang.strip_suffix("-orig")? } else { lang };
+        let kind = kinds.as_array()?.iter().find(|k| k["ext"] == "json3")?;
+        // without a format named YouTube sends the one `subtitles` reads
+        let url = kind["url"].as_str().filter(|u| u.starts_with("https://www.youtube.com/"))?.replace("&fmt=json3", "");
+        let name = kind["name"].as_str().unwrap_or(lang);
+        let name = if auto { format!("{} (auto-generated)", name.trim_end_matches(" (Original)")) } else { name.to_owned() };
+        Some(Caption { lang: lang.to_owned(), name, auto, url })
+    };
+    all.as_object().into_iter().flatten().filter_map(read).collect()
 }
 
 fn parse_slow_formats(list: &Value) -> Vec<VideoFormat> {
@@ -1793,6 +1813,10 @@ mod tests {
         assert_eq!(formats[0].fps, 24);
         assert_eq!(video_choices(&formats, 720).iter().map(|f| f.url.rsplit('/').next().unwrap()).collect::<Vec<_>>(), ["vp9", "avc", "list"]);
         assert!(parse_slow_formats(&Value::Null).is_empty());
+        let kinds = |name: &str| serde_json::json!([{ "ext": "vtt", "url": "https://m/x" }, { "ext": "json3", "url": "https://www.youtube.com/t?a=1&fmt=json3", "name": name }]);
+        let heard = slow_captions(&serde_json::json!({ "en-orig": kinds("English (Original)"), "fr": kinds("French") }), true);
+        assert_eq!(heard, [Caption { lang: "en".into(), name: "English (auto-generated)".into(), auto: true, url: "https://www.youtube.com/t?a=1".into() }]);
+        assert_eq!(slow_captions(&serde_json::json!({ "live_chat": [{ "ext": "json" }], "en": kinds("English") }), false).len(), 1);
     }
 
     #[test]
