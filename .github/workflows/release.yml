@@ -1,6 +1,8 @@
 # Bump `version` in Cargo.toml and push to main: this builds Sonavelt for Linux, Windows and Android and
 # publishes the GitHub release vX.Y.Z, which installed copies then offer as an in-app update.
-# Run it by hand with "dry run" on to build and package without publishing.
+# The release is created only after every platform has built, so it never goes out missing a file.
+# Run it by hand with "dry run" on to build and package without publishing; a dry run uses no secrets.
+# Publishing needs the main branch.
 
 name: Release
 
@@ -16,7 +18,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -33,11 +35,16 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       exists: ${{ steps.version.outputs.exists }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
         run: |
+          if [ "$DRY_RUN" != "true" ] && [ "$REF" != "refs/heads/main" ]; then
+            echo "Publishing runs from main only: dispatch from main, or tick dry run"; exit 1
+          fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if gh release view "v$version" >/dev/null 2>&1; then
@@ -48,15 +55,19 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REF: ${{ github.ref }}
 
       - name: System libraries
         if: steps.version.outputs.exists == 'false' || inputs.dry_run
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch at this commit
         if: steps.version.outputs.exists == 'false' || inputs.dry_run
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.version.outputs.exists == 'false' || inputs.dry_run
 
       - name: Test and build
@@ -80,38 +91,30 @@ jobs:
           packaging/appimage.sh
           cd dist && sha256sum $dir.tar.gz sonavelt-x86_64-linux sonavelt-x86_64.AppImage > SHA256SUMS && cat SHA256SUMS
 
-      - name: Keep build as artifact (dry run)
-        if: inputs.dry_run
-        uses: actions/upload-artifact@v4
+      - name: Keep build as artifact
+        if: steps.version.outputs.exists == 'false' || inputs.dry_run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sonavelt-${{ steps.version.outputs.version }}
+          name: linux-dist
           path: |
             dist/*.tar.gz
             dist/sonavelt-x86_64-linux
             dist/sonavelt-x86_64.AppImage
             dist/SHA256SUMS
 
-      - name: Publish release
-        if: steps.version.outputs.exists == 'false' && !inputs.dry_run
-        run: |
-          v=${{ steps.version.outputs.version }}
-          # the release text is this version's section of CHANGELOG.md: installed copies show it under Notifications
-          awk -v v="$v" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
-          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
-          gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" "${notes[@]}" \
-            dist/sonavelt-$v-x86_64-linux.tar.gz dist/sonavelt-x86_64-linux dist/sonavelt-x86_64.AppImage dist/SHA256SUMS
-        env:
-          GH_TOKEN: ${{ github.token }}
-
   windows:
-    # adds the Windows build to the release the Linux job just published
+    # builds the Windows files; publish adds them to the release once every platform has built
     needs: release
     if: needs.release.outputs.exists == 'false' || inputs.dry_run
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch at this commit
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Test and build
         run: |
@@ -133,33 +136,112 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content dist/SHA256SUMS-windows
 
-      - name: Keep build as artifact (dry run)
-        if: inputs.dry_run
-        uses: actions/upload-artifact@v4
+      - name: Keep build as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sonavelt-${{ needs.release.outputs.version }}-windows
+          name: windows-dist
           path: |
             dist/*.zip
             dist/sonavelt-x86_64-windows.exe
             dist/SHA256SUMS-windows
 
-      - name: Add to release
-        if: needs.release.outputs.exists == 'false' && !inputs.dry_run
-        shell: pwsh
-        run: gh release upload "v${{ needs.release.outputs.version }}" (Get-ChildItem dist/*.zip).FullName dist/sonavelt-x86_64-windows.exe dist/SHA256SUMS-windows
+  android:
+    # builds the Android APK; publish adds it to the release once every platform has built
+    needs: release
+    if: needs.release.outputs.exists == 'false' || inputs.dry_run
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platforms;android-37.1 build-tools;36.0.0
+
+      # a dry run has no keystore: the build falls back to the debug key, and no secret reaches the job
+      - name: Test and build (dry run)
+        if: inputs.dry_run
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Test and build
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+        run: |
+          # updates only install over an app signed with this same key
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export SONAVELT_KEYSTORE="$RUNNER_TEMP/release.jks"
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+        env:
+          KEYSTORE_B64: ${{ secrets.SONAVELT_KEYSTORE_B64 }}
+          SONAVELT_KEYSTORE_PASSWORD: ${{ secrets.SONAVELT_KEYSTORE_PASSWORD }}
+          SONAVELT_KEY_ALIAS: sonavelt
+
+      - name: Package
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk sonavelt-android.apk
+          sha256sum sonavelt-android.apk > SHA256SUMS-android
+
+      - name: Keep build as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-dist
+          path: |
+            android/sonavelt-android.apk
+            android/SHA256SUMS-android
+
+  publish:
+    # one release with every platform's files: a failed build leaves no partial release, and a re-run can finish it
+    needs: [release, windows, android]
+    if: ${{ needs.release.outputs.exists == 'false' && !inputs.dry_run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-dist
+          path: release/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-dist
+          path: release/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-dist
+          path: release/android
+
+      - name: Publish release
+        run: |
+          v=${{ needs.release.outputs.version }}
+          # the release text is this version's section of CHANGELOG.md: installed copies show it under Notifications
+          awk -v v="$v" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" "${notes[@]}" \
+            release/linux/sonavelt-$v-x86_64-linux.tar.gz release/linux/sonavelt-x86_64-linux \
+            release/linux/sonavelt-x86_64.AppImage release/linux/SHA256SUMS \
+            release/windows/sonavelt-$v-x86_64-windows.zip release/windows/sonavelt-x86_64-windows.exe \
+            release/windows/SHA256SUMS-windows \
+            release/android/sonavelt-android.apk release/android/SHA256SUMS-android
         env:
           GH_TOKEN: ${{ github.token }}
 
-      # Scoop installs from bucket/sonavelt.json in this repository: point it at the new release
+      # Scoop installs from bucket/sonavelt.json in this repository: point it at the published release
       - name: Update Scoop manifest
-        if: needs.release.outputs.exists == 'false' && !inputs.dry_run
         shell: pwsh
         run: |
           $v = "${{ needs.release.outputs.version }}"
           $m = Get-Content bucket/sonavelt.json -Raw | ConvertFrom-Json
           $m.version = $v
           $m.architecture.'64bit'.url = "https://github.com/${{ github.repository }}/releases/download/v$v/sonavelt-x86_64-windows.exe#/sonavelt.exe"
-          $m.architecture.'64bit'.hash = (Get-FileHash dist/sonavelt-x86_64-windows.exe -Algorithm SHA256).Hash.ToLower()
+          $m.architecture.'64bit'.hash = (Get-FileHash release/windows/sonavelt-x86_64-windows.exe -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("bucket/sonavelt.json", (($m | ConvertTo-Json -Depth 10) -replace "`r`n", "`n") + "`n")
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
@@ -168,75 +250,32 @@ jobs:
           git pull --rebase origin main
           git push origin HEAD:main
 
-  android:
-    # adds the Android APK to the release; the app's updater downloads exactly sonavelt-android.apk
-    needs: release
-    if: needs.release.outputs.exists == 'false' || inputs.dry_run
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: android
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platforms;android-37.1 build-tools;36.0.0
-
-      - name: Test and build
-        run: |
-          # updates only install over an app signed with this same key
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          export SONAVELT_KEYSTORE="$RUNNER_TEMP/release.jks"
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk sonavelt-android.apk
-          sha256sum sonavelt-android.apk > SHA256SUMS-android
-        env:
-          KEYSTORE_B64: ${{ secrets.SONAVELT_KEYSTORE_B64 }}
-          SONAVELT_KEYSTORE_PASSWORD: ${{ secrets.SONAVELT_KEYSTORE_PASSWORD }}
-          SONAVELT_KEY_ALIAS: sonavelt
-
-      - name: Keep build as artifact (dry run)
-        if: inputs.dry_run
-        uses: actions/upload-artifact@v4
-        with:
-          name: sonavelt-${{ needs.release.outputs.version }}-android
-          path: |
-            android/sonavelt-android.apk
-            android/SHA256SUMS-android
-
-      - name: Add to release
-        if: needs.release.outputs.exists == 'false' && !inputs.dry_run
-        run: gh release upload "v${{ needs.release.outputs.version }}" sonavelt-android.apk SHA256SUMS-android
-        env:
-          GH_TOKEN: ${{ github.token }}
-
   winget:
     # Opens the pull request that brings the new version to winget. Runs once the package is in
     # winget-pkgs and the secret WINGET_TOKEN (a classic token with public_repo scope) is set.
-    needs: [release, windows]
-    if: needs.release.outputs.exists == 'false' && !inputs.dry_run
+    needs: [release, publish]
+    if: ${{ needs.release.outputs.exists == 'false' && !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     env:
-      GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
       KOMAC_VERSION: 2.17.2
     steps:
       - name: Check winget is set up
         id: ready
         run: |
-          if [ -z "$GITHUB_TOKEN" ]; then echo "No WINGET_TOKEN secret: skipping winget"; exit 0; fi
+          if [ "$HAS_WINGET_TOKEN" != "true" ]; then echo "No WINGET_TOKEN secret: skipping winget"; exit 0; fi
           if ! gh api repos/microsoft/winget-pkgs/contents/manifests/a/Agapenordev/Sonavelt >/dev/null 2>&1; then
             echo "Sonavelt isn't in winget-pkgs yet (submit winget/manifests first): skipping"; exit 0
           fi
           echo "go=true" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
 
       - name: Submit the new version
         if: steps.ready.outputs.go == 'true'
+        # the token goes to this step only, and only komac uses it
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           base=https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION
           file=komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz

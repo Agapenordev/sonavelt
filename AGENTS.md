@@ -136,15 +136,16 @@ Releases are automatic. Bump `version` in `Cargo.toml` (and `Cargo.lock`, which 
 updates), add a `## X.Y.Z` section to `CHANGELOG.md` (plain lines starting `- `, the words users see
 under Notifications; a test fails without it), commit, push to `main`. The *Release* workflow (`.github/workflows/release.yml`) then
 tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros too) and publishes
-`vX.Y.Z` with:
+`vX.Y.Z` once every platform has built, so a failed build never leaves a partial release. The release has:
 
-- `sonavelt-X.Y.Z-x86_64-linux.tar.gz` (binary, README, LICENSE, icon)
-- `sonavelt-x86_64-linux` (the bare binary: the in-app updater downloads exactly this name)
-- `SHA256SUMS`
+- `sonavelt-X.Y.Z-x86_64-linux.tar.gz` (binary, README, LICENSE, icon), `sonavelt-x86_64-linux` (the bare
+  binary: the in-app updater downloads exactly this name), `sonavelt-x86_64.AppImage` and `SHA256SUMS`
 - the version's `CHANGELOG.md` section as the release text, which installed copies show before updating
-- `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from a
-  Windows job that runs after the Linux one and adds them to the same release; it then commits the
-  new version and hash to `bucket/sonavelt.json` so `scoop update` finds it
+- `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from the
+  Windows job
+- `sonavelt-android.apk` and `SHA256SUMS-android`, from the Android job, signed with the release keystore
+  secrets (a dry run builds it with the debug key and gets no secrets)
+- the publish job also commits the new version and hash to `bucket/sonavelt.json` so `scoop update` finds it
 - a pull request to winget with the new version (the `winget` job, once the package is in
   winget-pkgs and the `WINGET_TOKEN` secret is set; it skips itself otherwise)
 
