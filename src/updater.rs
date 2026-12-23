@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 
 const REPO: &str = "Agapenordev/sonavelt";
 /// Longest a download may go without a byte before it fails; a dead connection must not hang the install.
-pub(crate) const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) fn download(url: &str) -> ureq::Request {
+    ureq::AgentBuilder::new().https_only(true).timeout_read(STALL).build().get(url).set("User-Agent", "sonavelt")
+}
 /// No release build is this big; a download that reaches the limit is cut short, not complete.
 const MAX_DOWNLOAD: u64 = 200 << 20;
 /// Release asset holding the build for this system, in the form this copy runs from.
@@ -79,7 +83,7 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Download the release binary and replace `exe` with it. The running process keeps its copy;
 /// the new one takes effect on restart.
 pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
-    let resp = ureq::get(&r.url).set("User-Agent", "sonavelt-updater").timeout_read(STALL).call().map_err(|e| format!("Download failed: {e}"))?;
+    let resp = download(&r.url).call().map_err(|e| format!("Download failed: {e}"))?;
     let expected = resp.header("Content-Length").and_then(|l| l.parse::<u64>().ok());
     let bytes = read_capped(resp.into_reader(), MAX_DOWNLOAD, expected)?;
     // never swap in something that isn't an executable for this system (an error page, a truncated file)

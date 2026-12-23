@@ -160,6 +160,7 @@ fun Root(app: AppState) {
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
             if (app.adding) { BackHandler { app.adding = false }; AddSheet(app) }
             app.syncAsk?.let { SyncAskSheet(app, it.n) }
+            app.syncReplace?.let { BackHandler { app.syncReplace = null }; SyncReplaceSheet(app, it) }
             app.tour?.let { TourOverlay(app, it) }
         }
     }
@@ -448,6 +449,16 @@ private fun SyncAskSheet(app: AppState, n: Int) = Sheet(null) {
     Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Remove", white(26), TEXT) { app.answerSync(remove = true) }
         Pill("Keep them", TEXT, INK) { app.answerSync(remove = false) }
+    }
+}
+
+@Composable
+private fun SyncReplaceSheet(app: AppState, join: () -> Unit) = Sheet({ app.syncReplace = null }) {
+    T("Join another sync group?", 22, TEXT, SemiBold, lines = 2)
+    T("This device leaves its current group and sends its library to the new one. The old group keeps what it has", 14, TEXT2, lines = 4, modifier = Modifier.padding(top = 8.dp))
+    Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Pill("Join", TEXT, INK) { app.syncReplace = null; join() }
+        Pill("Cancel", white(26), TEXT) { app.syncReplace = null }
     }
 }
 

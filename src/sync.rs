@@ -1004,11 +1004,23 @@ fn bump_readds(local: &mut Docs, snap: &Docs, theirs: &Docs) {
     bump(&mut f.hidden, &s.hidden, &t.hidden);
     bump(&mut f.artists, &s.artists, &t.artists);
     bump(&mut f.genres, &s.genres, &t.genres);
-    let empty: Set<TrackEntry> = Set::default();
-    for (pid, l) in local.lists.iter_mut() {
-        let old = snap.lists.get(pid).map_or(&empty, |s| &s.set);
-        let there = theirs.lists.get(pid).map_or(&empty, |t| &t.set);
-        bump(&mut l.set, old, there);
+    bump_lists(&mut local.lists, &snap.lists, &theirs.lists);
+    bump(&mut local.channels, &snap.channels, &theirs.channels);
+    let (v, s, t) = (&mut local.videos, &snap.videos, &theirs.videos);
+    bump(&mut v.later, &s.later, &t.later);
+    bump(&mut v.liked, &s.liked, &t.liked);
+    bump(&mut v.disliked, &s.disliked, &t.disliked);
+    bump(&mut v.hidden, &s.hidden, &t.hidden);
+    bump(&mut v.hidden_channels, &s.hidden_channels, &t.hidden_channels);
+    bump(&mut local.video_index, &snap.video_index, &theirs.video_index);
+    bump_lists(&mut local.video_lists, &snap.video_lists, &theirs.video_lists);
+}
+
+fn bump_lists<E: Entry>(local: &mut Lists<E>, snap: &Lists<E>, theirs: &Lists<E>) {
+    for (pid, l) in local {
+        if let Some(there) = theirs.get(pid) {
+            bump(&mut l.set, snap.get(pid).map_or(&Set::default(), |s| &s.set), &there.set);
+        }
     }
 }
 

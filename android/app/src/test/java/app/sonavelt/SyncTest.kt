@@ -496,6 +496,18 @@ class SyncTest {
         file.parentFile!!.deleteRecursively()
     }
 
+    @Test fun reAddBeatsARemovalFromAClockThatIsAhead() {
+        val clip = Clip("v", "A video")
+        val lib = Library(favorites = mutableListOf(yt("x")), watchLater = mutableListOf(clip))
+        val away = listOf(gone("y:x", now + 1000))
+        val theirs = Docs(favorites = SyncSet(gone = away), videos = VideosDoc(later = SyncSet(gone = listOf(gone("v", now + 1000)))))
+        val st = SyncState(lastFull = now)
+        done(cycle(lib, st, listOf("favorites", "videos").associateWith { theirs.docJson(it, now)!! }, now, false))
+        assertEquals(listOf("y:x"), keys(lib.favorites))
+        assertEquals(listOf("v"), lib.watchLater.map { it.id })
+        assertTrue(st.snapshot.favorites.items.single().at > now + 1000)
+    }
+
     @Test fun syncStateHidesKeyAndKeepsDesktopNames() {
         val st = SyncState(nsec = "nsec1secret", relays = listOf("wss://a.example"), lastSync = 7, lastFull = 8)
         assertFalse("nsec1secret" in st.toString())

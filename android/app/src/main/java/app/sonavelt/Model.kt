@@ -226,6 +226,7 @@ class Library(
         plays.remove(t.key)
         listened.remove(t.key)
         positions.remove(t.key)
+        feedback.skips.remove(t.key)
     }
 
     /** Remember a search, newest first, once each; links aren't searches. False when nothing changed. */
@@ -327,7 +328,11 @@ fun inGenre(t: Track, g: String): Boolean {
 fun byArtist(t: Track, a: String): Boolean {
     if (a.length < 3) return false
     val title = t.title.lowercase()
-    return artistKey(t.artist) == a || title.startsWith("$a ") ||
+    // "Artist - Song", also with others beside the artist ("A ft. B - Song"): "Blue Monday" isn't by "blue"
+    val credit = listOf(" - ", " – ", " — ", ": ").map { title.indexOf(it) }.filter { it >= 0 }.minOrNull()?.let { title.take(it) }.orEmpty()
+    val rest = if (credit.startsWith(a)) credit.drop(a.length) else null
+    val named = rest != null && (rest.isEmpty() || listOf(" ft", " feat", " (", " & ", ", ", " x ", " and ", " with ").any { rest.startsWith(it) })
+    return artistKey(t.artist) == a || named ||
         listOf("- ", ", ", "& ", "ft. ", "feat. ", "x ").any { title.contains("$it$a") }
 }
 

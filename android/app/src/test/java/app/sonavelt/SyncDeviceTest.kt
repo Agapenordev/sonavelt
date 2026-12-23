@@ -71,6 +71,7 @@ class SyncDeviceTest {
         assertEquals("loaded lists are in code point order, as the merge builds them", listOf("a1", "b1"), back.snapshot.lists.keys.toList())
         f.writeText("not json")
         assertNull(SyncState.load(f))
+        assertEquals("kept, not written over", "not json", File(f.parentFile, "sync.unreadable.json").readText())
         assertTrue(SyncState.forget(f).isSuccess)
         assertFalse(f.exists())
         assertTrue("already gone is not an error", SyncState.forget(f).isSuccess)

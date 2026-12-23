@@ -46,6 +46,8 @@ class PortTest {
         lib.feedback.hiddenArtists += artistKey("Billie Eilish")
         assertTrue("song - artist titles", lib.dismissed(yt("lovely - billie eilish ft. khalid (slowed n reverb)", "starclouds")))
         assertFalse("word boundary", byArtist(yt("Samaradise - X", "Other"), "samara"))
+        for (t in listOf("Blue - Lottery", "Blue ft. Elton John - Sorry", "Blue, Elton John – Sorry", "Blue: Sorry", "Elton John ft. Blue - Sorry")) assertTrue(t, byArtist(yt(t, "Other"), "blue"))
+        for (t in listOf("Blue Monday", "Blue Bayou", "Blue Monday - New Order")) assertFalse(t, byArtist(yt(t, "Other"), "blue"))
     }
 
     @Test fun libraryRoundTripsAndToleratesMissingFields() {

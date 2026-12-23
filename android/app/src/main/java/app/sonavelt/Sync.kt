@@ -755,10 +755,15 @@ data class SyncState(
     companion object {
         private val stateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-        /** Null when there is no state file (sync is off) or it can't be read. */
-        fun load(file: File): SyncState? = runCatching { stateJson.decodeFromString<SyncState>(file.readText()) }.getOrNull()?.also { st ->
+        /** Null when there is no state file (sync is off) or it can't be read: that one is moved aside, since it holds this device's only copy of the key. */
+        fun load(file: File): SyncState? = runCatching { stateJson.decodeFromString<SyncState>(file.readText()) }.onFailure { if (file.exists()) setAside(file) }.getOrNull()?.also { st ->
             st.snapshot.lists = byId<ListDoc<TrackEntry>>().apply { putAll(st.snapshot.lists) }
             st.snapshot.videoLists = byId<ListDoc<ClipEntry>>().apply { putAll(st.snapshot.videoLists) }
+        }
+
+        private fun setAside(file: File) {
+            val free = generateSequence(1) { it + 1 }.map { File(file.parentFile, if (it == 1) "sync.unreadable.json" else "sync.unreadable-$it.json") }.first { !it.exists() }
+            file.renameTo(free)
         }
 
         fun save(file: File, text: String): Result<Unit> = runCatching { writeAtomic(file, text) }
@@ -822,6 +827,37 @@ private fun addRelay(relays: MutableList<String>, url: String) {
 /** Whether a sync at `now` sends every doc, not only the ones the relays lack. */
 fun fullDue(st: SyncState, now: Long) = now - st.lastFull > FULL_EVERY
 
+/** Songs this device added since its last sync that another removed at or after the time they were stamped (this clock is
+ *  behind): stamped just after that removal, so the re-add wins as it would with a clock that agrees. */
+private fun <E : Entry<E>> bump(local: SyncSet<E>, snap: SyncSet<E>?, theirs: SyncSet<E>?): SyncSet<E> {
+    if (theirs == null || theirs.gone.isEmpty()) return local
+    val old = snap?.items.orEmpty().mapTo(HashSet()) { it.id }
+    val gone = theirs.gone.associate { it.id to it.at }
+    return local.copy(items = local.items.map { e -> gone[e.id]?.takeIf { e.id !in old && it >= e.at }?.let { e.withAt(satAdd(it, 1)) } ?: e })
+}
+
+private fun <E : Entry<E>> bumpLists(local: Lists<E>, snap: Lists<E>, theirs: Lists<E>): Lists<E> =
+    byId<ListDoc<E>>().apply { for ((id, l) in local) put(id, l.copy(set = bump(l.set, snap[id]?.set, theirs[id]?.set))) }
+
+// the histories keep their own rule: their first-sync times are ranks, not clock readings
+private fun bumpReadds(l: Docs, s: Docs, t: Docs) {
+    l.favorites = bump(l.favorites, s.favorites, t.favorites)
+    l.index = bump(l.index, s.index, t.index)
+    l.feedback = FeedbackDoc(
+        bump(l.feedback.unliked, s.feedback.unliked, t.feedback.unliked), bump(l.feedback.hidden, s.feedback.hidden, t.feedback.hidden),
+        bump(l.feedback.artists, s.feedback.artists, t.feedback.artists), bump(l.feedback.genres, s.feedback.genres, t.feedback.genres),
+    )
+    l.lists = bumpLists(l.lists, s.lists, t.lists)
+    l.channels = bump(l.channels, s.channels, t.channels)
+    l.videos = VideosDoc(
+        bump(l.videos.later, s.videos.later, t.videos.later), bump(l.videos.liked, s.videos.liked, t.videos.liked),
+        bump(l.videos.disliked, s.videos.disliked, t.videos.disliked), bump(l.videos.hidden, s.videos.hidden, t.videos.hidden),
+        bump(l.videos.hiddenChannels, s.videos.hiddenChannels, t.videos.hiddenChannels),
+    )
+    l.videoIndex = bump(l.videoIndex, s.videoIndex, t.videoIndex)
+    l.videoLists = bumpLists(l.videoLists, s.videoLists, t.videoLists)
+}
+
 /** The library's changes since the last sync, merged with `remote` (json by doc name) against the current library, so
  *  an edit made during the fetch survives. On `Done` the library and snapshot hold the merge, and `publish` names the
  *  docs the relays don't have as merged. A remote doc this build can't read is left out of both, so a newer
@@ -843,6 +879,7 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     if (videoListsHeld) theirs.videoLists = emptyMap()
     val ids = lib.playlistIds
     val local = diff(view(lib, st.snapshot), st.snapshot, now)
+    bumpReadds(local, st.snapshot, theirs)
     // a device that joins takes the profile that is already there; its own only fills what that one lacks
     fun joining(was: Stamped, mine: Stamped, there: Stamped) = if (was.at == 0L && there.value.isNotEmpty()) Stamped() else mine
     val was = st.snapshot.profile

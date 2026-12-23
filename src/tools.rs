@@ -118,9 +118,7 @@ impl Drop for Leftover {
 pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
     let (url, sums, pack) = source(name).ok_or(format!("No download of {name} for this computer"))?;
     let file = url.rsplit('/').next().unwrap_or(url);
-    let get = |u: &str| {
-        ureq::get(u).set("User-Agent", "sonavelt").timeout_read(crate::updater::STALL).call().map_err(|e| format!("Couldn't download {name}: {e}"))
-    };
+    let get = |u: &str| crate::updater::download(u).call().map_err(|e| format!("Couldn't download {name}: {e}"));
     let list = get(sums)?.into_string().map_err(|e| e.to_string())?;
     let want = expected_hash(&list, file).ok_or(format!("No checksum published for {file}"))?;
 
@@ -205,7 +203,9 @@ fn runs_within(program: &Path, args: &[&str], limit: Duration) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let Ok(mut child) = cmd.spawn() else { return false; };
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -254,7 +254,7 @@ fn refresh_ytdlp_now() -> Result<bool, String> {
         return Ok(false);
     }
     let (url, sums, _) = source("yt-dlp").ok_or("No download of yt-dlp for this computer")?;
-    let resp = ureq::get(sums).set("User-Agent", "sonavelt").timeout_read(crate::updater::STALL).call().map_err(|e| e.to_string())?;
+    let resp = crate::updater::download(sums).call().map_err(|e| e.to_string())?;
     let list = resp.into_string().map_err(|e| e.to_string())?;
     let newest = expected_hash(&list, url.rsplit('/').next().unwrap_or(url)).ok_or("No checksum published for yt-dlp")?;
     // a copy that won't start is replaced even when its hash is the newest one, which the hash alone can't show

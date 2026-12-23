@@ -932,10 +932,12 @@ pub fn by_artist(t: &Track, a: &str) -> bool {
         return false;
     }
     let title = t.title.to_lowercase();
-    // "Artist - Song", "Song - Artist" (common on lyric channels), and features
-    artist_key(&t.artist) == a
-        || title.starts_with(&format!("{a} - "))
-        || ["- ", ", ", "& ", "ft. ", "feat. ", "x "].iter().any(|p| title.contains(&format!("{p}{a}")))
+    // "Artist - Song", also with others beside the artist ("A ft. B - Song"), "Song - Artist" (common on lyric channels), and features
+    let credit = [" - ", " – ", " — ", ": "].iter().filter_map(|d| title.find(d)).min().map_or("", |i| &title[..i]);
+    let named = credit
+        .strip_prefix(a)
+        .is_some_and(|rest| rest.is_empty() || [" ft", " feat", " (", " & ", ", ", " x ", " and ", " with "].iter().any(|p| rest.starts_with(p)));
+    artist_key(&t.artist) == a || named || ["- ", ", ", "& ", "ft. ", "feat. ", "x "].iter().any(|p| title.contains(&format!("{p}{a}")))
 }
 
 /// Shuffle off: the songs still to play go back into the order they had before shuffle. Songs
@@ -1329,14 +1331,7 @@ mod tests {
     #[test]
     fn forgetting_a_song_clears_its_skips() {
         let mut lib = Library::default();
-        let t = Track {
-            title: "Song".into(),
-            artist: "Artist".into(),
-            source: Source::YouTube("dQw4w9WgXcQ".into()),
-            duration: None,
-            art: None,
-            album: None,
-        };
+        let t = Track { title: "Song".into(), artist: "Artist".into(), source: Source::YouTube("dQw4w9WgXcQ".into()), duration: None, art: None, album: None };
         lib.recent.push(t.clone());
         lib.feedback.skips.insert(t.key(), 2);
         // forget() saves to the real library file, so the part that changes memory is tested on its own
@@ -1347,14 +1342,7 @@ mod tests {
 
     #[test]
     fn unshuffle_keeps_edits_and_puts_the_rest_back_in_order() {
-        let track = |t: &str| Track {
-            title: t.into(),
-            artist: String::new(),
-            source: Source::YouTube(t.into()),
-            duration: None,
-            art: None,
-            album: None,
-        };
+        let track = |t: &str| Track { title: t.into(), artist: String::new(), source: Source::YouTube(t.into()), duration: None, art: None, album: None };
         let titles = |v: Vec<Track>| v.into_iter().map(|t| t.title).collect::<Vec<_>>();
         let order: Vec<Track> = ["A", "B", "C", "D", "E"].map(track).to_vec();
         // B is playing; X was queued next, C was taken out, the rest is still shuffled
@@ -1404,6 +1392,10 @@ mod tests {
         assert!(!by_artist(&song("Blue Bayou", "Roy Orbison"), "blue"));
         assert!(by_artist(&song("Blue - Lottery", "Other"), "blue"), "artist in front of a dash");
         assert!(by_artist(&song("Lottery", "Blue"), "blue"), "artist field");
+        for t in ["Blue ft. Elton John - Sorry", "Blue & Elton John - Sorry", "Blue, Elton John – Sorry", "Blue: Sorry", "Elton John ft. Blue - Sorry"] {
+            assert!(by_artist(&song(t, "Other"), "blue"), "{t}");
+        }
+        assert!(!by_artist(&song("Blue Monday - New Order", "Other"), "blue"));
     }
 
     #[test]

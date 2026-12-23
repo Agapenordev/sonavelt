@@ -317,6 +317,7 @@ class AppState(val ctx: Context) {
     var update by mutableStateOf<Update>(Update.Idle)
 
     private val syncFile = File(ctx.filesDir, "sync.json")
+    private val hadSync = syncFile.exists()
     /** Sync's key, relays and last agreed state; null while sync is off. */
     var sync by mutableStateOf(SyncState.load(syncFile))
         private set
@@ -325,6 +326,8 @@ class AppState(val ctx: Context) {
     /** Many songs would go from every device: syncs wait until you answer. */
     var syncAsk by mutableStateOf<SyncAsk?>(null)
         private set
+    /** Joins the group of a link that would replace this device's key, once you say yes. */
+    var syncReplace by mutableStateOf<(() -> Unit)?>(null)
     private val syncClock = SyncClock()
     /** The library's sync fingerprint, and the `rev` and uptime it was taken at. */
     private var syncPrint = if (sync != null) fingerprint(raw) else 0L
@@ -385,6 +388,7 @@ class AppState(val ctx: Context) {
         // a new library starts with the tour, once the first page is up
         if (raw.tourPending) main.launch { delay(900); tour = 0 }
         if (raw.loadFailed || (firstRun && sync != null)) setAside()
+        if (hadSync && sync == null) toast("Couldn't read the sync key, so sync is off. Join again from your other device")
         checkUpdate(quiet = true)
     }
 
@@ -1374,13 +1378,13 @@ class AppState(val ctx: Context) {
             if (sync !== st) return@task
             val remote = fetched.getOrElse { syncStatus = syncStatus.copy(error = why(it)); return@task }
             syncStatus = syncStatus.copy(answered = remote.answered.size)
-            if (remote.answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, false)
+            if (remote.answered.isEmpty()) syncStatus = syncStatus.copy(error = "Waiting for a connection") else syncRun(st, remote, null)
         }
     }
 
     /** Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
      *  answered: one that didn't may hold a doc from a newer Sonavelt. */
-    private suspend fun syncRun(st: SyncState, remote: Nostr.Fetched, confirmed: Boolean) {
+    private suspend fun syncRun(st: SyncState, remote: Nostr.Fetched, agreed: Int?) {
         if (raw.loadFailed) return
         val now = unixNow()
         val full = fullDue(st, now)
@@ -1389,7 +1393,10 @@ class AppState(val ctx: Context) {
         val picture = raw.profile.picture
         val taste = SyncTaste(raw)
         val channels = raw.channels.map { it.id }
-        val publish = when (val c = cycle(raw, next, remote.docs, now, confirmed)) {
+        // a Confirm changes nothing, so the removals are counted afresh here; an answer covers only that same count
+        var outcome = cycle(raw, next, remote.docs, now, false)
+        if (outcome is Cycle.Confirm && outcome.n == agreed) outcome = cycle(raw, next, remote.docs, now, true)
+        val publish = when (val c = outcome) {
             is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, c.n); return }
             is Cycle.Done -> c.publish
         }
@@ -1449,7 +1456,7 @@ class AppState(val ctx: Context) {
             keepRemoved(raw, st.snapshot, unixNow())
             changed()
         }
-        task("sync") { syncRun(st, ask.remote, remove) }
+        task("sync") { syncRun(st, ask.remote, ask.n.takeIf { remove }) }
     }
 
     /** Turns sync on with this key and these relays, from nothing on this device, and syncs right away. Null when it
@@ -1473,12 +1480,17 @@ class AppState(val ctx: Context) {
     }
 
     /** Joins with a pasted or scanned link; what went wrong goes to `note`, null when it worked. */
-    fun joinSync(text: String, note: (String?) -> Unit) {
+    fun joinSync(text: String, replace: Boolean = false, note: (String?) -> Unit) {
         if ("sync-key" in busy) return
         task("sync-key") {
             // checking the key is elliptic-curve math
             val (nsec, relays) = withContext(Dispatchers.IO) { parsePair(text) } ?: return@task note(NOT_A_SYNC_LINK)
             if (sync?.nsec == nsec) return@task note("This device already syncs with that link")
+            // switching groups is a choice to confirm
+            if (sync != null && !replace) {
+                syncReplace = { joinSync(text, replace = true, note) }
+                return@task
+            }
             val error = syncBegin(nsec, relays)
             if (error == null) toast("Joined your other device")
             note(error)
