@@ -608,7 +608,7 @@ impl Stream {
 }
 
 pub const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-static PLAYER: std::sync::LazyLock<ureq::Agent> =
+pub static PLAYER: std::sync::LazyLock<ureq::Agent> =
     std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).resolver(resolve).build());
 
 /// Remembers addresses: where a DNS server is down each lookup takes many seconds, longer than a request may.
@@ -651,19 +651,76 @@ fn player_urls(data: &Value, id: &str) -> Vec<String> {
         return vec![];
     }
     let Some(formats) = data["streamingData"]["adaptiveFormats"].as_array() else { return vec![] };
-    // Opus and AAC have seek indexes. Only pass direct HTTPS media links to ffmpeg.
+    // Opus and AAC have seek indexes.
     [251, 140]
         .into_iter()
         .filter_map(|itag| {
             let f = formats.iter().find(|f| f["itag"] == itag && f["audioTrack"]["audioIsDefault"] != false)?;
-            let url = f["url"].as_str()?;
-            let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
-            (host.ends_with(".googlevideo.com")
-                && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                && !url.contains(char::is_whitespace))
-            .then(|| url.to_owned())
+            media_url(f)
         })
         .collect()
+}
+
+/// Only direct HTTPS links to YouTube's media servers go to ffmpeg.
+fn media_url(format: &Value) -> Option<String> {
+    let url = format["url"].as_str()?;
+    let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
+    (host.ends_with(".googlevideo.com") && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) && !url.contains(char::is_whitespace))
+        .then(|| url.to_owned())
+}
+
+/// A picture without sound, as YouTube serves it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFormat {
+    pub url: String,
+    pub width: usize,
+    pub height: usize,
+    pub fps: u32,
+    vp9: bool,
+}
+
+impl VideoFormat {
+    /// What YouTube calls 720p: the short side, so an upright video counts the same.
+    fn quality(&self) -> usize {
+        self.width.min(self.height)
+    }
+}
+
+/// The pictures YouTube has of a video. Empty when it refuses or can't be reached.
+pub fn video_formats(id: &str) -> Vec<VideoFormat> {
+    player_answer(id).map(|a| parse_video_formats(&a, id)).unwrap_or_default()
+}
+
+fn parse_video_formats(data: &Value, id: &str) -> Vec<VideoFormat> {
+    if data["playabilityStatus"]["status"] != "OK" || data["videoDetails"]["videoId"] != id {
+        return vec![];
+    }
+    let formats = data["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    formats
+        .iter()
+        .filter_map(|f| {
+            let mime = f["mimeType"].as_str()?;
+            // not VP9 profile 2, which is HDR
+            let vp9 = mime.contains("\"vp9\"") || mime.contains("\"vp09.00");
+            if !mime.starts_with("video/") || !(vp9 || mime.contains("\"avc1")) {
+                return None;
+            }
+            let side = |k: &str| f[k].as_u64().filter(|n| (16..=8192).contains(n)).map(|n| n as usize);
+            let fps = f["fps"].as_u64().unwrap_or(30).clamp(1, 60) as u32;
+            Some(VideoFormat { url: media_url(f)?, width: side("width")?, height: side("height")?, fps, vp9 })
+        })
+        .collect()
+}
+
+/// Best first for a picture shown `height` pixels tall: the largest that isn't larger, VP9 before H.264
+/// (smaller, so a jump shows sooner, and in every ffmpeg).
+pub fn video_choices(formats: &[VideoFormat], height: u32) -> Vec<&VideoFormat> {
+    let mut fit: Vec<_> = formats.iter().filter(|f| f.quality() <= height as usize).collect();
+    if fit.is_empty() {
+        fit.extend(formats.iter().min_by_key(|f| f.quality()));
+    }
+    fit.sort_by_key(|f| std::cmp::Reverse((f.quality(), f.vp9)));
+    fit
 }
 
 fn player(id: &str) -> Option<Vec<String>> {
@@ -1613,6 +1670,26 @@ mod tests {
             {"itag":140,"url":"file:///local"}
         ]);
         assert!(player_urls(&data, "song").is_empty());
+    }
+
+    #[test]
+    fn video_is_the_largest_that_fits_and_vp9_first() {
+        let f = |mime: &str, w: u32, h: u32, name: &str| serde_json::json!({"mimeType":mime,"width":w,"height":h,"fps":25,"url":format!("https://cdn.googlevideo.com/{name}")});
+        let (vp9, avc) = ("video/webm; codecs=\"vp9\"", "video/mp4; codecs=\"avc1.4d401f\"");
+        let data = serde_json::json!({
+            "playabilityStatus": {"status":"OK"}, "videoDetails":{"videoId":"song"},
+            "streamingData":{"adaptiveFormats":[
+                f(avc, 1920, 1080, "avc1080"), f(vp9, 1920, 1080, "vp1080"), f(avc, 1280, 720, "avc720"), f(vp9, 1280, 720, "vp720"),
+                f("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", 1280, 720, "hdr"), f("video/mp4; codecs=\"av01.0.05M.08\"", 1280, 720, "av1"),
+                f("audio/webm; codecs=\"opus\"", 0, 0, "sound"),
+            ]}
+        });
+        let formats = parse_video_formats(&data, "song");
+        let names = |h| video_choices(&formats, h).iter().map(|f| f.url.rsplit('/').next().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(720), ["vp720", "avc720"]);
+        assert_eq!(names(2000), ["vp1080", "avc1080", "vp720", "avc720"]);
+        assert_eq!(names(240).len(), 1, "the smallest there is");
+        assert!(parse_video_formats(&data, "other").is_empty());
     }
 
     #[test]

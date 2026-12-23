@@ -59,6 +59,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -80,7 +82,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-fun fmtTime(s: Double): String { val t = s.coerceAtLeast(0.0).toLong(); return "%d:%02d".format(t / 60, t % 60) }
+fun fmtTime(s: Double): String { val t = s.coerceAtLeast(0.0).toLong(); return if (t >= 3600) "%d:%02d:%02d".format(t / 3600, t / 60 % 60, t % 60) else "%d:%02d".format(t / 60, t % 60) }
 
 @Composable
 fun T(s: String, size: Int, color: Color = TEXT, font: FontFamily = Sans, lines: Int = 1, modifier: Modifier = Modifier) =
@@ -294,7 +296,7 @@ fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, size: Int = A
         art == null && load.failed -> FallbackCover(t.key, t.title, radius, modifier)
         art == null -> Box(modifier.clip(shape).background(white(10)))
         // a tiny favicon stretched looks smeared: center it on a tile of its own color
-        art.small -> Box(modifier.clip(shape).background(art.grid[5].copy(alpha = 0.6f).compositeOver(INK)).graphicsLayer { alpha = fade.value }, contentAlignment = Alignment.Center) {
+        art.small && !circle -> Box(modifier.clip(shape).background(art.grid[5].copy(alpha = 0.6f).compositeOver(INK)).graphicsLayer { alpha = fade.value }, contentAlignment = Alignment.Center) {
             Image(art.img, null, Modifier.fillMaxSize(0.42f).clip(RoundedCornerShape((radius * 0.6f).dp)), contentScale = ContentScale.Fit, filterQuality = FilterQuality.Medium)
         }
         else -> Box(modifier.clip(shape).background(white(10))) {
@@ -303,11 +305,12 @@ fun ArtImage(t: Track, radius: Int, modifier: Modifier = Modifier, size: Int = A
     }
 }
 
-/** Your picture, notifications and Settings, at the top right of each tab's page. */
+/** Your picture, notifications (in YouTube mode, search) and Settings, at the top right of each tab's page. */
 @Composable
 fun TopButtons(app: AppState) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(Modifier.mark(app, "bell")) {
+        if (app.onVideos) IconBtn(Ic.MAGNIFYING_GLASS, TEXT) { app.go(View.VideoSearch) }
+        else Box(Modifier.mark(app, "bell")) {
             IconBtn(Ic.BELL) { app.openNotices() }
             if (app.unread) Box(Modifier.align(Alignment.TopEnd).padding(top = 9.dp, end = 9.dp).size(8.dp).clip(CircleShape).background(app.accent))
         }
@@ -330,12 +333,38 @@ fun Avatar(app: AppState, size: Dp, onClick: () -> Unit) {
     }
 }
 
-/** A page title with the top buttons beside it, for each tab's own page. */
+/** A page title under the top row, for each tab's own page. */
 @Composable
-fun TabHeader(app: AppState, title: String, meta: String? = null) {
-    Row(verticalAlignment = Alignment.Top) {
-        Box(Modifier.weight(1f)) { Header(title, meta) }
-        TopButtons(app)
+fun TabHeader(app: AppState, title: String, meta: String? = null) = Column {
+    TopRow(app)
+    Header(title, meta)
+}
+
+/** The name with the button between Music and YouTube, and the top buttons across from it. */
+@Composable
+fun TopRow(app: AppState) = Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    LogoMark(Modifier.size(28.dp))
+    T("Sonavelt", 19, TEXT, SemiBold, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
+    ModeButton(app)
+    Spacer(Modifier.weight(1f))
+    TopButtons(app)
+}
+
+/** Shows the side you're on; pressed, it goes to the other and its icon turns into that one's. */
+@Composable
+private fun ModeButton(app: AppState) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    // the page around it is a new one after the switch, so the change is picked up from when that was
+    val t = remember { Animatable(if (System.nanoTime() - app.swapped < 300_000_000) 0f else 1f) }
+    LaunchedEffect(Unit) { t.animateTo(1f, tween(280)) }
+    val music = app.onVideos != t.value > 0.5f
+    Box(
+        Modifier.mark(app, "sides").size(40.dp, 36.dp).clip(RoundedCornerShape(10.dp)).background(white((18 + 14 * h).toInt())).tap(src) { app.side(!app.onVideos) }
+            .semantics { contentDescription = if (app.onVideos) "Switch to Music" else "Switch to YouTube" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.graphicsLayer { val k = kotlin.math.abs(2 * t.value - 1); scaleX = k; scaleY = k }) { FillIcon(if (music) Ic.MUSIC_NOTES else Ic.YOUTUBE_LOGO, 20, if (music) TEXT else VIDEO_RED) }
     }
 }
 

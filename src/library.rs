@@ -481,6 +481,10 @@ pub struct Library {
     pub positions: HashMap<String, f64>,
     /// What you searched for lately, newest first.
     pub searches: Vec<String>,
+    /// The YouTube side's own, newest first
+    pub video_searches: Vec<String>,
+    /// Videos you watched, newest first
+    pub watched: Vec<crate::youtube::Clip>,
     /// Queue preserved across restarts, with `qpos` pointing at the current entry.
     pub queue: Vec<Track>,
     pub qpos: usize,
@@ -563,6 +567,8 @@ impl Default for Library {
             tour_pending: false,
             seen_version: String::new(),
             searches: vec![],
+            video_searches: vec![],
+            watched: vec![],
             queue: vec![],
             qpos: 0,
             covers: BTreeMap::new(),
@@ -831,7 +837,7 @@ impl Library {
 }
 
 /// Keep distinct searches newest first, excluding pasted links.
-fn remember_search(list: &mut Vec<String>, q: &str) -> bool {
+pub fn remember_search(list: &mut Vec<String>, q: &str) -> bool {
     let q = q.trim();
     if q.is_empty() || q.starts_with("http") || list.first().is_some_and(|first| first == q) {
         return false;

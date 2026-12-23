@@ -107,6 +107,7 @@ Some matches may be different versions or missing.
 | Toggle lyrics | <kbd>L</kbd> |
 | Toggle the queue | <kbd>Q</kbd> |
 | Navigate back or forward | <kbd>Alt</kbd> + <kbd>←</kbd> or <kbd>→</kbd> |
+| Full screen while watching a video | <kbd>F11</kbd>, <kbd>Esc</kbd> to leave |
 | Show all shortcuts | <kbd>?</kbd> |
 
 </details>

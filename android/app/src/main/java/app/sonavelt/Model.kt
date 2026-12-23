@@ -95,6 +95,10 @@ class Library(
     val positions: MutableMap<String, Double> = mutableMapOf(),
     /** Your last searches, newest first. */
     val searches: MutableList<String> = mutableListOf(),
+    /** The same on the YouTube side. */
+    val videoSearches: MutableList<String> = mutableListOf(),
+    /** Videos you watched, newest first. */
+    val watched: MutableList<Clip> = mutableListOf(),
     /** Set for a new library; the first-run tour clears it. */
     var tourPending: Boolean = false,
     /** The version whose "What's new" was opened; a newer build shows its notes as unread. */
@@ -180,11 +184,11 @@ class Library(
     }
 
     /** Remember a search, newest first, once each; links aren't searches. False when nothing changed. */
-    fun searched(q: String): Boolean {
+    fun searched(q: String, kept: MutableList<String> = searches): Boolean {
         if (q.startsWith("http")) return false
-        searches.removeAll { it.equals(q, ignoreCase = true) }
-        searches.add(0, q)
-        while (searches.size > 8) searches.removeAt(searches.lastIndex)
+        kept.removeAll { it.equals(q, ignoreCase = true) }
+        kept.add(0, q)
+        while (kept.size > 8) kept.removeAt(kept.lastIndex)
         return true
     }
 

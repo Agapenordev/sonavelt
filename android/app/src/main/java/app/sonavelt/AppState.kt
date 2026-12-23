@@ -68,10 +68,23 @@ sealed interface View {
     data class Artist(val name: String) : View
     data class Album(val name: String) : View
     data class SettingsCat(val cat: Category) : View
+    /** YouTube mode: its home page, search, history, and a video. */
+    data object Videos : View
+    data object VideoSearch : View
+    data object Watched : View
+    data class Watch(val clip: Clip) : View
+
+    /** On the YouTube side (true) or the music side; Settings belongs to both. */
+    val videos: Boolean? get() = when (this) {
+        Settings, is SettingsCat -> null
+        Videos, VideoSearch, Watched, is Watch -> true
+        else -> false
+    }
 }
 
 /** The bottom tabs, in the order they sit: a page slides in from the side its tab is on. */
 val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Library)
+val VIDEO_TABS = listOf(View.Videos, View.Watched)
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
@@ -189,6 +202,14 @@ class AppState(val ctx: Context) {
 
     val stack = mutableStateListOf<View>(View.Home)
     val view get() = stack.last()
+    /** The YouTube side is on screen. The other side's pages wait in `aside`. */
+    val onVideos get() = stack.first().videos == true
+    /** When the sides were last switched, for the button to change its icon. */
+    var swapped = 0L; private set
+    private var aside = listOf<View>(View.Videos)
+    val tube = Tube(this)
+    /** What the notification and headset buttons act on: the music or the video, whichever was started last. */
+    val leading: Player get() = tube.player?.takeIf { tube.lead } ?: player
     var viewSince by mutableStateOf(System.nanoTime())
     /** Which side the page came in from: 1 from the right, -1 from the left. */
     var pageDir by mutableIntStateOf(0)
@@ -292,6 +313,8 @@ class AppState(val ctx: Context) {
     private var sessionHeard = 0.0
     private var sessionCounted = false
     private val warming = HashSet<String>()
+    /** Two lookups at a time: YouTube refuses most of a flood. */
+    private val warmers = Dispatchers.IO.limitedParallelism(2)
     /** Parts of YouTube videos without music, by video id. */
     private val offtopic = HashMap<String, List<Pair<Double, Double>>>()
 
@@ -361,16 +384,53 @@ class AppState(val ctx: Context) {
 
     fun go(v: View) {
         if (view == v) return
+        if (v.videos == !onVideos) { swap(); if (view == v) return entered() }
         stack.add(v)
         pageDir = 1
         entered()
     }
 
+    /** Between Music and YouTube: each side is as you left it. */
+    fun side(videos: Boolean) { if (videos != onVideos) { swap(); entered() } }
+
+    private fun swap() {
+        val there = aside
+        aside = stack.toList()
+        stack.clear(); stack.addAll(there)
+        pageDir = 0
+        swapped = System.nanoTime()
+    }
+
+    /** Another page in place of this one. */
+    fun replace(v: View) {
+        if (view == v) return
+        stack[stack.lastIndex] = v
+        pageDir = 1
+        entered()
+    }
+
+    /** The video was closed: its page goes, or coming back to it would start it again. */
+    fun leaveVideo() {
+        aside = aside.filter { it !is View.Watch }
+        if (stack.removeAll { it is View.Watch }) entered()
+    }
+
+    /** Started last, and so the one you hear: the other one pauses. */
+    fun lead(video: Boolean) {
+        if (video) player.pause() else tube.pause()
+        tube.lead = video
+        PlaybackService.follow(leading)
+    }
+
     /** A bottom tab: its page on its own, like the desktop sidebar. */
     fun tab(v: View) {
+        side(videos = v.videos == true)
+        // Home again from Home: back to the top, with new picks
+        if (v == View.Videos && view == v) { tube.topic = null; tube.refresh() }
         if (v == View.Home && !home.newerThan(60)) refreshHome() // the current picks stay up while new ones are found
         if (stack.size == 1 && view == v) return
-        pageDir = (TABS.indexOf(v) - TABS.indexOf(stack.first())).coerceIn(-1, 1).takeIf { it != 0 } ?: -1
+        val tabs = if (onVideos) VIDEO_TABS else TABS
+        pageDir = (tabs.indexOf(v) - tabs.indexOf(stack.first())).coerceIn(-1, 1).takeIf { it != 0 } ?: -1
         stack.clear(); stack.add(v)
         entered()
     }
@@ -389,7 +449,10 @@ class AppState(val ctx: Context) {
         navs++
         firstOpen = opened.add(view::class.simpleName.orEmpty())
         filter = ""
+        showPicture()
         when (val v = view) {
+            is View.Watch -> tube.play(v.clip)
+            View.Videos -> tube.freshFeed()
             View.Discover -> discover(discoverTab)
             is View.Artist -> {
                 findArtistPhotos(listOf(v.name))
@@ -539,12 +602,12 @@ class AppState(val ctx: Context) {
 
     fun toast(s: String) { toast = s to System.nanoTime() }
 
-    private fun task(tag: String, work: suspend () -> Unit) {
+    fun task(tag: String, work: suspend () -> Unit) {
         busy[tag] = Unit
         main.launch { try { work() } finally { busy.remove(tag) } }
     }
 
-    private suspend fun <T> io(f: () -> T): Result<T> = withContext(Dispatchers.IO) { runCatching(f) }
+    suspend fun <T> io(f: () -> T): Result<T> = withContext(Dispatchers.IO) { runCatching(f) }
 
     // ---------- sources ----------
 
@@ -573,6 +636,19 @@ class AppState(val ctx: Context) {
 
     fun clearSearches() { raw.searches.clear(); changed() }
     fun forgetSearch(q: String) { raw.searches.remove(q); changed() }
+    fun searchedVideos(q: String) { if (!private && raw.searched(q, raw.videoSearches)) changed() }
+    /** One of the video searches, or all of them. */
+    fun forgetVideoSearches(q: String?) { if (q == null) raw.videoSearches.clear() else raw.videoSearches.remove(q); changed() }
+
+    fun watchedVideo(c: Clip) {
+        if (private) return
+        raw.watched.removeAll { it.id == c.id }
+        raw.watched.add(0, c)
+        while (raw.watched.size > 200) raw.watched.removeAt(raw.watched.lastIndex)
+        changed()
+    }
+    /** One of the videos you watched, or all of them. */
+    fun forgetWatched(id: String?) { if (id == null) raw.watched.clear() else raw.watched.removeAll { it.id == id }; changed() }
 
     /** A Spotify or YouTube playlist link, saved as a playlist of the same songs. */
     fun importLink(url: String) {
@@ -699,12 +775,11 @@ class AppState(val ctx: Context) {
 
     /** Look up the audio addresses of YouTube songs likely to play next, so they start at once. */
     fun warmUp(tracks: List<Track>, heads: Int = 3) {
-        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(6)
-        // a few lookups at a time is plenty, and keeps YouTube from seeing a flood
-        if (ids.isEmpty() || warming.size >= 12) return
+        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(3)
+        if (ids.isEmpty() || warming.size >= 6 || YouTube.refusedLately) return
         warming += ids
-        main.launch(Dispatchers.IO) {
-            // every address, and the first seconds of the likeliest: enough to start on, without spending much data
+        main.launch(warmers) {
+            // the addresses, and the first seconds of the likeliest: enough to start on, without spending much data
             ids.mapIndexed { i, id -> async { runCatching { YouTube.audioUrl(id) }.onSuccess { if (i < heads) playback.precache(id) } } }.awaitAll()
             withContext(Dispatchers.Main) { warming -= ids.toSet() }
         }
@@ -1043,12 +1118,16 @@ class AppState(val ctx: Context) {
     /** The app came to the foreground: sync, unless one started less than a minute ago. */
     fun opened() {
         open = true
+        showPicture()
         if (sync != null) syncClock.opened(SystemClock.elapsedRealtime())
     }
+
+    private fun showPicture() = tube.picture(open && view is View.Watch)
 
     /** Off screen: the 5-minute poll stops; a sync for a change just made still goes out. */
     fun closed() {
         open = false
+        showPicture()
         syncClock.closed()
     }
 
@@ -1337,6 +1416,8 @@ class AppState(val ctx: Context) {
         }
 
         override fun onTimelineChanged(timeline: Timeline, reason: Int) = syncQueue()
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (playWhenReady) lead(video = false) }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playing = isPlaying

@@ -16,6 +16,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
@@ -230,12 +231,17 @@ private class Covers(private val other: BitmapLoader) : BitmapLoader by other {
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
-    private var session: MediaSession? = null
+    companion object {
+        private var session: MediaSession? = null
+
+        /** The notification and the lock screen show this player from now on. */
+        fun follow(p: Player) { session?.let { if (it.player !== p) it.player = p } }
+    }
 
     override fun onCreate() {
         super.onCreate()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        session = MediaSession.Builder(this, SonaveltApp.state.playback.player).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(Covers(DataSourceBitmapLoader.Builder(this).build()))).build()
+        session = MediaSession.Builder(this, SonaveltApp.state.leading).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(Covers(DataSourceBitmapLoader.Builder(this).build()))).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

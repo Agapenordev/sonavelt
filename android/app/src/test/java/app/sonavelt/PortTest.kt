@@ -444,4 +444,74 @@ class PortTest {
         )
         assertEquals(listOf("Artist - One", "Artist - Two", "Artist - Three", "Other - Five"), followUps(mix, lib, listOf(t("Artist - Playing"))).map { it.title })
     }
+
+    @Test fun videoIsTheLargestThatFitsAndVp9First() {
+        fun f(mime: String, w: Int, h: Int, name: String) = """{"mimeType":"$mime","width":$w,"height":$h,"url":"$name"}"""
+        val (vp9, avc) = """video/webm; codecs=\"vp9\"""" to """video/mp4; codecs=\"avc1.4d401f\""""
+        val answer = JSONObject("""{"streamingData":{"adaptiveFormats":[${listOf(
+            f(avc, 1920, 1080, "avc1080"), f(avc, 1280, 720, "avc720"), f(vp9, 720, 1280, "upright720"),
+            f("""video/webm; codecs=\"vp09.02.51\"""", 1280, 720, "hdr"), f("""audio/webm; codecs=\"opus\"""", 0, 0, "sound"),
+        ).joinToString()}]}}""")
+        assertEquals(listOf("upright720", "avc720"), bestVideo(answer, 720))
+        assertEquals("the smallest there is", 1, bestVideo(answer, 144).size)
+    }
+
+    @Test fun linksToVideosAreRecognized() {
+        for (l in listOf("https://www.youtube.com/watch?v=abcdefghi_1&t=10", "https://youtu.be/abcdefghi_1?si=x", " https://m.youtube.com/watch?list=PL1&v=abcdefghi_1 ", "https://youtube.com/shorts/abcdefghi_1"))
+            assertEquals(l, "abcdefghi_1", videoId(l))
+        for (l in listOf("abcdefghi_1", "https://example.com/watch?v=abcdefghi_1", "https://www.youtube.com/@channel", "https://youtu.be/short")) assertNull(l, videoId(l))
+    }
+
+    @Test fun aLengthIsReadAndLiveHasNone() {
+        assertEquals(440.0, seconds("7:20")!!, 0.0)
+        assertEquals(3723.0, seconds("1:02:03")!!, 0.0)
+        assertNull(seconds("LIVE"))
+        assertNull(seconds(""))
+        assertEquals(listOf("7:20", "1:02:03"), listOf(fmtTime(440.0), fmtTime(3723.0)))
+    }
+
+    @Test fun searchResultsBecomeClipsOnceAndWithoutLiveOnes() {
+        fun video(id: String, length: String) = """{"videoRenderer":{"videoId":"$id","title":{"runs":[{"text":"A "},{"text":"title"}]},"lengthText":{"simpleText":"$length"},
+            "ownerText":{"runs":[{"text":"Someone","navigationEndpoint":{"browseEndpoint":{"browseId":"UCx"}}}]},"shortViewCountText":{"simpleText":"1.2M views"},"publishedTimeText":{"simpleText":"3 years ago"}}}"""
+        val more = """{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next"}}}}"""
+        val r = found(JSONObject("""{"a":[${video("aaaaaaaaaaa", "1:00")},${video("bbbbbbbbbbb", "")},${video("aaaaaaaaaaa", "1:00")},$more]}"""))
+        assertEquals(listOf(Clip("aaaaaaaaaaa", "A title", "Someone", "UCx", null, "1.2M views", "3 years ago", 60.0)), r.clips)
+        assertEquals("next", r.more)
+    }
+
+    @Test fun aRelatedVideoIsReadFromItsLabels() {
+        val c = fromLockup(JSONObject("""{"contentId":"aaaaaaaaaaa","contentType":"LOCKUP_CONTENT_TYPE_VIDEO","contentImage":{"x":[{"thumbnailBadgeViewModel":{"text":"5:01"}}]},
+            "metadata":{"lockupMetadataViewModel":{"title":{"content":"Title"},"metadata":{"rows":[{"metadataParts":[{"text":{"content":"Someone"}}]},{"metadataParts":[
+            {"text":{"content":"3.7M"},"accessibilityLabel":"3.7 million views"},{"text":{"content":"4y ago"},"accessibilityLabel":"4 years ago"}]}]}}}}"""))
+        assertEquals(Clip("aaaaaaaaaaa", "Title", "Someone", "", null, "3.7M views", "4 years ago", 301.0), c)
+    }
+
+    @Test fun descriptionLinksKeepTheirPlaceAfterAnEmoji() {
+        fun watch(id: String) = """{"innertubeCommand":{"watchEndpoint":{"videoId":"$id","startTimeSeconds":62}}}"""
+        val web = """{"innertubeCommand":{"urlEndpoint":{"url":"https://www.youtube.com/redirect?event=x&q=https%3A%2F%2Fexample.com%2Fa"}}}"""
+        val (text, links) = described(JSONObject("""{"content":"\uD83D\uDE00 1:02 part, example.com/a","commandRuns":[{"startIndex":3,"length":4,"onTap":${watch("aaaaaaaaaaa")}},
+            {"startIndex":14,"length":13,"onTap":$web},{"startIndex":400,"length":5,"onTap":${watch("aaaaaaaaaaa")}}]}"""), "aaaaaaaaaaa")
+        assertEquals(listOf("1:02" to Link.Time(62.0), "example.com/a" to Link.Web("https://example.com/a")), links.map { (r, l) -> text.substring(r) to l })
+    }
+
+    @Test fun onlyWebLinksLeaveTheApp() {
+        assertNull(outside("https://www.youtube.com/redirect?q=file%3A%2F%2F%2Fetc"))
+        assertNull(outside("javascript:alert(1)"))
+        assertEquals("https://example.com", outside("https://example.com"))
+    }
+
+    @Test fun everyPageIsOnOneSideAndSettingsOnBoth() {
+        assertEquals(listOf(true, true, true, false, null), listOf(View.Videos, View.Watched, View.Watch(Clip("a")), View.Home, View.Settings).map { it.videos })
+    }
+
+    @Test fun aFeedTakesFromEachListInTurn() {
+        fun list(vararg ids: String) = ids.map { Clip(it) }
+        assertEquals(listOf("a", "d", "b", "e", "c"), inTurn(listOf(list("a", "b", "c"), list("d"), list("b", "e"))).map { it.id })
+        assertEquals(emptyList<Clip>(), inTurn(emptyList()))
+    }
+
+    @Test fun watchedVideosAreKept() {
+        val lib = Library().apply { watched.add(Clip("aaaaaaaaaaa", "Title", avatar = "https://example.com/a.jpg", length = 60.0)) }
+        assertEquals(lib.watched, Library.json.decodeFromString<Library>(Library.json.encodeToString(lib)).watched)
+    }
 }

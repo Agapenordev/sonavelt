@@ -17,6 +17,7 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
@@ -179,7 +180,7 @@ object YouTube {
     /** One visitor id for all lookups: with a new one for each song, YouTube soon asks to confirm you're not a bot. */
     @Volatile private var visitor: String? = null
 
-    private fun innertube(call: String, client: JSONObject, body: JSONObject = JSONObject()): JSONObject {
+    fun innertube(call: String, client: JSONObject, body: JSONObject = JSONObject()): JSONObject {
         body.put("context", JSONObject().put("client", client))
         val c = open("https://www.youtube.com/youtubei/v1/$call?prettyPrint=false", 8_000, mapOf("Content-Type" to "application/json", "User-Agent" to VISION_UA))
         c.doOutput = true
@@ -189,26 +190,45 @@ object YouTube {
     }
 
     /** Asked for at launch too, so the first song finds the id and an open connection. */
-    fun visitorId(): String = visitor ?: innertube("visitor_id", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20260101.00.00"))
+    @Synchronized fun visitorId(): String = visitor ?: innertube("visitor_id", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20260101.00.00"))
         .getJSONObject("responseContext").getString("visitorData").let { java.net.URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.also { visitor = it }
 
     /** The address from YouTube's visionOS player, as on the desktop: one request, where the extractor makes four. Null
      *  when it has none to give (a video for some countries only, or a new refusal): the extractor may know a way. */
-    private fun quickUrl(id: String): String? {
-        repeat(2) {
-            val v = visitorId()
+    private fun quickUrl(id: String): String? = visionOs(id, ::bestAudio)
+
+    /** Where a video's pictures are, best first, and its sound. */
+    class Addresses(val pictures: List<String>, val sound: String)
+
+    fun video(id: String): Addresses {
+        runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, 720).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound) } } } }.getOrNull()?.let { return it }
+        val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+        val pictures = info.videoOnlyStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.height <= 720 }.sortedByDescending { it.height }.map { it.content }
+        if (pictures.isEmpty()) throw java.io.IOException("No picture for this video")
+        return Addresses(pictures, audioOf(info))
+    }
+
+    /** When YouTube last asked to confirm you're not a bot, which it does after many questions in a short time. */
+    @Volatile private var refusedAt = 0L
+    /** Just refused: nothing is looked up ahead for a while, so what you pick has the better chance. */
+    val refusedLately get() = refusedAt > 0 && System.currentTimeMillis() - refusedAt < 5 * 60_000
+
+    private fun <T> visionOs(id: String, pick: (JSONObject) -> T?): T? {
+        repeat(2) { n ->
             val client = JSONObject().put("clientName", "VISIONOS").put("clientVersion", "1.02").put("deviceMake", "Apple").put("deviceModel", "RealityDevice17,1")
-                .put("osName", "visionOS").put("osVersion", "26.5.23O471").put("hl", "en").put("visitorData", v)
+                .put("osName", "visionOS").put("osVersion", "26.5.23O471").put("hl", "en").put("visitorData", visitorId())
             val answer = innertube("player", client, JSONObject().put("videoId", id).put("contentCheckOk", true).put("racyCheckOk", true))
-            bestAudio(answer)?.let { return it }
+            pick(answer)?.let { return it }
             if (answer.optJSONObject("playabilityStatus")?.optString("status") != "LOGIN_REQUIRED") return null
-            visitor = null
+            refusedAt = System.currentTimeMillis()
+            if (n == 0) Thread.sleep(600)
         }
         return null
     }
 
-    private fun fullUrl(id: String): String {
-        val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+    private fun fullUrl(id: String) = audioOf(StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id"))
+
+    private fun audioOf(info: StreamInfo): String {
         val best = info.audioStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl }.maxByOrNull { it.averageBitrate }
             ?: throw java.io.IOException("No audio stream for this video")
         return best.content
@@ -243,12 +263,30 @@ object YouTube {
 
 private const val VISION_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+/** Why a video didn't open, in words. */
+fun whyNot(e: Throwable) = when (e) {
+    is SignInConfirmNotBotException, is ReCaptchaException -> "YouTube turned this away for the moment"
+    is java.net.UnknownHostException, is java.net.ConnectException -> "No internet connection"
+    else -> "Couldn't load the video"
+}
+
 /** The best audio in a player answer: not a dubbed track, nor the copy with its loudness flattened. */
 fun bestAudio(player: JSONObject): String? {
     val all = player.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
     return (0 until all.length()).map { all.getJSONObject(it) }
         .filter { it.optString("mimeType").startsWith("audio/") && it.has("url") && !it.optBoolean("isDrc") && it.optJSONObject("audioTrack")?.optBoolean("audioIsDefault") != false }
         .maxByOrNull { it.optInt("averageBitrate", it.optInt("bitrate")) }?.getString("url")
+}
+
+/** The pictures in a player answer that fit `height`, best first: the largest, VP9 (smaller) before H.264. HDR is left out. */
+fun bestVideo(player: JSONObject, height: Int): List<String> {
+    val all = player.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return emptyList()
+    fun side(f: JSONObject) = minOf(f.optInt("width"), f.optInt("height")) // upright videos count by their width
+    fun vp9(f: JSONObject) = f.optString("mimeType").let { "\"vp9\"" in it || "\"vp09.00" in it }
+    val formats = (0 until all.length()).map { all.getJSONObject(it) }
+        .filter { it.optString("mimeType").startsWith("video/") && it.has("url") && side(it) > 0 && (vp9(it) || "\"avc1" in it.optString("mimeType")) }
+    val fit = formats.filter { side(it) <= height }.ifEmpty { listOfNotNull(formats.minByOrNull(::side)) }
+    return fit.sortedWith(compareByDescending<JSONObject> { side(it) }.thenByDescending { vp9(it) }).map { it.getString("url") }
 }
 
 // ---------- radio ----------

@@ -4,8 +4,9 @@
 use super::*;
 
 /// One stop: the place it lights up (as recorded in `App::marks`), its title and what it says.
-const STEPS: [(Option<&str>, &str, &str); 7] = [
+const STEPS: [(Option<&str>, &str, &str); 8] = [
     (None, "Welcome to Sonavelt", "A quick look around before you start. It takes half a minute, and you can skip it"),
+    (Some("sides"), "Music and YouTube", "This button turns Sonavelt into a place for YouTube videos, and back. Each keeps its own pages and history"),
     (Some("search"), "Find any song", "Search YouTube for songs, artists and albums. Pick one and it plays in a second or two"),
     (Some("radio"), "Tune in to radio", "Thousands of stations from around the world, with the song on air when the station shares it"),
     (Some("discover"), "Your music, sorted", "Artists, songs and albums from what you play, with new ones picked for you"),

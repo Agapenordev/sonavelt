@@ -36,8 +36,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -96,11 +98,11 @@ fun Spinner(size: Dp = 20.dp, color: Color = TEXT2) {
 
 /** A scrolling page under the status bar; `width` lets grids pick their column count. */
 @Composable
-fun Page(content: LazyListScope.(width: Dp) -> Unit) {
+fun Page(state: LazyListState = rememberLazyListState(), content: LazyListScope.(width: Dp) -> Unit) {
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = maxWidth - 40.dp
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top + 20.dp, bottom = 24.dp)) { content(w) }
+        LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = top + 20.dp, bottom = 24.dp)) { content(w) }
     }
 }
 
@@ -270,22 +272,28 @@ private fun LazyListScope.searchStart(app: AppState, width: Dp, go: (String) -> 
         }
         return
     }
+    recentSearches(searches, { q -> if (q == null) app.clearSearches() else app.forgetSearch(q) }, go)
+    val recent = app.lib.recent.filter { !it.isRadio }.take(8)
+    if (recent.isNotEmpty()) {
+        item { T("Recently played", 18, TEXT, SemiBold, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
+        items(recent.size) { i -> TrackRow(app, recent, i, View.YouTube, app.current?.src == recent[i].src, false) }
+    }
+}
+
+/** Searches to repeat or forget: one, or all of them (null). */
+fun LazyListScope.recentSearches(searches: List<String>, forget: (String?) -> Unit, go: (String) -> Unit) {
+    if (searches.isEmpty()) return
     item {
         Row(Modifier.padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             T("Recent searches", 18, TEXT, SemiBold, modifier = Modifier.weight(1f))
-            T("Clear", 14, TEXT2, modifier = Modifier.tap { app.clearSearches() }.padding(8.dp))
+            T("Clear", 14, TEXT2, modifier = Modifier.tap { forget(null) }.padding(8.dp))
         }
     }
     items(searches) { q ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { NavItem(Ic.CLOCK_COUNTER_CLOCKWISE, q) { go(q) } }
-            IconBtn(Ic.X, size = 36.dp, iconSize = 15) { app.forgetSearch(q) }
+            IconBtn(Ic.X, size = 36.dp, iconSize = 15) { forget(q) }
         }
-    }
-    val recent = app.lib.recent.filter { !it.isRadio }.take(8)
-    if (recent.isNotEmpty()) {
-        item { T("Recently played", 18, TEXT, SemiBold, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
-        items(recent.size) { i -> TrackRow(app, recent, i, View.YouTube, app.current?.src == recent[i].src, false) }
     }
 }
 
@@ -376,11 +384,7 @@ fun LibraryPage(app: AppState) {
         val gap = 16.dp
         val (cols, cw) = cardColumns(width, 150.dp, gap)
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 20.dp)) {
-                LogoMark(Modifier.size(32.dp))
-                T("Sonavelt", 28, TEXT, SemiBold, modifier = Modifier.weight(1f).padding(start = 10.dp))
-                TopButtons(app)
-            }
+            TabHeader(app, "Library")
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 IconTile("Recently played", Ic.CLOCK_COUNTER_CLOCKWISE, Modifier.weight(1f)) { app.go(View.Recent) }
                 IconTile("Heard on radio", Ic.BROADCAST, Modifier.weight(1f)) { app.go(View.Heard) }

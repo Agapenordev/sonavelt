@@ -3,6 +3,7 @@
 mod align;
 mod art;
 mod audio;
+mod awake;
 mod discord;
 mod discover;
 mod empty;
@@ -13,14 +14,18 @@ mod mpris;
 mod picker;
 mod recommend;
 mod relay;
+mod rtl;
 mod sources;
 mod sync;
 mod theme;
 mod tools;
 mod tour;
 mod tray;
+mod tube;
 mod updater;
+mod video;
 mod viz;
+mod youtube;
 
 use art::ArtCache;
 use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
@@ -181,6 +186,9 @@ enum Msg {
     SyncFetched(Result<relay::Fetched, String>),
     /// The relays that took every doc sent.
     SyncPublished(Vec<String>),
+    /// Videos for a list, and whether they go after the ones already shown.
+    Videos(tube::List, bool, Result<youtube::Found, String>),
+    VideoPage(String, Result<youtube::Page, String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -205,6 +213,11 @@ enum View {
     Artists,
     Albums,
     Album(String),
+    /// The YouTube side: search, and a video's page.
+    Videos,
+    VideoSearch(String),
+    Watched,
+    Watch(Box<youtube::Clip>),
 }
 
 /// What the Search page shows for a query.
@@ -321,6 +334,7 @@ struct App {
     /// Why each station in Our picks is there, for the ones picked for you.
     radio_why: HashMap<String, String>,
     follow: Follow,
+    tube: tube::Tube,
     home_checked: Instant,
     tools_checked: Instant,
     /// A sync brought songs the picks should follow: rebuild Home as soon as it isn't being built already.
@@ -609,6 +623,7 @@ impl App {
             radio_since: 0.0,
             radio_why: HashMap::new(),
             follow: Follow::default(),
+            tube: tube::Tube::default(),
             home_checked: Instant::now(),
             tools_checked: Instant::now(),
             home_again: false,
@@ -866,6 +881,7 @@ impl App {
         } else {
             self.play_list(vec![t], 0);
         }
+        self.pause_video();
         self.toast("Finding similar songs");
         self.find_similar();
     }
@@ -880,6 +896,7 @@ impl App {
         if self.engine.is_err() {
             return;
         }
+        self.pause_video();
         self.end_fade();
         if self.current.as_ref().is_some_and(|c| c.source != t.source) {
             self.remember_position();
@@ -1146,6 +1163,7 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        self.pause_video();
         self.end_fade();
         match &self.engine {
             Ok(e) if e.active() => e.set_paused(!e.paused()),
@@ -1187,6 +1205,7 @@ impl App {
     }
 
     fn set_view(&mut self, v: View) {
+        self.side_of(&v);
         if self.view != v {
             self.page_dir = if matches!(v, View::Mix(_) | View::Artist(_) | View::Album(_)) { 1.0 } else { 0.0 };
             self.fwd.clear();
@@ -1225,6 +1244,8 @@ impl App {
         self.selected.clear();
         self.sel_anchor = None;
         match self.view.clone() {
+            View::Watch(clip) => self.play_clip(*clip),
+            View::VideoSearch(q) => self.tube.query = q,
             View::Songs => self.songs = self.new_songs(),
             View::Album(name) => {
                 self.songs = self.album_songs(&name);
@@ -1936,7 +1957,7 @@ impl App {
                 Msg::StationMoved(generation, dead, found) => {
                     self.busy.remove("moved");
                     self.buffering = false;
-                    match found.filter(|_| generation == self.play_gen) {
+                    match found.filter(|_| generation == self.play_gen && !self.tube.lead) {
                         Some(new) => {
                             // fix it everywhere it's saved, so it keeps working
                             let old = Source::Radio(dead);
@@ -1989,6 +2010,8 @@ impl App {
                         self.sync_status.error = Some("No relay took the changes".into());
                     }
                 }
+                Msg::Videos(q, more, r) => self.videos_found(q, more, r),
+                Msg::VideoPage(id, r) => self.video_page_ready(&id, r),
                 Msg::RadioNow(generation, now) => {
                     self.busy.remove("icy");
                     // keep the last known song when one poll comes back empty
@@ -2054,10 +2077,11 @@ impl App {
                 if !self.station_fallback() {
                     self.toast(format!("Can't play: {err}"));
                 }
-            } else if e.ended() {
+            } else if e.ended() && !self.tube.lead {
                 self.next(true);
             }
         }
+        self.tube_tick();
         self.skip_tick();
         self.crossfade_tick();
         let playing = self.playing();
@@ -2065,7 +2089,7 @@ impl App {
         let target = ((20.0 * rms.max(1e-5).log10() + 36.0) / 30.0).clamp(0.0, 1.0);
         self.level += (target - self.level) * (1.0 - (-dt / 0.08).exp());
 
-        let cur = self.current.clone();
+        let cur = self.face();
         let palette = self.lib.settings.palette;
         let (grid, accent) = match cur.as_ref().and_then(|t| self.art.get(t)) {
             Some(a) if palette == Palette::Artwork => (a.grid, a.accent),
@@ -2147,13 +2171,28 @@ impl App {
         if typing {
             return;
         }
+        self.video_keys(ctx);
         if !self.lib.settings.shortcuts.uses_plain_key("Slash") && consume_binding(ctx, &Binding::plain("Slash"), false) {
-            self.set_view(View::YouTube);
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH)));
+            self.run_action(ctx, Action::Search);
         }
     }
 
     fn run_action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.tube.side == tube::Side::YouTube && action == Action::Search {
+            return self.focus_video_search(ctx);
+        }
+        if self.on_video() {
+            match action {
+                Action::PlayPause => return self.toggle_video(),
+                Action::SeekBack => return self.skip_video(-5.0),
+                Action::SeekForward => return self.skip_video(5.0),
+                Action::Next => return self.next_video(),
+                Action::Prev => return self.seek_video(0.0),
+                // about the song, which isn't what you're looking at
+                Action::Favorite | Action::Lyrics | Action::Queue => return,
+                _ => {}
+            }
+        }
         match action {
             Action::PlayPause => self.toggle_play(),
             Action::SeekBack => self.seek(self.position() - 5.0),
@@ -2190,19 +2229,8 @@ impl App {
     fn nav(&mut self, ui: &mut Ui) {
         let accent = self.aura.accent;
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.add_space(4.0);
-            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(28.0))));
-            let mut word = egui::text::LayoutJob::default();
-            word.append(
-                "Sonavelt",
-                0.0,
-                egui::TextFormat { font_id: FontId::new(22.0, semibold()), color: TEXT, extra_letter_spacing: -0.4, ..Default::default() },
-            );
-            ui.label(word);
-        });
-        ui.add_space(20.0);
+        self.brand(ui);
+        ui.add_space(16.0);
         for (ic, label, v) in [(icon::HOUSE, "Home", View::Home), (icon::MAGNIFYING_GLASS, "Search", View::YouTube), (icon::RADIO, "Radio", View::Radio)] {
             let top = ui.cursor().top();
             let go = nav_item(ui, ic, label, None, self.view == v, None, accent);
@@ -2339,6 +2367,23 @@ impl App {
                 self.downloads.truncate(1);
             }
         }
+    }
+
+    /// The logo and the name, and the way between Music and YouTube beside them.
+    fn brand(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add_space(4.0);
+            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(28.0))));
+            let mut word = egui::text::LayoutJob::default();
+            word.append(
+                "Sonavelt",
+                0.0,
+                egui::TextFormat { font_id: FontId::new(22.0, semibold()), color: TEXT, extra_letter_spacing: -0.4, ..Default::default() },
+            );
+            ui.label(word);
+            self.mode_button(ui);
+        });
     }
 
     fn export_playlist(&mut self, name: &str) {
@@ -2811,7 +2856,7 @@ impl App {
         let p = ui.painter();
         p.rect_filled(full, 0, black(150));
         // frosted glass: the blurred cover stretched behind the bar, tinted by what's playing
-        if let Some(blur) = self.current.clone().and_then(|t| self.art.get(&t).map(|a| a.blur.clone())) {
+        if let Some(blur) = self.face().and_then(|t| self.art.get(&t).map(|a| a.blur.clone())) {
             p.image(blur.id(), full, Rect::from_min_max(pos2(0.0, 0.3), pos2(1.0, 0.7)), white(60));
         }
         p.hline(full.x_range(), full.top(), Stroke::new(1.0, HAIR));
@@ -2823,6 +2868,9 @@ impl App {
         let mid = inner.center().x;
         let center = Rect::from_min_max(pos2(mid - half, inner.top() - 3.0), pos2(mid + half, inner.bottom()));
         let accent = self.aura.accent;
+        if self.tube.lead {
+            return self.video_dock(ui, left, center, right);
+        }
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             ui.horizontal_centered(|ui| {
@@ -3612,78 +3660,12 @@ impl App {
 
     fn search_field(&mut self, ui: &mut Ui) {
         let id = egui::Id::new(SEARCH);
-        let accent = self.aura.accent;
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(760.0), 52.0), Sense::hover());
-        let bg = ui.painter().add(egui::Shape::Noop);
-        let mut edit_rect = r.shrink2(vec2(48.0, 0.0));
-        if r.width() >= 340.0 {
-            edit_rect.max.x -= 48.0;
-        }
-        let edit = egui::TextEdit::singleline(&mut self.yt_query)
-            .id(id)
-            .frame(egui::Frame::NONE)
-            .font(FontId::proportional(17.0))
-            .vertical_align(Align::Center)
-            .desired_width(f32::INFINITY);
-        let response = ui.place(edit_rect, edit);
-        let focused = response.has_focus();
-        let anim = if self.lib.settings.search_motion { 0.16 } else { 0.0 };
-        let f = ui.ctx().animate_bool_with_time(id.with("focus"), focused, anim);
-        let h = ui.ctx().animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(r), anim);
-        let p = ui.painter();
-        p.set(bg, egui::Shape::rect_filled(r, 16, white((17.0 + h * 6.0 + f * 5.0) as u8)));
-        p.rect_stroke(r, 16, Stroke::new(1.0 + f * 0.5, lerp(white(32), accent, f)), egui::StrokeKind::Inside);
-        p.text(
-            r.left_center() + vec2(24.0, 0.0),
-            egui::Align2::CENTER_CENTER,
-            icon::MAGNIFYING_GLASS,
-            FontId::proportional(20.0 + 2.0 * f),
-            lerp(TEXT2, accent, f),
-        );
-        if self.yt_query.is_empty() {
-            let t = ui.input(|i| i.time) - self.page_since;
-            let animate = self.lib.settings.search_motion && !focused;
-            let hint = if animate {
-                search_hint(t)
-            } else if edit_rect.width() < 260.0 {
-                "Search"
-            } else {
-                "Search songs, stations and files"
-            };
-            let p = p.with_clip_rect(edit_rect);
-            let label = p.text(edit_rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, hint, FontId::proportional(17.0), TEXT2);
-            if animate {
-                let x = label.right() + 3.0;
-                p.vline(x, r.center().y - 9.0..=r.center().y + 9.0, Stroke::new(1.5, accent.gamma_multiply(0.65 + 0.35 * (t as f32 * 5.0).cos())));
-                ui.ctx().request_repaint_after(Duration::from_millis(32));
-            }
-        }
-        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        let motion = self.lib.settings.search_motion;
+        let typed = (motion && !ui.memory(|m| m.has_focus(id))).then(|| ui.input(|i| i.time) - self.page_since);
+        let hint = typed.map_or("Search songs, stations and files", search_hint);
+        if search_box(ui, id, &mut self.yt_query, hint, typed, motion, self.aura.accent) {
             self.run_search();
         }
-        let button = |ui: &mut Ui, offset, symbol, tip| {
-            let rect = Rect::from_center_size(r.right_center() - vec2(offset, 0.0), Vec2::splat(36.0));
-            ui.place(rect, egui::Button::new(RichText::new(symbol).size(18.0).color(TEXT)).frame(false))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(tip)
-                .clicked()
-        };
-        if !self.yt_query.is_empty() {
-            if button(ui, if r.width() >= 340.0 { 68.0 } else { 24.0 }, icon::X, "Clear search") {
-                self.yt_query.clear();
-                response.request_focus();
-            }
-            if r.width() >= 340.0 && button(ui, 24.0, icon::ARROW_RIGHT, "Search") {
-                self.run_search();
-            }
-        }
-        if ui.interact(Rect::from_min_max(r.min, pos2(edit_rect.left(), r.bottom())), id.with("icon"), Sense::click()).clicked()
-            || (self.yt_query.is_empty()
-                && ui.interact(Rect::from_min_max(pos2(edit_rect.right(), r.top()), r.max), id.with("shortcut"), Sense::click()).clicked())
-        {
-            response.request_focus();
-        }
-        ui.add_space(24.0);
     }
 
     fn searching(&self, ui: &mut Ui) {
@@ -3936,7 +3918,7 @@ impl App {
 
     fn central(&mut self, ui: &mut Ui) {
         self.backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
-        if self.view != View::NowPlaying {
+        if self.view != View::NowPlaying && self.tube.side == tube::Side::Music {
             self.top_bar(ui);
         }
         // the top bar stays put; the page glides in from the side it lies on (deeper right, back left, another place below)
@@ -4103,6 +4085,10 @@ impl App {
                 }
             }
             View::Found => self.set_view(View::YouTube),
+            View::Videos => self.videos_page(ui),
+            View::VideoSearch(q) => self.video_results(ui, &q),
+            View::Watched => self.watched_page(ui),
+            View::Watch(_) => self.watch_page(ui),
             View::Radio => {
                 self.radio_filters(ui);
                 ui.add_space(20.0);
@@ -4249,6 +4235,45 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("No audio output: {e}")).color(Color32::from_rgb(255, 120, 120)));
             });
         }
+        if self.video_screen(ui) {
+            return;
+        }
+        // each mode fades in where the other was
+        let video = self.tube.side == tube::Side::YouTube;
+        let mode = ctx.animate_bool_with_time(egui::Id::new("mode"), video, 0.25);
+        ui.set_opacity(if video { mode } else { 1.0 - mode });
+        if video {
+            self.tube_ui(ui);
+        } else {
+            self.music_ui(ui);
+        }
+
+        if let Some((msg, t0)) = self.toast.clone() {
+            let age = ctx.input(|i| i.time) - t0;
+            if age > 3.0 {
+                self.toast = None;
+            } else {
+                let a = ease((age / 0.2).min(1.0).min((3.0 - age) / 0.2) as f32);
+                egui::Area::new("toast".into()).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -124.0 + (1.0 - a) * 8.0)).show(&ctx, |ui| {
+                    ui.set_opacity(a);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(30, 30, 34))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(18, 10))
+                        .stroke(Stroke::new(1.0, HAIR))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).color(TEXT));
+                        });
+                });
+                ctx.request_repaint();
+            }
+        }
+        self.tour(&ctx);
+    }
+}
+
+impl App {
+    fn music_ui(&mut self, ui: &mut Ui) {
         // Now playing takes the whole window: its own controls replace the player bar and the sidebar
         let full = self.view == View::NowPlaying;
         if !full {
@@ -4275,28 +4300,6 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(Margin { left: 32, right: 32, top: 24, bottom: 8 }))
             .show(ui, |ui| self.central(ui));
-
-        if let Some((msg, t0)) = self.toast.clone() {
-            let age = ctx.input(|i| i.time) - t0;
-            if age > 3.0 {
-                self.toast = None;
-            } else {
-                let a = ease((age / 0.2).min(1.0).min((3.0 - age) / 0.2) as f32);
-                egui::Area::new("toast".into()).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -124.0 + (1.0 - a) * 8.0)).show(&ctx, |ui| {
-                    ui.set_opacity(a);
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(30, 30, 34))
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(18, 10))
-                        .stroke(Stroke::new(1.0, HAIR))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(TEXT));
-                        });
-                });
-                ctx.request_repaint();
-            }
-        }
-        self.tour(&ctx);
     }
 }
 
@@ -4324,7 +4327,7 @@ fn track_source<'a>(
         View::Mix(i) => home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
         View::Found => found,
         View::Songs | View::Album(_) => songs,
-        View::Artists | View::Albums => &[],
+        View::Artists | View::Albums | View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => &[],
     }
 }
 
@@ -4817,7 +4820,9 @@ fn card(ui: &mut Ui, card: Rect, ih: f32, i: usize, t: &Track, c: &RowCtx, cache
 }
 
 fn text(p: &egui::Painter, pos: egui::Pos2, s: &str, size: f32, color: Color32, max_w: f32, family: FontFamily) {
-    let mut job = egui::text::LayoutJob::single_section(s.to_string(), egui::TextFormat::simple(FontId::new(size, family), color));
+    let font = FontId::new(size, family);
+    let s = if rtl::has(s) { rtl::arranged(p, s, &font, max_w, 1) } else { s.to_string() };
+    let mut job = egui::text::LayoutJob::single_section(s, egui::TextFormat::simple(font, color));
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(20.0));
     p.galley(pos, p.layout_job(job), color);
 }
@@ -5119,6 +5124,74 @@ fn slider(ui: &mut Ui, w: f32, value: f32, live: bool, fill_col: Color32) -> (eg
     }
     let changed = live && resp.dragged() || resp.clicked() || resp.drag_stopped();
     (resp, if changed { pointer } else { None })
+}
+
+/// The big search field at the top of a search page. `typed`: the hint is being typed out, for this long. True when asked to search.
+fn search_box(ui: &mut Ui, id: egui::Id, query: &mut String, hint: &str, typed: Option<f64>, motion: bool, accent: Color32) -> bool {
+    let mut search = false;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(760.0), 52.0), Sense::hover());
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let mut edit_rect = r.shrink2(vec2(48.0, 0.0));
+    if r.width() >= 340.0 {
+        edit_rect.max.x -= 48.0;
+    }
+    let edit = egui::TextEdit::singleline(query)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(FontId::proportional(17.0))
+        .vertical_align(Align::Center)
+        .desired_width(f32::INFINITY);
+    let response = ui.place(edit_rect, edit);
+    let focused = response.has_focus();
+    let anim = if motion { 0.16 } else { 0.0 };
+    let f = ui.ctx().animate_bool_with_time(id.with("focus"), focused, anim);
+    let h = ui.ctx().animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(r), anim);
+    let p = ui.painter();
+    p.set(bg, egui::Shape::rect_filled(r, 16, white((17.0 + h * 6.0 + f * 5.0) as u8)));
+    p.rect_stroke(r, 16, Stroke::new(1.0 + f * 0.5, lerp(white(32), accent, f)), egui::StrokeKind::Inside);
+    p.text(
+        r.left_center() + vec2(24.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        FontId::proportional(20.0 + 2.0 * f),
+        lerp(TEXT2, accent, f),
+    );
+    if query.is_empty() {
+        let hint = if typed.is_none() && edit_rect.width() < 260.0 { "Search" } else { hint };
+        let p = p.with_clip_rect(edit_rect);
+        let label = p.text(edit_rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, hint, FontId::proportional(17.0), TEXT2);
+        if let Some(t) = typed {
+            let x = label.right() + 3.0;
+            p.vline(x, r.center().y - 9.0..=r.center().y + 9.0, Stroke::new(1.5, accent.gamma_multiply(0.65 + 0.35 * (t as f32 * 5.0).cos())));
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
+        }
+    }
+    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        search = true;
+    }
+    let button = |ui: &mut Ui, offset, symbol, tip| {
+        let rect = Rect::from_center_size(r.right_center() - vec2(offset, 0.0), Vec2::splat(36.0));
+        ui.place(rect, egui::Button::new(RichText::new(symbol).size(18.0).color(TEXT)).frame(false))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+    };
+    if !query.is_empty() {
+        if button(ui, if r.width() >= 340.0 { 68.0 } else { 24.0 }, icon::X, "Clear search") {
+            query.clear();
+            response.request_focus();
+        }
+        if r.width() >= 340.0 && button(ui, 24.0, icon::ARROW_RIGHT, "Search") {
+            search = true;
+        }
+    }
+    if ui.interact(Rect::from_min_max(r.min, pos2(edit_rect.left(), r.bottom())), id.with("icon"), Sense::click()).clicked()
+        || (query.is_empty() && ui.interact(Rect::from_min_max(pos2(edit_rect.right(), r.top()), r.max), id.with("shortcut"), Sense::click()).clicked())
+    {
+        response.request_focus();
+    }
+    ui.add_space(24.0);
+    search
 }
 
 fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit<'a> {
@@ -5477,7 +5550,7 @@ fn ease(t: f32) -> f32 {
 
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 fn style(ctx: &egui::Context) {
@@ -5572,17 +5645,20 @@ impl App {
         let r = ui.max_rect();
         let p = ui.painter();
         // before the first song there are no colors to take, and the default ones read as a stranger's
-        let background = if self.current.is_none() { Background::Solid } else { s.background };
+        let background = if self.face().is_none() { Background::Solid } else { s.background };
         match background {
             Background::Solid => {
                 p.rect_filled(r, 0, INK);
             }
-            Background::BlurredCover => match self.current.clone().and_then(|c| self.art.get(&c).map(|a| a.blur.clone())) {
+            Background::BlurredCover => match self.face().and_then(|c| self.art.get(&c).map(|a| a.blur.clone())) {
                 Some(tex) => viz::blurred_cover(p, r, &tex, t, gain),
                 None => self.aura.paint(p, r, t, gain),
             },
             Background::Aura => self.aura.paint(p, r, t, gain),
         }
+        // videos bring their own colors: YouTube mode is plain
+        let video = ui.ctx().animate_bool_with_time(egui::Id::new("mode"), self.tube.side == tube::Side::YouTube, 0.25);
+        ui.painter().rect_filled(r, 0, INK.gamma_multiply(video));
     }
 
     fn no_lyrics(&mut self, ui: &mut Ui) {
@@ -5748,6 +5824,15 @@ impl App {
             (_, Some(_)) => "Paused", // a loaded song is resumable, so media keys can start it
             _ => "Stopped",
         };
+        if let Some((now, position)) = self.video_now() {
+            if let Some(d) = &mut self.discord {
+                d.update(None);
+            }
+            if let Some(m) = &mut self.mpris {
+                m.update(now, position);
+            }
+            return;
+        }
         let now = match &self.current {
             None => mpris::Now { status, volume: self.lib.volume as f64, ..Default::default() },
             Some(t) => {
@@ -5817,12 +5902,12 @@ impl App {
         while let Ok(cmd) = self.tray_rx.try_recv() {
             self.tray_cmd(cmd);
         }
-        let now = match (&self.current, &self.radio_now) {
+        let now = match (&self.face(), &self.radio_now) {
             (Some(t), Some(song)) if t.is_radio() => format!("{song} — {}", t.title),
             (Some(t), _) => format!("{} — {}", t.title, t.artist),
             _ => "Nothing playing".into(),
         };
-        let state = (now, self.playing());
+        let state = (now, self.playing() || self.video_playing());
         if state != self.tray_state {
             if let Some(h) = &self.tray {
                 let (n, p) = state.clone();
@@ -5843,6 +5928,7 @@ impl App {
         self.art = ArtCache::new(&self.ctx); // textures belonged to the old renderer
         self.logo = logo_texture(&self.ctx);
         self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
+        self.tube_attach();
         self.view_since = 0.0;
         self.sync_pair = false;
         self.seen = HashSet::from([(std::mem::discriminant(&self.view), 0)]);
@@ -5871,6 +5957,7 @@ impl App {
         };
         let s = &self.lib.settings;
         let c = match s.background {
+            _ if self.tube.side == tube::Side::YouTube => INK,
             Background::Solid => INK,
             _ => self.aura.top(s.brightness),
         };
@@ -5908,6 +5995,10 @@ impl App {
 
     fn tray_cmd(&mut self, cmd: tray::TrayCmd) {
         match cmd {
+            tray::TrayCmd::Toggle if self.tube.lead => self.toggle_video(),
+            tray::TrayCmd::Next if self.tube.lead => self.next_video(),
+            tray::TrayCmd::Prev if self.tube.lead => self.seek_video(0.0),
+            tray::TrayCmd::SeekTo(t) if self.tube.lead => self.seek_video(t),
             tray::TrayCmd::Toggle => self.toggle_play(),
             tray::TrayCmd::Next => self.next(false),
             tray::TrayCmd::Prev => self.prev(),

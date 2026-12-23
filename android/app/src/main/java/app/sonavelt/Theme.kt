@@ -18,6 +18,10 @@ val HAIR = white(22)
 val SELECTED = white(26)
 /** A playback mode that is on: shuffle, repeat. */
 val ON = Color(52, 208, 118)
+/** YouTube mode: its mark, and how far a video has played. */
+val VIDEO_RED = Color(255, 38, 56)
+/** Links in a video's description, on plain black. */
+val LINK_BLUE = Color(98, 170, 255)
 /** The Favorites cover: a deep version of the heart red. */
 val FAVORITES_TILE = Color(120, 22, 48)
 val HEART_RED = Color(255, 59, 92)
@@ -36,10 +40,13 @@ val PhosphorFill = FontFamily(Font(R.font.phosphor_fill))
 // a new icon must be added here AND re-subset: pyftsubset <full.ttf> --unicodes=<all Ic codepoints> --no-hinting --layout-features=''
 object Ic {
     const val ARROW_CIRCLE_UP = "\uE030"
+    const val ARROWS_IN = "\uE09A"
+    const val ARROWS_OUT = "\uE0A2"
     const val BELL = "\uE0CE"
     const val BOOKS = "\uE758"
     const val BROADCAST = "\uE0F2"
     const val CARET_DOWN = "\uE136"
+    const val CARET_LEFT = "\uE138"
     const val CARET_RIGHT = "\uE13A"
     const val CASSETTE_TAPE = "\uED2E"
     const val CHECK = "\uE182"
@@ -54,9 +61,11 @@ object Ic {
     const val DOWNLOAD_SIMPLE = "\uE20C"
     const val EXPORT = "\uEAF0"
     const val EYE_SLASH = "\uE224"
+    const val FAST_FORWARD = "\uE6A6"
     const val FILE_TEXT = "\uE23A"
     const val FOLDER_SIMPLE = "\uE25A"
     const val ARROWS_CLOCKWISE = "\uE094"
+    const val GAUGE = "\uE628"
     const val GEAR_SIX = "\uE272"
     const val GLOBE_HEMISPHERE_EAST = "\uE28A"
     const val GUITAR = "\uEA8A"
@@ -82,6 +91,7 @@ object Ic {
     const val QR_CODE = "\uE3E6"
     const val REPEAT = "\uE3F6"
     const val REPEAT_ONCE = "\uE3F8"
+    const val REWIND = "\uE6A8"
     const val SHUFFLE = "\uE422"
     const val SKIP_BACK = "\uE5A4"
     const val SKIP_FORWARD = "\uE5A6"

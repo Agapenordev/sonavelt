@@ -183,13 +183,13 @@ fun Searching(accent: Color) {
 
 /** A slow breath, so a page still loading doesn't look broken. */
 @Composable
-private fun Modifier.breathe(): Modifier {
+fun Modifier.breathe(): Modifier {
     val t by rememberInfiniteTransition(label = "ghost").animateFloat(0f, 2 * PI.toFloat(), infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart), label = "breath")
     return graphicsLayer { alpha = 0.72f + 0.28f * sin(t) }
 }
 
 @Composable
-private fun Line(modifier: Modifier) = Box(modifier.clip(RoundedCornerShape(4.dp)).background(white(12)))
+fun Line(modifier: Modifier) = Box(modifier.clip(RoundedCornerShape(4.dp)).background(white(12)))
 
 /** Where cards will be while they load, in the grid they'll fill: round for artists, wide for videos. */
 @Composable

@@ -15,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -122,10 +123,11 @@ fun Root(app: AppState) {
                         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationX = dir * (1 - a.value) * 24.dp.toPx() }) { Screen(app, view) }
                     }
                 }
-                if (view != View.NowPlaying) {
-                    // the mini player only exists once there is a song
-                    if (app.current != null) Dock(app)
-                    Tabs(app)
+                // a video on its own page has its controls there
+                if (view != View.NowPlaying && !(view is View.Watch && app.tube.lead)) Column(Modifier.background(black(150))) {
+                    // the mini player only exists once there is a song or a video; YouTube mode shows the song while it plays
+                    if (app.tube.lead) VideoDock(app) else if (app.current != null && (!app.onVideos || app.playing || app.loading())) Dock(app)
+                    if (view !is View.Watch) Tabs(app) else Spacer(Modifier.navigationBarsPadding())
                 }
             }
             Toast(app)
@@ -157,13 +159,18 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Discover -> DiscoverPage(app)
     is View.Artist -> ArtistPage(app, view.name)
     is View.Album -> AlbumPage(app, view.name)
+    View.Videos -> VideosPage(app)
+    View.VideoSearch -> VideoSearchPage(app)
+    View.Watched -> WatchedPage(app)
+    is View.Watch -> WatchPage(app)
 }
 
-/** The aura (or blurred cover, or plain ink) behind everything; it drifts continuously, and only a few frames a second when idle. */
+/** The aura (or blurred cover, or plain ink; always ink in YouTube mode) behind everything; it drifts continuously, and only a few frames a second when idle. */
 @Composable
 private fun Backdrop(app: AppState) {
     var frame by remember { mutableLongStateOf(0L) }
     var t by remember { mutableStateOf(0f) }
+    val plain by animateFloatAsState(if (app.onVideos) 1f else 0f, tween(260), label = "mode")
     LaunchedEffect(Unit) {
         var last = 0L
         while (true) {
@@ -188,6 +195,7 @@ private fun Backdrop(app: AppState) {
             blur != null -> blurredCover(blur, t, s.brightness + 0.12f * app.level)
             else -> paintAura(app.aura)
         }
+        if (plain > 0f) drawRect(INK, alpha = plain)
     }
 }
 
@@ -197,7 +205,7 @@ private fun Dock(app: AppState) {
     val t = app.current ?: return
     val (title, artist) = shown(t)
     // a full-width strip with a hairline on top, like the desktop's player
-    Box(Modifier.fillMaxWidth().height(64.dp).background(black(150)).mark(app, "dock").tap { app.go(View.NowPlaying) }) {
+    Box(Modifier.fillMaxWidth().height(64.dp).mark(app, "dock").tap { app.go(View.NowPlaying) }) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(HAIR))
         Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             ArtImage(t, 8, Modifier.size(48.dp))
@@ -238,9 +246,10 @@ fun LiveMark(app: AppState) {
 @Composable
 private fun Tabs(app: AppState) {
     val root = app.stack.first()
-    Row(Modifier.fillMaxWidth().background(black(150)).navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        val tabs = listOf(Triple(Ic.HOUSE, "Home", "home"), Triple(Ic.MAGNIFYING_GLASS, "Search", "search"), Triple(Ic.COMPASS, "Discover", "discover"), Triple(Ic.RADIO, "Radio", "radio"), Triple(Ic.BOOKS, "Library", "library"))
-        for ((v, tab) in TABS.zip(tabs)) {
+    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+        val tabs = if (app.onVideos) listOf(Triple(Ic.HOUSE, "Home", "videos"), Triple(Ic.CLOCK_COUNTER_CLOCKWISE, "History", "watched"))
+        else listOf(Triple(Ic.HOUSE, "Home", "home"), Triple(Ic.MAGNIFYING_GLASS, "Search", "search"), Triple(Ic.COMPASS, "Discover", "discover"), Triple(Ic.RADIO, "Radio", "radio"), Triple(Ic.BOOKS, "Library", "library"))
+        for ((v, tab) in (if (app.onVideos) VIDEO_TABS else TABS).zip(tabs)) {
             val (glyph, label, mark) = tab
             val on = root == v
             Column(Modifier.weight(1f).mark(app, "tab-$mark").tap { app.tab(v) }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -524,7 +533,6 @@ fun logoPixels(n: Int): IntArray {
 }
 
 @Composable
-fun LogoMark(modifier: Modifier = Modifier) {
-    val img = remember { Bitmap.createBitmap(logoPixels(96), 96, 96, Bitmap.Config.ARGB_8888).asImageBitmap() }
-    Image(img, "Sonavelt", modifier)
-}
+fun LogoMark(modifier: Modifier = Modifier) = Image(logo, "Sonavelt", modifier)
+
+private val logo by lazy { Bitmap.createBitmap(logoPixels(96), 96, 96, Bitmap.Config.ARGB_8888).asImageBitmap() }

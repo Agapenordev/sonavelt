@@ -1,0 +1,286 @@
+//! The picture of a YouTube video: a second ffmpeg decodes it to frames, shown when the sound gets to them.
+//! The sound is the clock. A picture that's late skips frames, and one that fails leaves the still.
+
+use crate::sources::{self, VideoFormat};
+use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+/// Frames kept ready. They're big (8 MB at 1080p), and ffmpeg holds a few more itself.
+const AHEAD: usize = 5;
+/// Seconds the sound may get ahead before it's a jump, not a slow start to catch up from.
+const JUMP: f64 = 10.0;
+/// Decoders started for one video before giving up on its picture.
+const TRIES: u32 = 4;
+
+#[derive(Default)]
+struct Shared {
+    frames: Mutex<VecDeque<(f64, ColorImage)>>,
+    /// Where the sound is, and how far the decoder got, in seconds (f64 bits).
+    clock: AtomicU64,
+    decoded: AtomicU64,
+    cancelled: AtomicBool,
+    ended: AtomicBool,
+    broken: AtomicBool,
+}
+
+struct Decoder {
+    shared: Arc<Shared>,
+    from: f64,
+    height: u32,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Relaxed);
+    }
+}
+
+type Formats = Arc<OnceLock<Vec<VideoFormat>>>;
+
+impl Decoder {
+    fn start(id: &str, formats: &Formats, height: u32, from: f64) -> Self {
+        let shared = Arc::new(Shared::default());
+        shared.clock.store(from.to_bits(), Relaxed);
+        shared.decoded.store(from.to_bits(), Relaxed);
+        let (sh, id, formats) = (shared.clone(), id.to_owned(), formats.clone());
+        thread::spawn(move || {
+            let formats = formats.get_or_init(|| sources::video_formats(&id));
+            // when an address is refused the next best may not be
+            let ok = sources::video_choices(formats, height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
+            sh.broken.store(!ok, Relaxed);
+            sh.ended.store(true, Relaxed);
+        });
+        Self { shared, from, height }
+    }
+
+    /// The frame to show at `at`, when there's a new one.
+    fn frame(&self, at: f64) -> Option<ColorImage> {
+        self.shared.clock.store(at.to_bits(), Relaxed);
+        let mut frames = self.shared.frames.lock().unwrap();
+        let due = frames.iter().take_while(|(t, _)| *t <= at).count();
+        frames.drain(..due).next_back().map(|(_, f)| f)
+    }
+
+    fn jumped(&self, at: f64) -> bool {
+        let decoded = f64::from_bits(self.shared.decoded.load(Relaxed));
+        let last = f64::from_bits(self.shared.clock.load(Relaxed));
+        at < self.from - 0.5 || at < last - 0.5 || (at > decoded + JUMP && !self.shared.ended.load(Relaxed))
+    }
+}
+
+/// YouTube sends an open-ended download little faster than it plays, and one asked for in pieces at full speed: the
+/// difference between a jump taking half a second or five. ffmpeg can ask in pieces since version 8.
+static PIECES: LazyLock<bool> = LazyLock::new(|| {
+    let help = sources::tool("ffmpeg").args(["-hide_banner", "-h", "protocol=http"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-request_size"))
+});
+
+/// Decode one address from `from` seconds until it ends or is cancelled. False when it gave no picture or broke off.
+fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
+    let mut cmd = sources::tool("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-user_agent", sources::PLAYER_UA]);
+    cmd.args(["-rw_timeout", "8000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
+    if *PIECES {
+        cmd.args(["-request_size", "4000000"]);
+    }
+    // raw frames carry no times: a steady rate makes frame n belong to second n / fps
+    let filter = format!("fps={}:start_time=0,scale={}:{}:out_color_matrix=bt709:out_range=tv", f.fps, f.width, f.height);
+    cmd.args(["-ss", &format!("{from:.3}"), "-i", &f.url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+    let mut out = child.stdout.take().unwrap();
+    let mut bytes = vec![0u8; f.width * f.height + 2 * f.width.div_ceil(2) * f.height.div_ceil(2)];
+    let mut n = 0u64;
+    while !sh.cancelled.load(Relaxed) {
+        if sh.frames.lock().unwrap().len() >= AHEAD {
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        if out.read_exact(&mut bytes).is_err() {
+            break;
+        }
+        let at = from + n as f64 / f.fps as f64;
+        n += 1;
+        sh.decoded.store(at.to_bits(), Relaxed);
+        // behind the sound: straight on to the next one
+        if at + 1.0 / (f.fps as f64) < f64::from_bits(sh.clock.load(Relaxed)) {
+            continue;
+        }
+        let frame = rgb(&bytes, f.width, f.height);
+        sh.frames.lock().unwrap().push_back((at, frame));
+    }
+    let cancelled = sh.cancelled.load(Relaxed);
+    if cancelled {
+        let _ = child.kill();
+    }
+    let done = child.wait().is_ok_and(|s| s.success());
+    cancelled || (n > 0 && done)
+}
+
+/// YUV 4:2:0 (BT.709, video range) to screen colors. ffmpeg can do this too, but takes several times the CPU.
+fn rgb(yuv: &[u8], w: usize, h: usize) -> ColorImage {
+    let half = w.div_ceil(2);
+    let (luma, chroma) = yuv.split_at(w * h);
+    let (us, vs) = chroma.split_at(half * h.div_ceil(2));
+    let mut pixels = vec![Color32::BLACK; w * h];
+    for (row, (out, ys)) in pixels.chunks_exact_mut(w).zip(luma.chunks_exact(w)).enumerate() {
+        let at = row / 2 * half;
+        let uv = us[at..at + half].iter().zip(&vs[at..at + half]);
+        for ((out, ys), (&u, &v)) in out.chunks_mut(2).zip(ys.chunks(2)).zip(uv) {
+            let (u, v) = (u as i32 - 128, v as i32 - 128);
+            let (r, g, b) = (459 * v + 128, 128 - 55 * u - 136 * v, 541 * u + 128);
+            for (out, &y) in out.iter_mut().zip(ys) {
+                let y = 298 * (y as i32 - 16);
+                let c = |x: i32| ((y + x) >> 8).clamp(0, 255) as u8;
+                *out = Color32::from_rgb(c(r), c(g), c(b));
+            }
+        }
+    }
+    ColorImage::new([w, h], pixels)
+}
+
+/// The picture of one video, at the size it's shown.
+pub struct Video {
+    pub id: String,
+    formats: Formats,
+    now: Decoder,
+    /// The same picture at another size, taking over once it has caught up.
+    next: Option<Decoder>,
+    tries: u32,
+    pub tex: Option<TextureHandle>,
+}
+
+impl Video {
+    pub fn new(id: &str, height: u32, at: f64) -> Self {
+        let formats = Formats::default();
+        Self { id: id.to_owned(), now: Decoder::start(id, &formats, height, at), formats, next: None, tries: 1, tex: None }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.tex.is_none() && self.tries <= TRIES
+    }
+
+    /// True once, when there's no picture to be had and the still stays.
+    pub fn gave_up(&mut self) -> bool {
+        self.tex.is_none() && self.tries == TRIES && self.now.shared.broken.load(Relaxed) && {
+            self.tries += 1;
+            true
+        }
+    }
+
+    /// Bring the picture to where the sound is.
+    pub fn show(&mut self, ctx: &Context, at: f64, height: u32) {
+        if self.now.jumped(at) {
+            self.now = Decoder::start(&self.id, &self.formats, height, at);
+            self.next = None;
+            self.tries = 1;
+        } else if self.now.shared.broken.load(Relaxed) && self.tries < TRIES {
+            self.tries += 1;
+            if self.formats.get().is_none_or(Vec::is_empty) {
+                self.formats = Formats::default(); // the lookup itself failed
+            }
+            self.now = Decoder::start(&self.id, &self.formats, height, at);
+            self.next = None;
+        } else if height != self.next.as_ref().unwrap_or(&self.now).height && self.tex.is_some() {
+            // half a second on, so its first frame is one the sound hasn't passed
+            self.next = Some(Decoder::start(&self.id, &self.formats, height, at + 0.5));
+        }
+        let mut frame = self.now.frame(at);
+        if let Some(next) = &self.next
+            && let Some(f) = next.frame(at)
+            && let Some(next) = self.next.take()
+        {
+            (self.now, frame) = (next, Some(f));
+        }
+        if let Some(f) = frame {
+            match &mut self.tex {
+                Some(t) => t.set(f, TextureOptions::LINEAR),
+                None => self.tex = Some(ctx.load_texture("video", f, TextureOptions::LINEAR)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoder(from: f64, frames: &[f64]) -> Decoder {
+        let shared = Arc::new(Shared::default());
+        shared.clock.store(from.to_bits(), Relaxed);
+        shared.decoded.store(frames.last().copied().unwrap_or(from).to_bits(), Relaxed);
+        // the red channel tells which frame it is
+        let frame = |(i, t): (usize, &f64)| (*t, ColorImage::filled([1, 1], Color32::from_rgb(i as u8, 0, 0)));
+        shared.frames.lock().unwrap().extend(frames.iter().enumerate().map(frame));
+        Decoder { shared, from, height: 720 }
+    }
+
+    #[test]
+    fn frames_wait_for_the_sound_and_late_ones_are_skipped() {
+        let d = decoder(10.0, &[10.0, 10.1, 10.2, 10.3]);
+        let red = |f: Option<ColorImage>| f.map(|f| f.pixels[0].r());
+        assert_eq!(red(d.frame(10.05)), Some(0));
+        assert_eq!(red(d.frame(10.06)), None, "nothing new yet");
+        assert_eq!(red(d.frame(10.25)), Some(2), "10.1 was missed");
+        assert_eq!(red(d.frame(10.3)), Some(3));
+    }
+
+    #[test]
+    fn only_a_jump_starts_the_picture_over() {
+        let d = decoder(10.0, &[10.0, 10.1]);
+        assert!(!d.jumped(10.0));
+        assert!(!d.jumped(16.0), "a slow start or a short skip is caught up");
+        assert!(d.jumped(25.0));
+        assert!(d.jumped(3.0));
+        d.frame(15.0);
+        assert!(d.jumped(12.0), "back, though after where it began");
+        d.shared.ended.store(true, Relaxed);
+        assert!(!d.jumped(40.0), "a picture shorter than the sound stays on its last frame");
+    }
+
+    #[test]
+    fn colors_come_out_right_at_odd_sizes_too() {
+        // 3x3: white, then black, then BT.709 red, a row each
+        let yuv = [[235u8; 3], [16; 3], [63; 3]].concat();
+        let yuv = [yuv, vec![128, 128, 102, 102], vec![128, 128, 240, 240]].concat();
+        let f = rgb(&yuv, 3, 3);
+        assert_eq!((f.pixels[0], f.pixels[5]), (Color32::WHITE, Color32::BLACK));
+        let red = f.pixels[8];
+        assert!(red.r() > 250 && red.g() < 4 && red.b() < 4, "{red:?}");
+    }
+
+    // Network and ffmpeg: cargo test --release -- --ignored video_live --nocapture
+    #[test]
+    #[ignore]
+    fn video_live() {
+        // the first lookup also finds the host, which can take longer than a request may
+        let found = (0..5).find_map(|_| Some(sources::video_formats("djV11Xbc914")).filter(|f| !f.is_empty()));
+        println!("{:?}", found.expect("no addresses").iter().map(|f| (f.width, f.height, f.fps)).collect::<Vec<_>>());
+        let (yuv, start) = (vec![90; 1920 * 1080 * 3 / 2], std::time::Instant::now());
+        (0..20).for_each(|_| drop(std::hint::black_box(rgb(&yuv, 1920, 1080))));
+        println!("1080p to screen colors: {:.1} ms", start.elapsed().as_secs_f64() * 50.0);
+        for (height, at) in [(720, 0.0), (1080, 0.0), (720, 100.0)] {
+            let start = std::time::Instant::now();
+            let d = Decoder::start("djV11Xbc914", &Formats::default(), height, at);
+            let mut first = None;
+            let mut shown = 0;
+            while start.elapsed().as_secs_f64() < first.unwrap_or(12.0) + 4.0 {
+                // the sound starts with the first picture here
+                let clock = at + first.map_or(0.0, |f| start.elapsed().as_secs_f64() - f);
+                if let Some(f) = d.frame(clock) {
+                    first.get_or_insert(start.elapsed().as_secs_f64());
+                    shown += 1;
+                    assert_eq!(f.size[1], height as usize);
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            println!("{height}p from {at} s: first picture after {:.2} s, {shown} in 4 s", first.unwrap_or(f64::NAN));
+            assert!(shown > 80);
+        }
+    }
+}
