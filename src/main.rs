@@ -1473,6 +1473,7 @@ impl App {
         let saved = st.snapshot.clone();
         let picture = self.lib.profile.picture.clone();
         let taste = sync::Taste::of(&self.lib);
+        let channels = self.lib.channels.len();
         let publish = match sync::cycle(&mut self.lib, st, &remote.docs, now, confirmed) {
             sync::Cycle::Confirm(n) => {
                 self.sync_confirm = Some((remote, n));
@@ -1483,6 +1484,9 @@ impl App {
         };
         if self.lib.profile.picture != picture {
             self.avatar = avatar_texture(&self.ctx, &self.lib.profile.picture);
+        }
+        if self.lib.channels.len() != channels {
+            self.tube.shelf.ask_at = Instant::now();
         }
         self.home_again |= taste.wants_new_picks(&sync::Taste::of(&self.lib), std::mem::take(&mut self.sync_asked));
         // the library first: a snapshot ahead of the file would turn the songs the file lacks into removals
@@ -1558,7 +1562,7 @@ impl App {
         let mut remove = None;
         egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.label(RichText::new(format!("Remove {n} songs from all your devices?")).font(FontId::new(20.0, semibold())).color(TEXT));
+            ui.label(RichText::new(format!("Remove {n} items from all your devices?")).font(FontId::new(20.0, semibold())).color(TEXT));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Remove").clicked() {

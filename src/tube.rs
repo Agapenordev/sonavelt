@@ -743,7 +743,7 @@ impl App {
             if !self.private {
                 self.lib.watched.retain(|old| old.id != c.id);
                 self.lib.watched.insert(0, c.clone());
-                self.lib.watched.truncate(200);
+                self.lib.watched.truncate(library::WATCHED);
                 self.lib.save();
             }
         }

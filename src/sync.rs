@@ -1,6 +1,7 @@
 //! Sync documents: the library as sets with timestamps, the diff against the last synced snapshot, and the merge.
 
-use crate::library::{Library, Profile, RECENT, Source, Track, new_playlist_id};
+use crate::library::{Library, Profile, RECENT, Source, Track, WATCHED, new_playlist_id};
+use crate::youtube::{Channel, Clip};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -87,6 +88,42 @@ pub struct ProfileDoc {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ChannelEntry {
+    pub id: String,
+    pub at: u64,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
+/// A video. Its views and age are left out: they are of the day it was seen.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipEntry {
+    pub id: String,
+    pub at: u64,
+    pub title: String,
+    pub channel: String,
+    pub channel_id: String,
+    pub avatar: Option<String>,
+    /// Whole seconds, like `stopped`
+    pub length: u64,
+    /// Where you stopped watching; only the history has it
+    pub stopped: u64,
+}
+
+/// What you chose on YouTube's side, but for the channels
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideosDoc {
+    pub later: Set<ClipEntry>,
+    pub liked: Set<ClipEntry>,
+    pub disliked: Set<PlainEntry>,
+    pub hidden: Set<PlainEntry>,
+    pub hidden_channels: Set<PlainEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Docs {
     pub favorites: Set<TrackEntry>,
     pub feedback: FeedbackDoc,
@@ -96,6 +133,10 @@ pub struct Docs {
     pub profile: ProfileDoc,
     /// Recently played; `at` is when a song last started
     pub recent: Set<TrackEntry>,
+    pub channels: Set<ChannelEntry>,
+    pub videos: VideosDoc,
+    /// Videos you watched; `at` is when one was last started or went on
+    pub watched: Set<ClipEntry>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,6 +159,13 @@ impl Docs {
             "playlists" => wire(InSet { set: pruned(&self.index, now) }),
             "profile" => wire(self.profile.clone()),
             "recent" => wire(InSet { set: sorted(self.recent.clone()) }),
+            "channels" => wire(InSet { set: pruned(&self.channels, now) }),
+            "videos" => {
+                let v = &self.videos;
+                let (later, liked, disliked) = (pruned(&v.later, now), pruned(&v.liked, now), pruned(&v.disliked, now));
+                wire(VideosDoc { later, liked, disliked, hidden: pruned(&v.hidden, now), hidden_channels: pruned(&v.hidden_channels, now) })
+            }
+            "watched" => wire(InSet { set: sorted(self.watched.clone()) }),
             _ => {
                 let l = self.lists.get(name.strip_prefix("playlist:")?)?;
                 wire(ListDoc { order_at: l.order_at, order: l.order.clone(), set: pruned(&l.set, now) })
@@ -142,6 +190,9 @@ impl Docs {
             "playlists" => self.index = parse::<InSet<_>>(doc)?.set,
             "profile" => self.profile = parse(doc)?,
             "recent" => self.recent = parse::<InSet<_>>(doc)?.set,
+            "channels" => self.channels = parse::<InSet<_>>(doc)?.set,
+            "videos" => self.videos = parse(doc)?,
+            "watched" => self.watched = parse::<InSet<_>>(doc)?.set,
             _ => {
                 let id = name.strip_prefix("playlist:").filter(|id| !id.is_empty()).ok_or(DocError::Malformed)?;
                 self.lists.insert(id.to_owned(), parse(doc)?);
@@ -230,6 +281,37 @@ impl Entry for ListEntry {
     }
 }
 
+impl Entry for ChannelEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn set_at(&mut self, at: u64) {
+        self.at = at;
+    }
+    fn wins_tie(&self, o: &Self) -> bool {
+        (&self.name, &self.avatar) > (&o.name, &o.avatar)
+    }
+}
+
+impl Entry for ClipEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn set_at(&mut self, at: u64) {
+        self.at = at;
+    }
+    fn wins_tie(&self, o: &Self) -> bool {
+        let of = |e: &Self| (e.stopped, e.length, e.title.clone(), e.channel.clone(), e.channel_id.clone(), e.avatar.clone());
+        of(self) > of(o)
+    }
+}
+
 fn sorted<E: Entry>(mut s: Set<E>) -> Set<E> {
     s.items.sort_by(|a, b| a.id().cmp(b.id()));
     s.gone.sort_by(|a, b| a.id.cmp(&b.id));
@@ -283,6 +365,40 @@ fn plain_set<'a>(ids: impl IntoIterator<Item = &'a String>) -> Set<PlainEntry> {
     Set { items, gone: Vec::new() }
 }
 
+fn clip_set(clips: &[Clip], places: bool) -> Set<ClipEntry> {
+    let mut seen = HashSet::new();
+    let entry = |c: &Clip| ClipEntry {
+        id: c.id.clone(),
+        at: 0,
+        title: c.title.clone(),
+        channel: c.channel.clone(),
+        channel_id: c.channel_id.clone(),
+        avatar: c.avatar.clone(),
+        length: c.length.round() as u64,
+        stopped: if places { c.stopped.round() as u64 } else { 0 },
+    };
+    Set { items: clips.iter().filter(|c| seen.insert(&c.id)).map(entry).collect(), gone: Vec::new() }
+}
+
+fn clip(e: &ClipEntry) -> Clip {
+    Clip {
+        id: e.id.clone(),
+        title: e.title.clone(),
+        channel: e.channel.clone(),
+        channel_id: e.channel_id.clone(),
+        avatar: e.avatar.clone(),
+        length: e.length as f64,
+        stopped: e.stopped as f64,
+        ..Default::default()
+    }
+}
+
+fn channel_set(channels: &[Channel]) -> Set<ChannelEntry> {
+    let mut seen = HashSet::new();
+    let entry = |c: &Channel| ChannelEntry { id: c.id.clone(), at: 0, name: c.name.clone(), avatar: c.avatar.clone() };
+    Set { items: channels.iter().filter(|c| seen.insert(&c.id)).map(entry).collect(), gone: Vec::new() }
+}
+
 /// The library as documents, with no times decided yet. Desktop shows every synced field, so `snapshot`
 /// only gives back playlist ids the library lost.
 pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
@@ -310,7 +426,23 @@ pub fn view(lib: &mut Library, snapshot: &Docs) -> Docs {
     };
     let unstamped = |value: &String| Stamped { value: value.clone(), at: 0 };
     let profile = ProfileDoc { name: unstamped(&lib.profile.name), picture: unstamped(&lib.profile.picture) };
-    let mut docs = Docs { favorites: track_set(&lib.favorites), feedback, profile, recent: track_set(&lib.recent), ..Default::default() };
+    let videos = VideosDoc {
+        later: clip_set(&lib.watch_later, false),
+        liked: clip_set(&lib.liked, false),
+        disliked: plain_set(&lib.disliked),
+        hidden: plain_set(&fb.hidden_videos),
+        hidden_channels: plain_set(&fb.hidden_channels),
+    };
+    let mut docs = Docs {
+        favorites: track_set(&lib.favorites),
+        feedback,
+        profile,
+        recent: track_set(&lib.recent),
+        channels: channel_set(&lib.channels),
+        videos,
+        watched: clip_set(&lib.watched, true),
+        ..Default::default()
+    };
     for (name, tracks) in &lib.playlists {
         let pid = lib.playlist_ids[name].clone();
         docs.index.items.push(ListEntry {
@@ -378,36 +510,39 @@ fn newest_first(a: (u64, &str), b: (u64, &str)) -> std::cmp::Ordering {
 }
 
 /// The newest plays and the newest removals, as many as the history keeps.
-fn capped(mut s: Set<TrackEntry>) -> Set<TrackEntry> {
-    s.items.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
-    s.items.truncate(RECENT);
+fn capped<E: Entry>(mut s: Set<E>, most: usize) -> Set<E> {
+    s.items.sort_by(|a, b| newest_first((a.at(), a.id()), (b.at(), b.id())));
+    s.items.truncate(most);
     s.gone.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
-    s.gone.truncate(RECENT);
+    s.gone.truncate(most);
     sorted(s)
 }
 
 /// The history with times. It is a list, newest first, without times of its own: a song above one played later than
-/// it was itself was played again. A removal takes back only the plays seen here, so a later one elsewhere stays.
-fn diff_recent(view: &Set<TrackEntry>, snap: &Set<TrackEntry>, now: u64) -> Set<TrackEntry> {
-    let old: HashMap<&str, u64> = snap.items.iter().map(|e| (e.id.as_str(), e.at)).collect();
+/// it was itself was played again, and so was one that `went_on`. A removal takes back only the plays seen here, so a
+/// later one elsewhere stays.
+fn diff_recent<E: Entry>(view: &Set<E>, snap: &Set<E>, now: u64, most: usize, went_on: impl Fn(&E, &E) -> bool) -> Set<E> {
+    let old: HashMap<&str, &E> = snap.items.iter().map(|e| (e.id(), e)).collect();
     let was_gone: HashMap<&str, u64> = snap.gone.iter().map(|g| (g.id.as_str(), g.at)).collect();
     // from before history synced: when is unknown, so by rank, under every play since and between another device's
     let first = old.is_empty() && was_gone.is_empty();
     let mut last = 0;
     let mut items = Vec::new();
     for (i, e) in view.items.iter().enumerate().rev() {
-        let at = match old.get(e.id.as_str()) {
-            _ if first => RECENT.saturating_sub(i).max(1) as u64,
-            Some(&at) if at >= last => at,
-            _ => now.saturating_sub(i as u64).max(last.saturating_add(1)).max(was_gone.get(e.id.as_str()).copied().unwrap_or(0)),
+        let at = match old.get(e.id()) {
+            _ if first => most.saturating_sub(i).max(1) as u64,
+            Some(s) if s.at() >= last && !went_on(e, s) => s.at(),
+            s => now.saturating_sub(i as u64).max(last.max(s.map_or(0, |s| s.at())).saturating_add(1)).max(was_gone.get(e.id()).copied().unwrap_or(0)),
         };
         last = last.max(at);
-        items.push(TrackEntry { at, ..e.clone() });
+        let mut e = e.clone();
+        e.set_at(at);
+        items.push(e);
     }
-    let here: HashSet<&str> = view.items.iter().map(|e| e.id.as_str()).collect();
-    let removed = snap.items.iter().map(|e| Gone { id: e.id.clone(), at: e.at.saturating_add(1) });
+    let here: HashSet<&str> = view.items.iter().map(|e| e.id()).collect();
+    let removed = snap.items.iter().map(|e| Gone { id: e.id().to_owned(), at: e.at().saturating_add(1) });
     let gone = removed.chain(snap.gone.iter().filter(|g| !old.contains_key(g.id.as_str())).cloned()).filter(|g| !here.contains(g.id.as_str())).collect();
-    capped(Set { items, gone })
+    capped(Set { items, gone }, most)
 }
 
 /// The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`.
@@ -448,7 +583,19 @@ pub fn diff(view: &Docs, snapshot: &Docs, now: u64) -> Docs {
             name: stamp(&view.profile.name, &snapshot.profile.name, now),
             picture: stamp(&view.profile.picture, &snapshot.profile.picture, now),
         },
-        recent: diff_recent(&view.recent, &snapshot.recent, now),
+        recent: diff_recent(&view.recent, &snapshot.recent, now, RECENT, same),
+        channels: diff_set(&view.channels, &snapshot.channels, now, same, Entry::at),
+        videos: {
+            let (v, s) = (&view.videos, &snapshot.videos);
+            VideosDoc {
+                later: diff_set(&v.later, &s.later, now, same, Entry::at),
+                liked: diff_set(&v.liked, &s.liked, now, same, Entry::at),
+                disliked: diff_set(&v.disliked, &s.disliked, now, same, Entry::at),
+                hidden: diff_set(&v.hidden, &s.hidden, now, same, Entry::at),
+                hidden_channels: diff_set(&v.hidden_channels, &s.hidden_channels, now, same, Entry::at),
+            }
+        },
+        watched: diff_recent(&view.watched, &snapshot.watched, now, WATCHED, |v, s| v.stopped != s.stopped),
     }
 }
 
@@ -533,7 +680,19 @@ pub fn merge(a: &Docs, b: &Docs) -> Docs {
         index,
         lists,
         profile: ProfileDoc { name: latest(&a.profile.name, &b.profile.name), picture: latest(&a.profile.picture, &b.profile.picture) },
-        recent: capped(merge_set(&a.recent, &b.recent, Entry::at)),
+        recent: capped(merge_set(&a.recent, &b.recent, Entry::at), RECENT),
+        channels: merge_set(&a.channels, &b.channels, Entry::at),
+        videos: {
+            let (a, b) = (&a.videos, &b.videos);
+            VideosDoc {
+                later: merge_set(&a.later, &b.later, Entry::at),
+                liked: merge_set(&a.liked, &b.liked, Entry::at),
+                disliked: merge_set(&a.disliked, &b.disliked, Entry::at),
+                hidden: merge_set(&a.hidden, &b.hidden, Entry::at),
+                hidden_channels: merge_set(&a.hidden_channels, &b.hidden_channels, Entry::at),
+            }
+        },
+        watched: capped(merge_set(&a.watched, &b.watched, Entry::at), WATCHED),
     }
 }
 
@@ -593,6 +752,7 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     lib.recent = recent;
 
     lib.profile = Profile { name: merged.profile.name.value.clone(), picture: merged.profile.picture.value.clone() };
+    apply_videos(merged, lib);
 
     let live: HashSet<&str> = merged.index.items.iter().map(|e| e.id.as_str()).collect();
     let names: HashMap<&str, &str> = lib.playlist_ids.iter().map(|(name, id)| (id.as_str(), name.as_str())).collect();
@@ -620,15 +780,44 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     (lib.playlists, lib.pinned, lib.covers, lib.playlist_ids) = (playlists, pinned, covers, ids);
 }
 
-/// Per list (liked songs, then each playlist): how many songs `local` newly removes, and how many the snapshot had.
-fn losses(snapshot: &Docs, local: &Docs) -> Vec<(usize, usize)> {
-    let newly_gone = |had: &Set<TrackEntry>, now: &Set<TrackEntry>| {
-        let had: HashSet<&str> = had.items.iter().map(|e| e.id.as_str()).collect();
-        now.gone.iter().filter(|g| had.contains(g.id.as_str())).count()
+fn apply_videos(merged: &Docs, lib: &mut Library) {
+    let plain = |e: &PlainEntry| Some(e.id.clone());
+    let never = |_: &str| false;
+    let id = |c: &Clip| c.id.clone();
+    let channel = |e: &ChannelEntry| Some(Channel { id: e.id.clone(), name: e.name.clone(), avatar: e.avatar.clone(), ..Default::default() });
+    let m = &merged.videos;
+    lib.channels = rebuild(&lib.channels, |c| c.id.clone(), &merged.channels.items, channel, true, never);
+    lib.watch_later = rebuild(&lib.watch_later, id, &m.later.items, |e| Some(clip(e)), true, never);
+    lib.liked = rebuild(&lib.liked, id, &m.liked.items, |e| Some(clip(e)), true, never);
+    lib.disliked = rebuild(&lib.disliked, String::clone, &m.disliked.items, plain, true, never);
+    lib.feedback.hidden_videos = rebuild(&lib.feedback.hidden_videos, String::clone, &m.hidden.items, plain, true, never);
+    lib.feedback.hidden_channels = rebuild(&lib.feedback.hidden_channels, String::clone, &m.hidden_channels.items, plain, true, never);
+
+    let mut own: HashMap<String, Clip> = lib.watched.drain(..).map(|c| (c.id.clone(), c)).collect();
+    let mut seen: Vec<&ClipEntry> = merged.watched.items.iter().collect();
+    seen.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
+    let whole = |e: &ClipEntry| match own.remove(&e.id) {
+        // what this device knows of it says more; the place only when it's another
+        Some(c) if c.stopped.round() as u64 == e.stopped => c,
+        Some(c) => Clip { stopped: e.stopped as f64, length: if c.length > 0.0 { c.length } else { e.length as f64 }, ..c },
+        None => clip(e),
     };
+    lib.watched = seen.into_iter().map(whole).collect();
+}
+
+/// Per list (liked songs, liked videos, channels, then each playlist): how many `local` newly removes, and how many the snapshot had.
+fn losses(snapshot: &Docs, local: &Docs) -> Vec<(usize, usize)> {
+    fn newly_gone<E: Entry>(had: &Set<E>, now: &Set<E>) -> usize {
+        let had: HashSet<&str> = had.items.iter().map(|e| e.id()).collect();
+        now.gone.iter().filter(|g| had.contains(g.id.as_str())).count()
+    }
     let live: HashSet<&str> = snapshot.index.items.iter().map(|e| e.id.as_str()).collect();
     let deleted: HashSet<&str> = local.index.gone.iter().map(|g| g.id.as_str()).filter(|id| live.contains(id)).collect();
-    let mut out = vec![(newly_gone(&snapshot.favorites, &local.favorites), snapshot.favorites.items.len())];
+    let mut out = vec![
+        (newly_gone(&snapshot.favorites, &local.favorites), snapshot.favorites.items.len()),
+        (newly_gone(&snapshot.videos.liked, &local.videos.liked), snapshot.videos.liked.items.len()),
+        (newly_gone(&snapshot.channels, &local.channels), snapshot.channels.items.len()),
+    ];
     for (pid, had) in &snapshot.lists {
         let lost = if deleted.contains(pid.as_str()) { had.set.items.len() } else { local.lists.get(pid).map_or(0, |l| newly_gone(&had.set, &l.set)) };
         out.push((lost, had.set.items.len()));
@@ -636,7 +825,7 @@ fn losses(snapshot: &Docs, local: &Docs) -> Vec<(usize, usize)> {
     out
 }
 
-/// Songs this sync would remove from every device: from liked songs and playlists, and all of a deleted playlist.
+/// What this sync would remove from every device: from what you liked, your channels and playlists, and all of a deleted playlist.
 pub fn removals(snapshot: &Docs, local: &Docs) -> usize {
     losses(snapshot, local).iter().map(|l| l.0).sum()
 }
@@ -667,6 +856,12 @@ pub fn fingerprint(lib: &Library) -> u64 {
     let fb = &lib.feedback;
     tracks(&mut h, &fb.unliked);
     (&fb.hidden, &fb.hidden_artists, &fb.hidden_genres, &lib.profile).hash(&mut h);
+    // where a video stopped is left out: it changes all along, and goes with a pause or the next sync
+    for clips in [&lib.watched, &lib.watch_later, &lib.liked] {
+        clips.iter().map(|c| &c.id).collect::<Vec<_>>().hash(&mut h);
+    }
+    lib.channels.iter().map(|c| (&c.id, &c.name, &c.avatar)).collect::<Vec<_>>().hash(&mut h);
+    (&lib.disliked, &fb.hidden_videos, &fb.hidden_channels).hash(&mut h);
     h.finish()
 }
 
@@ -755,11 +950,15 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     let full = full_due(st, now);
     let profile = (merged.profile != ProfileDoc::default()).then(|| "profile".to_string());
     let recent = (merged.recent != Set::default()).then(|| "recent".to_string());
+    // like the history: nothing goes out for a side of the app you don't use
+    let videos =
+        [(merged.channels != Set::default(), "channels"), (merged.videos != VideosDoc::default(), "videos"), (merged.watched != Set::default(), "watched")];
     let names = ["favorites", "feedback", "playlists"]
         .map(String::from)
         .into_iter()
         .chain(profile)
         .chain(recent)
+        .chain(videos.into_iter().filter(|(any, _)| *any).map(|(_, name)| name.to_string()))
         .chain(merged.lists.keys().map(|pid| format!("playlist:{pid}")));
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     let stale = |name: &String| full || merged.doc_json(name, now) != remote.get(name).and_then(|_| theirs.doc_json(name, now));
@@ -770,10 +969,14 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
 }
 
 /// Takes back from the last sync what an older Sonavelt left out when it saved the library: without this the gap would
-/// read as your profile removed, here and then on every device.
+/// read as your profile and videos removed, here and then on every device.
 pub fn restore_dropped(lib: &mut Library, snapshot: &Docs) {
     if lib.profile_dropped {
         lib.profile = Profile { name: snapshot.profile.name.value.clone(), picture: snapshot.profile.picture.value.clone() };
+    }
+    // nothing there yet when this is the first start since YouTube mode came
+    if lib.videos_dropped && (&snapshot.channels, &snapshot.videos, &snapshot.watched) != (&Set::default(), &VideosDoc::default(), &Set::default()) {
+        apply_videos(snapshot, lib);
     }
 }
 
@@ -792,6 +995,13 @@ pub fn keep_removed(lib: &mut Library, snapshot: &Docs, now: u64) {
     unremove(&mut f.artists, &s.artists);
     unremove(&mut f.genres, &s.genres);
     unremove(&mut local.index, &snapshot.index);
+    unremove(&mut local.channels, &snapshot.channels);
+    let (v, s) = (&mut local.videos, &snapshot.videos);
+    unremove(&mut v.later, &s.later);
+    unremove(&mut v.liked, &s.liked);
+    unremove(&mut v.disliked, &s.disliked);
+    unremove(&mut v.hidden, &s.hidden);
+    unremove(&mut v.hidden_channels, &s.hidden_channels);
     for (pid, l) in &mut local.lists {
         if let Some(old) = snapshot.lists.get(pid) {
             unremove(&mut l.set, &old.set);
@@ -1351,6 +1561,55 @@ mod tests {
         assert_eq!(a.profile, b.profile);
         assert_eq!(a.profile.name, "Sam B");
         assert_eq!(through(&mut b, &mut sb, &relay, 60), relay);
+    }
+
+    #[test]
+    fn videos_and_channels_travel_with_where_you_stopped() {
+        let clip = |id: &str, stopped| Clip { id: id.into(), title: id.into(), length: 600.4, stopped, views: "5 views".into(), ..Default::default() };
+        let channel = |id: &str| Channel { id: id.into(), name: id.into(), ..Default::default() };
+        let (mut a, mut b) = (Library::default(), Library::default());
+        let (mut sa, mut sb) = (SyncState::default(), SyncState::default());
+        let through = |lib: &mut Library, st: &mut SyncState, relay: &BTreeMap<String, String>, now| {
+            let Cycle::Done { publish } = cycle(lib, st, relay, now, false) else { panic!("asked to confirm") };
+            let mut relay = relay.clone();
+            relay.extend(publish.into_iter().map(|n| (n.clone(), st.snapshot.doc_json(&n, now).unwrap())));
+            relay
+        };
+        assert!(!through(&mut a, &mut sa, &BTreeMap::new(), 5).contains_key("videos"), "nothing of YouTube, nothing to send");
+        a.channels = vec![channel("c1"), channel("c2")];
+        a.watched = vec![clip("v1", 100.3), clip("v2", 0.0)];
+        (a.watch_later, a.liked, a.disliked) = (vec![clip("v3", 0.0)], vec![clip("v1", 0.0)], vec!["bad".into()]);
+        a.feedback.hidden_channels = vec!["c9".into()];
+        b.channels = vec![channel("c2"), channel("c3")];
+        let relay = through(&mut a, &mut sa, &BTreeMap::new(), 10);
+        let relay = through(&mut b, &mut sb, &relay, 20);
+        let relay = through(&mut a, &mut sa, &relay, 30);
+        let ids = |l: &[Channel]| l.iter().map(|c| c.id.clone()).collect::<BTreeSet<_>>();
+        assert_eq!((ids(&a.channels), ids(&a.channels).len()), (ids(&b.channels), 3));
+        assert_eq!((b.watched[0].stopped, b.watched[0].length, &b.watched[1].id), (100.0, 600.0, &"v2".to_string()));
+        assert_eq!((&a.watched[0].views, a.watched[0].stopped), (&"5 views".to_string(), 100.3), "what this device knows stays");
+        assert_eq!(
+            (b.watch_later[0].id.as_str(), b.liked[0].id.as_str(), &b.disliked, &b.feedback.hidden_channels),
+            ("v3", "v1", &a.disliked, &a.feedback.hidden_channels)
+        );
+        // going on with it on the other device moves the place, and the video to the top
+        b.watched[1].stopped = 50.0;
+        b.watched[0].stopped = 300.0;
+        b.channels.retain(|c| c.id != "c1");
+        let relay = through(&mut b, &mut sb, &relay, 40);
+        let relay = through(&mut a, &mut sa, &relay, 50);
+        assert_eq!(a.watched.iter().map(|c| c.stopped).collect::<Vec<_>>(), [300.0, 50.0]);
+        assert_eq!(ids(&a.channels), ids(&b.channels));
+        a.watched.clear();
+        let relay = through(&mut a, &mut sa, &relay, 60);
+        let relay = through(&mut b, &mut sb, &relay, 70);
+        assert!(b.watched.is_empty());
+        assert_eq!(through(&mut a, &mut sa, &relay, 80), relay, "a quiet round changes nothing");
+
+        // a Sonavelt from before YouTube mode saved the library: what it left out isn't a removal
+        let mut old = Library { videos_dropped: true, ..Default::default() };
+        restore_dropped(&mut old, &sa.snapshot);
+        assert_eq!((ids(&old.channels), old.watch_later.len()), (ids(&a.channels), 1));
     }
 
     #[test]

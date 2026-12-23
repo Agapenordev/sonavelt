@@ -13,6 +13,8 @@ pub enum Source {
 
 /// How many songs Recently played keeps, and as many of your files.
 pub const RECENT: usize = 50;
+/// How many videos the history keeps
+pub const WATCHED: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Track {
@@ -510,6 +512,9 @@ pub struct Library {
     /// `library.json` has no profile at all, not even an empty one: a Sonavelt from before profiles saved it.
     #[serde(skip)]
     pub profile_dropped: bool,
+    /// The same for channels: a Sonavelt from before YouTube mode saved it.
+    #[serde(skip)]
+    pub videos_dropped: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
@@ -595,6 +600,7 @@ impl Default for Library {
             profile: Profile::default(),
             load_failed: false,
             profile_dropped: false,
+            videos_dropped: false,
         }
     }
 }
@@ -628,13 +634,16 @@ impl Library {
         #[derive(serde::Deserialize)]
         struct Has {
             profile: Option<serde::de::IgnoredAny>,
+            channels: Option<serde::de::IgnoredAny>,
         }
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let parsed: Option<Self> = serde_json::from_str(&text).ok();
         let load_failed = parsed.is_none();
         let mut lib = parsed.unwrap_or_default();
         lib.load_failed = load_failed;
-        lib.profile_dropped = !load_failed && serde_json::from_str::<Has>(&text).is_ok_and(|h| h.profile.is_none());
+        let has = serde_json::from_str::<Has>(&text).ok().filter(|_| !load_failed);
+        lib.profile_dropped = has.as_ref().is_some_and(|h| h.profile.is_none());
+        lib.videos_dropped = has.is_some_and(|h| h.channels.is_none());
         let lists = [&mut lib.favorites, &mut lib.recent].into_iter().chain(lib.playlists.values_mut());
         for t in lists.flatten() {
             t.title = plain_text(&t.title);
