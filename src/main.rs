@@ -1619,7 +1619,7 @@ impl App {
     fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(n) = self.sync_confirm.take() else { return };
         let mut remove = None;
-        egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
+        egui::Modal::new("sync_confirm".into()).frame(lists::window_frame()).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.label(RichText::new(format!("Remove {n} items from all your devices?")).font(FontId::new(20.0, semibold())).color(TEXT));
             ui.add_space(12.0);
@@ -1652,7 +1652,7 @@ impl App {
     fn sync_replace_modal(&mut self, ctx: &egui::Context) {
         let Some((nsec, relays)) = self.sync_replace.take() else { return };
         let mut answer = None;
-        egui::Modal::new("sync_replace".into()).show(ctx, |ui| {
+        let m = egui::Modal::new("sync_replace".into()).frame(lists::window_frame()).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.label(RichText::new("Join another sync group?").font(FontId::new(20.0, semibold())).color(TEXT));
             ui.add_space(12.0);
@@ -1679,6 +1679,7 @@ impl App {
                 Err(e) => self.sync_join_note = Some(e),
             },
             Some(false) => {}
+            None if m.should_close() => {}
             None => self.sync_replace = Some((nsec, relays)),
         }
     }
@@ -2634,7 +2635,7 @@ impl App {
         let trimmed = draft.trim();
         let taken = trimmed != old && self.lib.playlists.contains_key(trimmed);
         let valid = !trimmed.is_empty() && !taken;
-        let m = egui::Modal::new("rename_playlist".into()).show(ctx, |ui| {
+        let m = egui::Modal::new("rename_playlist".into()).frame(lists::window_frame()).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.label(RichText::new("Rename playlist").font(FontId::new(20.0, semibold())).color(TEXT));
             ui.add_space(12.0);
@@ -2741,7 +2742,7 @@ impl App {
         if let Some((mut path, first)) = self.import_modal.take() {
             let mut keep = true;
             let mut go = false;
-            let m = egui::Modal::new("import_playlist".into()).show(ctx, |ui| {
+            let m = egui::Modal::new("import_playlist".into()).frame(lists::window_frame()).show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.label(RichText::new("Import playlist").font(FontId::new(20.0, semibold())).color(TEXT));
                 ui.add_space(4.0);
@@ -2780,7 +2781,7 @@ impl App {
         if let Some((mut path, first)) = self.restore_modal.take() {
             let mut keep = true;
             let mut go = false;
-            let m = egui::Modal::new("restore_library".into()).show(ctx, |ui| {
+            let m = egui::Modal::new("restore_library".into()).frame(lists::window_frame()).show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.label(RichText::new("Restore backup").font(FontId::new(20.0, semibold())).color(TEXT));
                 ui.add_space(4.0);
@@ -4368,7 +4369,7 @@ impl eframe::App for App {
         self.tools_modal(&ctx);
         if self.keys_open {
             let mut open_settings = false;
-            let m = egui::Modal::new("shortcuts".into()).show(&ctx, |ui| {
+            let m = egui::Modal::new("shortcuts".into()).frame(lists::window_frame()).show(&ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(RichText::new("Keyboard shortcuts").font(FontId::new(20.0, semibold())).color(TEXT));
                 ui.add_space(10.0);

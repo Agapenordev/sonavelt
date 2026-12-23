@@ -110,9 +110,12 @@ fn bring(lib: &mut Library, b: Brought) {
     lib.watched.truncate(library::WATCHED);
 }
 
+pub(crate) fn window_frame() -> egui::Frame {
+    egui::Frame::new().fill(MENU).corner_radius(20).inner_margin(24).stroke(Stroke::new(1.0, HAIR))
+}
+
 pub(crate) fn window(ctx: &egui::Context, id: &str, w: f32, add: impl FnOnce(&mut Ui)) -> bool {
-    let frame = egui::Frame::new().fill(MENU).corner_radius(20).inner_margin(24).stroke(Stroke::new(1.0, HAIR));
-    let m = egui::Modal::new(egui::Id::new(id)).frame(frame).show(ctx, |ui| {
+    let m = egui::Modal::new(egui::Id::new(id)).frame(window_frame()).show(ctx, |ui| {
         ui.set_width(w);
         add(ui)
     });
