@@ -322,14 +322,16 @@ fn build<T: SizedSample + FromSample<f32>>(
 
 fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>, seek: f64, rate: u32, ch: u16, filter: Option<&str>) -> Result<(), String> {
     let mut cmd = crate::sources::tool("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "info"]);
+    // -nostats: no progress lines, so the last stderr line is the error
+    cmd.args(["-hide_banner", "-nostats", "-loglevel", "info"]);
     if input.starts_with("http") {
         // some stations and CDNs refuse ffmpeg's default "Lavf" agent with 403
         cmd.args(["-user_agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1"]);
         if input.contains(".googlevideo.com/") {
             cmd.args(["-rw_timeout", "4000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
         } else {
-            cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+            // without a timeout a server that goes silent holds the read forever
+            cmd.args(["-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
         }
     }
     if pipe.is_some() || input.contains(".googlevideo.com/") {
@@ -354,26 +356,38 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     let last_err = Arc::new(Mutex::new(String::new()));
     let (sh2, last_err2, stderr) = (sh.clone(), last_err.clone(), child.stderr.take().unwrap());
     thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        read_stderr(BufReader::new(stderr), |line| {
             if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
                 && let Some(secs) = parse_hms(d)
             {
                 sh2.duration_ms.store((secs * 1000.0) as u64, Relaxed);
             }
-            *last_err2.lock().unwrap() = line;
+            *last_err2.lock().unwrap() = line.to_string();
+        });
+    });
+
+    // A read blocked on a silent server never looks at `cancelled`, so a watcher kills the child instead.
+    let mut out = child.stdout.take().unwrap();
+    let child = Arc::new(Mutex::new(child));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (watch, flag, done) = (child.clone(), sh.clone(), finished.clone());
+    thread::spawn(move || {
+        while !done.load(Relaxed) {
+            if flag.cancelled.load(Relaxed) {
+                let _ = watch.lock().unwrap().kill();
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     });
 
-    let mut out = child.stdout.take().unwrap();
     let mut bytes = [0u8; 16384];
     let mut carry = Vec::new();
     let mut total = 0usize;
     let samples_per_second = rate as usize * ch as usize;
     loop {
         if sh.cancelled.load(Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(());
+            break;
         }
         // Keep speculative playback small. Once playing, allow a five-second skip locally.
         let ahead = if sh.frames_played.load(Relaxed) == 0 { 2 } else { 8 };
@@ -392,12 +406,61 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
         sh.buf.lock().unwrap().extend(samples);
         carry.drain(..whole);
     }
-    let _ = child.wait();
+    finished.store(true, Relaxed);
+    let cancelled = sh.cancelled.load(Relaxed);
+    let mut running = child.lock().unwrap();
+    if cancelled {
+        let _ = running.kill();
+    }
+    let status = running.wait();
+    if cancelled {
+        return Ok(());
+    }
     if total == 0 {
         let msg = last_err.lock().unwrap().clone();
         return Err(if msg.is_empty() { "playback failed".into() } else { msg });
     }
+    // Audio already played, so this is reported rather than returned: a retry would replay it from the start.
+    if !status.is_ok_and(|s| s.success()) {
+        let msg = last_err.lock().unwrap().clone();
+        *sh.error.lock().unwrap() = Some(if msg.is_empty() { "playback stopped early".into() } else { msg });
+    }
     Ok(())
+}
+
+/// Longest stderr line kept; the rest of a longer line is dropped, so one line can't grow without bound.
+const STDERR_LINE: usize = 8192;
+
+/// Calls `on_line` for each non-blank line of ffmpeg's stderr, until the pipe closes. `\r` ends a line too (progress
+/// updates use it), and bytes that aren't UTF-8 are replaced rather than ending the read.
+fn read_stderr(mut input: impl BufRead, mut on_line: impl FnMut(&str)) {
+    let mut line = Vec::new();
+    loop {
+        let avail = match input.fill_buf() {
+            Ok(b) if b.is_empty() => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let stop = avail.iter().position(|&c| c == b'\n' || c == b'\r');
+        let text = &avail[..stop.unwrap_or(avail.len())];
+        let room = STDERR_LINE.saturating_sub(line.len());
+        line.extend_from_slice(&text[..text.len().min(room)]);
+        let used = stop.map_or(avail.len(), |i| i + 1);
+        input.consume(used);
+        if stop.is_some() {
+            emit(&mut line, &mut on_line);
+        }
+    }
+    emit(&mut line, &mut on_line);
+}
+
+fn emit(line: &mut Vec<u8>, on_line: &mut impl FnMut(&str)) {
+    let text = String::from_utf8_lossy(line).into_owned();
+    if !text.trim().is_empty() {
+        on_line(&text);
+    }
+    line.clear();
 }
 
 fn parse_hms(s: &str) -> Option<f64> {
@@ -420,6 +483,21 @@ mod tests {
     fn parses_ffmpeg_duration() {
         assert_eq!(super::parse_hms("00:03:21.50"), Some(201.5));
         assert_eq!(super::parse_hms("N/A"), None);
+    }
+
+    #[test]
+    fn stderr_is_read_to_the_end_whatever_it_holds() {
+        let mut lines = Vec::new();
+        super::read_stderr(&b"  Duration: 00:03:21.50, start: 0.0\n\xff\xfe bad\rframe=  1\r\n"[..], |l| lines.push(l.to_string()));
+        assert_eq!(lines, ["  Duration: 00:03:21.50, start: 0.0", "\u{fffd}\u{fffd} bad", "frame=  1"]);
+    }
+
+    #[test]
+    fn stderr_lines_are_capped() {
+        let mut lens = Vec::new();
+        let input = [vec![b'a'; super::STDERR_LINE * 3], b"\nend\n".to_vec()].concat();
+        super::read_stderr(&input[..], |l| lens.push(l.len()));
+        assert_eq!(lens, [super::STDERR_LINE, 3]);
     }
 
     // Sound device + ffmpeg; run with `cargo test -- --ignored`.
