@@ -1,10 +1,11 @@
 <h1 align="center">
-  <img src="docs/sonavelt-banner.webp" width="100%" alt="Sonavelt — All your music. One home.">
+  <img src="docs/sonavelt-banner.webp" width="100%" alt="Sonavelt — YouTube and music. One home.">
 </h1>
 
 <p align="center">
-  <strong>A free, open-source music player for Windows, Linux and Android.</strong><br>
-  Play YouTube, internet radio and your own files in one queue. No account, ads or telemetry.
+  <strong>YouTube and your music in one free, open-source app for Windows, Linux and Android.</strong><br>
+  Watch videos without signing in. Play songs, internet radio and your own files. Keep it all in sync.<br>
+  Native and fast, built in Rust. No account, ads or telemetry.
 </p>
 
 <p align="center">
@@ -63,23 +64,48 @@ Sonavelt adds itself to your app launcher on first run. Keep the binary where yo
 
 ## Features
 
-<img src="docs/sonavelt-desktop.webp" width="100%" alt="Sonavelt on desktop with playlists on the left, two rows of personalized picks and the play queue on the right">
+Sonavelt has two sides, and the button beside its name switches between them. Each has its own Home, history and
+playlists, so videos never end up in your music.
+
+It's a native app, not a web page in a window: the desktop app is one program written in Rust, under 30 MB, with no browser
+engine inside. The Android app is Kotlin.
 
 > This page shows the development build. Check the [release notes](https://github.com/Agapenordev/sonavelt/releases) for what's available in your version.
 
+### YouTube
+
+<img src="docs/sonavelt-youtube.webp" width="100%" alt="The YouTube side of Sonavelt: a Home of videos, with history, playlists and channels in the sidebar">
+
+- **A Home of your own.** It's made from the channels you subscribe to and what you watch and like, on your device. No Google account.
+- **Everything around the video.** Likes, dislikes with an estimated count, comments to read, chapters, subtitles, playback speed and up to 1440p.
+- **Search with filters.** Narrow it by date, length and features such as subtitles or 4K.
+- **Playlists that play through.** Make your own, save videos to Watch later, or open any playlist by its link.
+- **A history by day.** Search it, go on where you stopped, pause it or clear it.
+- **Bring what you have.** [Import](#bring-what-you-have-on-youtube) your subscriptions, playlists, likes and history.
+
+### Music
+
+<img src="docs/sonavelt-desktop.webp" width="100%" alt="The music side of Sonavelt: playlists on the left, two rows of personalized picks and the play queue on the right">
+
+- **Songs, radio and your own files in one queue.** Search YouTube for a song, tune in to thousands of stations or point Sonavelt at your music folder.
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
-- **Watch YouTube too.** The button beside the name switches from music to a YouTube side of its own: a home feed made from your subscriptions, history and likes, channels, playlists of your own that play through, history that goes on where you stopped, Watch later, likes and dislikes with their counts, comments to read, subtitles, chapters and up to 1440p. No Google account, and your music stays as you left it.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
 - **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
 - **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
-- **Sync your devices.** Click your picture at the top right, turn on sync and choose **Add a device**. On your phone, tap your picture, then **Scan code**, or paste the private link. Your profile, favorites, playlists, recently played songs, YouTube channels and watch history sync through encrypted Nostr messages.
 - **Make it yours.** The player takes its colors from the cover. Adjust the background, choose an equalizer preset or turn on a private session to keep plays out of your history.
 
 On **Android**, control playback from your lock screen, notification or headphones.
 On **desktop**, drag tracks to reorder the queue, save it as a playlist, or crossfade between songs.
 
-### Bring your playlists
+### Sync
+
+Your profile, favorites, playlists, recently played songs, channels, playlists of videos and watch history, with where you
+stopped, are the same on every device. They travel as encrypted Nostr messages; there's no account and no Sonavelt server.
+
+Click your picture at the top right, turn on sync and choose **Add a device**. On your phone, tap your picture, then **Scan code**, or paste the private link.
+
+### Bring your music playlists
 
 On desktop, select **+** beside **Your library**, then **Import from Spotify, YouTube or a file**.
 
@@ -98,8 +124,11 @@ Some matches may be different versions or missing.
 On the YouTube side, open **Settings > YouTube** and import everything at once, or only your subscriptions, playlists, Watch later, liked videos or history.
 Google makes the file for you at [Takeout](https://takeout.google.com/settings/takeout/custom/youtube); choose the zip as
 it is. Sonavelt shows what it found, and you pick what to take: subscriptions, playlists, Watch later, liked videos and
-history (the newest 1,000 videos). Exports from FreeTube, NewPipe (its subscriptions), LibreTube and Invidious work too, and
-so does the link of a single public or unlisted playlist. The file is read on your device and sent nowhere.
+history (the newest 1,000 videos). Exports from FreeTube, NewPipe (its subscriptions), LibreTube and Invidious work too.
+The file is read on your device and sent nowhere.
+
+Google's file only holds the playlists of the channel you exported. For others, paste a link in the same window: a public or
+unlisted playlist, or a channel (such as `@name`) for all its public playlists. A private playlist has to be made unlisted first.
 
 <details>
 <summary><strong>Desktop keyboard shortcuts</strong></summary>

@@ -1,6 +1,6 @@
 {
   "version": "0.8.0",
-  "description": "One music player for YouTube, internet radio and your own files, with synced lyrics",
+  "description": "YouTube and music in one app: videos, songs, internet radio and your own files, in sync without an account",
   "homepage": "https://sonavelt.org/",
   "license": "MIT",
   "depends": [

@@ -99,17 +99,14 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - **Lyrics by sound.** Slowed and sped up uploads are compared with the recording, and their lyrics moved to match.
 - **AppImage** for Linux, with in-app updates.
 
-## Coming in the next version
-
-- **Keep playing.** Similar songs follow when the queue ends, and any song can start a run of songs like it.
-- **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out, checked the same way.
-
 ## Built, in the next version
 
-- **A YouTube side.** Beside the music, not in it: a home feed, search, channels and subscriptions,
-  playlists of your own, comments to read, likes, Watch later, history with where you stopped, subtitles,
-  quality and chapters, on desktop and Android, synced between them. All of what you have on YouTube comes
-  along from a Google Takeout file.
+- **A YouTube side.** Beside the music, not in it: a Home from your subscriptions, history and likes, search with filters,
+  channels, playlists of your own, comments to read, likes and dislikes, Watch later, a history by day that goes on where you
+  stopped, subtitles, quality and chapters, on desktop and Android, synced between them. What you have on YouTube comes
+  along from a Google Takeout file, and a channel's public playlists by its link.
+- **Keep playing.** Similar songs follow when the queue ends, and any song can start a run of songs like it.
+- **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out, checked the same way.
 
 ## Next
 

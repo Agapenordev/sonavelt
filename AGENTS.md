@@ -6,9 +6,9 @@ with more context.
 
 ## The project
 
-Sonavelt is a native music player for Linux and Windows, in Rust: YouTube (through `yt-dlp`), internet radio
-(radio-browser.info) and local files, with synced lyrics (LRCLIB). Beside the music it has a YouTube side for watching
-videos, with pages, history and a player of its own. The UI is immediate-mode
+Sonavelt is a native app for YouTube and music on Linux and Windows, in Rust, with two sides that never mix. The music side
+plays songs from YouTube (through `yt-dlp`), internet radio (radio-browser.info) and local files, with synced lyrics (LRCLIB).
+The YouTube side is for watching videos, with pages, history and a player of its own. Both sync between devices, encrypted, without an account. The UI is immediate-mode
 [egui](https://github.com/emilk/egui) 0.36 on eframe with the OpenGL (`glow`) backend. Audio is
 decoded by an `ffmpeg` child process and played through `cpal`.
 
