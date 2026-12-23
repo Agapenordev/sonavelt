@@ -165,14 +165,7 @@ impl App {
                 ui.add_space(76.0);
                 return ghost_cards(ui, 2, false);
             }
-            let sub = "Play a few songs first";
-            return self.empty_state(
-                ui,
-                crate::empty::Ghost::Covers(icon::MUSIC_NOTES),
-                "Nothing new yet",
-                sub,
-                &[crate::empty::Go::Search, crate::empty::Go::Import],
-            );
+            return self.empty_state(ui, empty::Ghost::Notes, "No new songs", &[empty::Go::Search, empty::Go::Import]);
         }
         let from = if self.home.seeded { "picked from what you play" } else { "popular right now" };
         self.header(ui, "Songs", &format!("{} new to you, {from}", count(self.songs.len(), "song")));
@@ -210,8 +203,7 @@ impl App {
                 if yours.is_empty() && self.busy.contains("photos") {
                     ghost_cards(ui, 1, true);
                 } else if yours.is_empty() {
-                    let sub = "Play a few songs first";
-                    self.empty_state(ui, crate::empty::Ghost::Faces, "No artists yet", sub, &[crate::empty::Go::Search, crate::empty::Go::Import]);
+                    self.empty_state(ui, empty::Ghost::Faces, "No artists", &[empty::Go::Search, empty::Go::Import]);
                 } else {
                     open = self.group_grid(ui, &yours, true, "");
                 }
@@ -315,8 +307,7 @@ impl App {
                     ghost_heading(ui);
                     ghost_cards(ui, 2, false);
                 } else if sections.is_empty() {
-                    let sub = "Play a few songs first";
-                    self.empty_state(ui, crate::empty::Ghost::Covers(icon::VINYL_RECORD), "No albums yet", sub, &[crate::empty::Go::Search]);
+                    self.empty_state(ui, empty::Ghost::Vinyl, "No albums", &[empty::Go::Search]);
                 }
                 for (i, (title, sub, groups)) in sections.iter().enumerate() {
                     home::section(ui, title, sub, rise(ui, since, i));
@@ -347,7 +338,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ghost_rows(ui, 8);
             } else {
-                ui.label(RichText::new("Couldn't find this one on YouTube Music").size(15.0).color(MUTED));
+                self.empty_state(ui, empty::Ghost::Look, "Couldn't find this one on YouTube Music", &[]);
             }
             return;
         }

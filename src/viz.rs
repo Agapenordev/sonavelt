@@ -249,18 +249,14 @@ pub fn fallback_cover(p: &Painter, r: Rect, key: &str, title: &str, radius: u8) 
     p.text(r.center() + vec2(0.0, r.height() * 0.02), egui::Align2::CENTER_CENTER, initial, FontId::new(r.height() * 0.46, serif()), white(200));
 }
 
-/// A record in its sleeve, slid `out` (0 to 1) of the way out to the right: what an empty place
-/// for songs shows. The record turns as it slides, the way a real one rolls.
-pub fn sleeve(p: &Painter, r: Rect, out: f32, accent: Color32, radius: u8) {
-    let rad = r.height() * 0.47;
-    let c = pos2(r.center().x + out * r.width() * 0.62, r.center().y);
+/// A record of radius `rad`, turned by `turn`.
+pub fn record(p: &Painter, c: Pos2, rad: f32, turn: f32, accent: Color32) {
     p.circle_filled(c, rad, INK);
     p.circle_stroke(c, rad - 0.5, egui::Stroke::new(1.0, white(34)));
     for k in 0..7 {
         p.circle_stroke(c, rad * (0.4 + k as f32 * 0.085), egui::Stroke::new(1.0, white(16)));
     }
-    // light caught on the grooves, on both sides, turned by the slide
-    let turn = 0.6 + out * 5.0;
+    // light caught on the grooves, on both sides
     for half in [0.0, std::f32::consts::PI] {
         let arc: Vec<Pos2> = (0..=14).map(|i| turn + half + i as f32 * 0.05).map(|a| c + vec2(a.cos(), a.sin()) * rad * 0.74).collect();
         p.add(egui::Shape::line(arc, egui::Stroke::new(3.0, white(48))));
@@ -268,6 +264,12 @@ pub fn sleeve(p: &Painter, r: Rect, out: f32, accent: Color32, radius: u8) {
     p.circle_filled(c, rad * 0.32, accent);
     p.circle_stroke(c, rad * 0.32, egui::Stroke::new(1.0, black(60)));
     p.circle_filled(c, rad * 0.035, INK);
+}
+
+/// A record in its sleeve, slid `out` (0 to 1) of the way out to the right: what an empty place
+/// for songs shows. It turns as it slides, the way a real one rolls, and by `turn`.
+pub fn sleeve(p: &Painter, r: Rect, out: f32, turn: f32, accent: Color32, radius: u8) {
+    record(p, pos2(r.center().x + out * r.width() * 0.62, r.center().y), r.height() * 0.47, 0.6 + out * 5.0 + turn, accent);
     // the sleeve, worn in a ring where the record pressed on it
     p.rect_filled(r, radius, MENU);
     p.rect_filled(r, radius, white(6));

@@ -290,7 +290,7 @@ class Tube(private val app: AppState) {
                 // when it fails or brings nothing new, what's there stays, and the end of the list isn't asked for again
                 further && had != null -> (had.clips + clips).distinctBy { it.id }.let { all -> Held(all, f?.more?.takeIf { all.size > had.clips.size }, channels = had.channels, scroll = had.scroll, orders = had.orders) }
                 f == null -> if (had?.clips.isNullOrEmpty()) Held(problem = r.exceptionOrNull()?.message ?: "Couldn't reach YouTube") else had
-                else -> Held(clips, f.more, if (clips.isEmpty()) "No videos found" else null, f.channels, orders = f.orders)
+                else -> Held(clips, f.more, null, f.channels, orders = f.orders)
             }
         }
     }

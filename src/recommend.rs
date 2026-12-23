@@ -146,7 +146,12 @@ impl Home {
     }
 
     pub fn stale(&self) -> bool {
-        self.shelves.is_empty() || !self.newer_than(if self.seeded { 3 * 3600 } else { 30 * 60 })
+        // made offline it has stations only
+        !self.has_songs() || !self.newer_than(if self.seeded { 3 * 3600 } else { 30 * 60 })
+    }
+
+    pub fn has_songs(&self) -> bool {
+        self.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
     }
 
     pub fn newer_than(&self, secs: u64) -> bool {
@@ -728,10 +733,19 @@ mod tests {
     use crate::library::Feedback;
 
     #[test]
+    fn a_home_made_offline_is_made_again() {
+        let shelf = |t: Track| Shelf { title: String::new(), subtitle: String::new(), tracks: vec![t] };
+        let mut home = Home { made_at: now_secs(), shelves: vec![shelf(radio("Station", "jazz"))], ..Default::default() };
+        assert!(home.stale());
+        home.shelves.push(shelf(yt("a", "Someone", 200.0)));
+        assert!(!home.stale());
+    }
+
+    #[test]
     fn home_is_stable_between_scheduled_updates() {
         let mut home = Home {
             made_at: now_secs().saturating_sub(3600),
-            shelves: vec![Shelf { title: String::new(), subtitle: String::new(), tracks: vec![] }],
+            shelves: vec![Shelf { title: String::new(), subtitle: String::new(), tracks: vec![yt("a", "Someone", 200.0)] }],
             ..Default::default()
         };
         assert!(home.stale());

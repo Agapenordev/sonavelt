@@ -37,7 +37,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/align.rs` | Lyrics lined up with the upload by sound: the recording and the upload compared by when they get louder, for slowed edits and videos with intros (kept in `~/.cache/sonavelt/lyric-fit.json`) |
 | `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General |
-| `src/empty.rs` | Empty places: the small scene, words and next-step buttons a page shows before there is anything on it |
+| `src/empty.rs` | Empty places: the small moving scenes, without words, and the next-step buttons a page shows when there is nothing on it or it couldn't be read |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
 | `src/single.rs` | One running copy at a time: a second launch shows the first one's window and quits |
@@ -136,7 +136,7 @@ The look is deliberate. Keep it.
 - Icons are Phosphor (`egui_phosphor::regular`), 16 to 19 px, colored with a text color. No emoji
   anywhere in the interface.
 - Fonts: Bricolage Grotesque for the interface, with `semibold()` for page and section titles;
-  Instrument Serif (`serif()`) only for the Now playing title, lyrics (on Android both are SemiBold instead, for reading at phone sizes), section headings (`home::section`), empty-page and tour card titles; the wordmark beside the logo is `semibold()`; DM Mono
+  Instrument Serif (`serif()`) only for the Now playing title, lyrics (on Android both are SemiBold instead, for reading at phone sizes), section headings (`home::section`), tour card titles; the wordmark beside the logo is `semibold()`; DM Mono
   (`FontId::monospace`) for key labels and small technical figures. Times use the interface font.
 - Layout: sidebar (places, Discover, then Your library), the page with its top bar (profile, notices,
   Settings), and the queue panel, in one flat window; Now playing takes the whole window: the sidebar and queue are a darker tint
@@ -148,10 +148,12 @@ The look is deliberate. Keep it.
   (Greek, Cyrillic), Hebrew, Thai, Devanagari, EastAsian, Emoji and Symbols.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
 - No line of explanation under a setting or a title that says it all; longer help belongs in the wiki.
+- An empty place never says so in text ("No videos yet"): it shows a scene from `empty.rs` (`Empty.kt` on Android) that acts out what belongs
+  there, with a button where there is a next step. Its name is for screen readers. Words only for a reason that can't be drawn.
 - Copy is plain and short: sentence case, no exclamation marks, no trailing period on labels,
   buttons and headings. Say what happens ("Pausing in 30 min"), not how great it is.
 - No glows, gradients between hues, or looping animation that doesn't mean something (the playing
-  equalizer and beat pulse are the exceptions, because they show the music).
+  equalizer and beat pulse, which show the music, and the scenes in empty places are the exceptions).
 
 For any visible change, run the app and look at it. Include a screenshot in the PR.
 

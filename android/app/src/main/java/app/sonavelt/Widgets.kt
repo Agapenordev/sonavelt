@@ -279,9 +279,6 @@ fun Header(title: String, meta: String? = null) = Column(Modifier.padding(bottom
     meta?.takeIf { it.isNotEmpty() }?.let { T(it, 14, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp)) }
 }
 
-@Composable
-fun Empty(msg: String) = T(msg, 16, MUTED, lines = 3, modifier = Modifier.padding(vertical = 16.dp))
-
 /** A track's artwork, faded in when it arrives; a plain tile while it loads, the drawn cover only when
  *  there is none to be had. `circle` for an artist's photo. */
 @Composable
@@ -395,7 +392,7 @@ fun CoverHeader(app: AppState, covers: List<Track>, kind: String, title: String,
                 val size = when { title.length <= 10 -> 34; title.length <= 22 -> 28; else -> 24 }
                 T(title, size, TEXT, SemiBold, lines = 3)
                 Spacer(Modifier.height(4.dp))
-                T(meta, 14, TEXT2, lines = 2)
+                if (!meta.startsWith("0 ")) T(meta, 14, TEXT2, lines = 2)
             }
         }
     }
@@ -535,6 +532,13 @@ fun Sheet(onDismiss: (() -> Unit)?, content: @Composable () -> Unit) {
             content()
         }
     }
+}
+
+/** Over the playlists a song can go to: a name here makes a new one. */
+@Composable
+fun NewListField(onName: (String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    Input(name, "New playlist", { name = it }, Modifier.fillMaxWidth().padding(vertical = 8.dp), 15, Ic.PLUS) { name.trim().takeIf { it.isNotEmpty() }?.let(onName) }
 }
 
 /** One line in a sheet's menu. */

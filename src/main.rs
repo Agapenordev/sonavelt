@@ -1930,9 +1930,7 @@ impl App {
                     if self.home.shelves.is_empty() && matches!(self.view, View::Home | View::Songs) {
                         self.view_since = self.ctx.input(|i| i.time);
                     }
-                    if !home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
-                        && self.home.shelves.iter().flat_map(|s| &s.tracks).any(|t| !t.is_radio())
-                    {
+                    if !home.has_songs() && self.home.has_songs() {
                         continue;
                     }
                     if !self.home.newer_than(1800) {
@@ -1972,7 +1970,11 @@ impl App {
                     if self.offline == up {
                         self.toast(if up { "Back online" } else { "Offline: downloaded songs and your files still play" });
                     }
+                    let back = up && self.offline;
                     self.offline = !up;
+                    if back && self.home.stale() {
+                        self.refresh_home();
+                    }
                 }
                 Msg::Avatar(saved) => {
                     self.busy.remove("avatar");
@@ -3047,11 +3049,11 @@ impl App {
                     ui.painter().rect_stroke(r, 8, Stroke::new(1.0, white(22)), egui::StrokeKind::Inside);
                     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon::MUSIC_NOTES, FontId::proportional(18.0), white(80));
                     ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new("Nothing playing").font(FontId::new(14.0, semibold())).color(TEXT2));
-                        ui.label(RichText::new("Pick a song or a station").size(12.0).color(MUTED));
-                    });
+                    // and its lines beside it
+                    let (r, resp) = ui.allocate_exact_size(vec2(112.0, 48.0), Sense::hover());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Nothing playing"));
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0.0, 12.0), vec2(112.0, 9.0)), 4, white(20));
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0.0, 28.0), vec2(68.0, 7.0)), 3, white(12));
                     return;
                 };
                 let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
@@ -3091,14 +3093,9 @@ impl App {
                 if !t.is_radio() {
                     let add = icon_btn(ui, icon::LIST_PLUS, None, 32.0).on_hover_text("Add to playlist");
                     let names = self.lib.playlist_names();
-                    egui::Popup::menu(&add).show(|ui| {
-                        if names.is_empty() {
-                            ui.label(RichText::new("No playlists yet").color(MUTED));
-                        }
-                        for name in names {
-                            if ui.button(&name).clicked() {
-                                self.apply(RowAct::AddTo(0, name), std::slice::from_ref(&t));
-                            }
+                    egui::Popup::menu(&add).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        if let Some(name) = pick_playlist(ui, &names) {
+                            self.apply(RowAct::AddTo(0, name), std::slice::from_ref(&t));
                         }
                     });
                 }
@@ -3216,7 +3213,7 @@ impl App {
     fn header(&self, ui: &mut Ui, title: &str, meta: &str) {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(title).font(FontId::new(34.0, semibold())).color(TEXT));
-        if !meta.is_empty() {
+        if !meta.is_empty() && !meta.starts_with("0 ") {
             ui.label(RichText::new(meta).size(13.0).color(TEXT2));
         }
         ui.add_space(24.0);
@@ -3282,37 +3279,20 @@ impl App {
         };
         if list.is_empty() {
             use empty::{Ghost, Go};
-            let scene = match which {
-                View::Favorites => Some((Ghost::Covers(icon::HEART), "No favorites yet", "Tap the heart on any song to keep it here", &[Go::Search][..])),
-                View::Recent => {
-                    Some((Ghost::Records, "Nothing played yet", "Every song you play lands here, ready to pick up again", &[Go::Search, Go::Radio][..]))
-                }
-                View::Playlist(_) => {
-                    Some((Ghost::Covers(icon::PLAYLIST), "An empty playlist", "Use Add songs, drag a song here, or right-click any song", &[][..]))
-                }
-                _ => None,
-            };
-            if let Some((ghost, title, sub, go)) = scene {
-                ui.add_space(24.0);
-                self.empty_state(ui, ghost, title, sub, go);
-                return;
-            }
             if which == View::Radio && self.view == View::Radio && self.busy.contains("radio") {
                 return ghost_cards(ui, 2, false);
             }
-            let msg = match which {
-                View::Radio => "No stations found",
-                View::Favorites => "Tap the heart on any song to keep it here",
-                View::Recent => "Songs you play will show up here",
-                View::Queue => "The queue is empty",
-                View::Playlist(_) => "Empty for now. Use Add songs, drag a song here, or right-click any song elsewhere",
-                View::YouTube => "No matching songs",
-                View::Found => "No matches in your library",
-                _ => "No songs available",
+            let (ghost, name, go): (_, _, &[Go]) = match which {
+                View::Favorites => (Ghost::Heart, "No favorites", &[Go::Search]),
+                View::Recent => (Ghost::Records, "Nothing played", &[Go::Search, Go::Radio]),
+                View::Playlist(_) => (Ghost::Rows, "Empty playlist", &[]),
+                View::Queue => (Ghost::Rows, "The queue is empty", &[]),
+                View::YouTube | View::Radio if self.offline => (Ghost::Cut, "You're offline", &[]),
+                View::Radio => (Ghost::Look, "No stations found", &[]),
+                _ => (Ghost::Look, "No songs found", &[]),
             };
             ui.add_space(24.0);
-            ui.label(RichText::new(msg).size(15.0).color(MUTED));
-            return;
+            return self.empty_state(ui, ghost, name, go);
         }
         let f = self.filter.to_lowercase();
         let idx: Vec<usize> =
@@ -3494,6 +3474,9 @@ impl App {
             self.spawn("suggest", move || Msg::Suggest(key, sources::youtube_mix(&seed, 16).unwrap_or_default()));
         }
         let picks: Vec<Track> = self.suggest.get(name).map_or_else(Vec::new, |s| s.0.iter().filter(|t| !have.contains(&t.key())).cloned().collect());
+        if picks.is_empty() && !busy {
+            return;
+        }
         ui.add_space(32.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Recommended").font(FontId::new(20.0, semibold())).color(TEXT));
@@ -3503,9 +3486,6 @@ impl App {
         let fits = ((ui.available_height() - 8.0) / (ROW_H + 4.0)).floor().max(0.0) as usize;
         if picks.is_empty() && busy {
             ghost_rows(ui, fits.min(5));
-        }
-        if picks.is_empty() && !busy {
-            ui.label(RichText::new("No suggestions right now").size(14.0).color(MUTED));
         }
         let arrived = since.unwrap_or(now);
         let (mut play, mut add) = (None, None);
@@ -3632,9 +3612,12 @@ impl App {
             },
             None => {
                 let out = 0.6 * (((ui.input(|i| i.time) - self.view_since) / 0.9).clamp(0.0, 1.0) as f32).powf(0.5);
-                viz::sleeve(&p, cover.translate(vec2(-size * 0.31 * out, 0.0)), out, self.aura.accent, 16);
+                let turn = if self.lib.settings.motion { (ui.input(|i| i.time) - self.view_since) as f32 * 0.9 } else { 0.0 };
+                viz::sleeve(&p, cover.translate(vec2(-size * 0.31 * out, 0.0)), out, turn, self.aura.accent, 16);
                 if out < 0.6 {
                     ui.ctx().request_repaint();
+                } else if self.lib.settings.motion {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
                 }
             }
         }
@@ -3643,10 +3626,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let Some(t) = &cur else {
-                ui.label(RichText::new("Nothing playing").font(FontId::new(32.0, serif())).color(TEXT));
-                ui.label(RichText::new("Find something on YouTube or the radio").size(15.0).color(TEXT2));
-                ui.add_space(16.0);
-                self.go_buttons(ui, &[empty::Go::Search, empty::Go::Radio], 1.0, false);
+                self.go_buttons(ui, &[empty::Go::Search, empty::Go::Radio], 1.0);
                 return;
             };
             let (title, artist) = shown(t);
@@ -3676,17 +3656,10 @@ impl App {
                         _ => None,
                     };
                     egui::Popup::menu(&more).show(|ui| {
-                        if !t.is_radio() {
-                            ui.menu_button(format!("{}  Add to playlist", icon::LIST_PLUS), |ui| {
-                                if names.is_empty() {
-                                    ui.label(RichText::new("No playlists yet").color(MUTED));
-                                }
-                                for name in &names {
-                                    if ui.button(name).clicked() {
-                                        self.apply(RowAct::AddTo(0, name.clone()), std::slice::from_ref(t));
-                                    }
-                                }
-                            });
+                        if !t.is_radio()
+                            && let Some(name) = playlist_menu(ui, icon::LIST_PLUS, &names)
+                        {
+                            self.apply(RowAct::AddTo(0, name), std::slice::from_ref(t));
                         }
                         if let Some(text) = &lyrics_text
                             && ui.button(format!("{}  Copy lyrics", icon::COPY)).clicked()
@@ -3918,9 +3891,15 @@ impl App {
             let next = self.qpos + 1..self.queue.len();
             let similar = next.clone().find(|i| self.follow.added.contains(&self.queue[*i].key()));
             if similar != Some(self.qpos + 1) {
-                let empty = if self.follow.finding { "Finding similar songs" } else { "Nothing next. Right-click a song to add it" };
-                ui.label(RichText::new(if next.is_empty() { empty } else { "Next up" }).size(12.0).color(MUTED));
-                ui.add_space(6.0);
+                if !next.is_empty() {
+                    ui.label(RichText::new("Next up").size(12.0).color(MUTED));
+                    ui.add_space(6.0);
+                } else if self.follow.finding {
+                    ghost_rows(ui, 4);
+                } else {
+                    ui.add_space(24.0);
+                    empty::scene(ui, empty::Ghost::Rows, "Nothing next", 144.0, self.aura.accent, self.lib.settings.motion);
+                }
             }
             for i in next {
                 if similar == Some(i) {
@@ -4155,7 +4134,7 @@ impl App {
                 }
                 notice(ui, icon::SPARKLE, TEXT, &format!("What's new in {}", updater::VERSION), "The version you're on", &self.whats_new, |_| {});
             } else if update.is_none() {
-                ui.label(RichText::new("Nothing new").size(13.0).color(MUTED));
+                empty::scene(ui, empty::Ghost::Bell, "Nothing new", 144.0, accent, self.lib.settings.motion);
             }
             ui.add_space(4.0);
         });
@@ -4682,22 +4661,9 @@ fn context_menu(resp: &egui::Response, i: usize, t: &Track, fav: bool, c: &RowCt
                 *act = Some(RowAct::Download(i));
             }
         }
-        ui.menu_button(format!("{}  Add to playlist", icon::PLAYLIST), |ui| {
-            let id = ui.id().with("new-playlist");
-            let mut name = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-            let r = ui.add(input(&mut name, &format!("{}  New playlist", icon::PLUS), 200.0, 13.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty() {
-                *act = Some(RowAct::AddTo(i, name.trim().to_string()));
-                name.clear();
-                ui.close();
-            }
-            ui.data_mut(|d| d.insert_temp(id, name));
-            for n in c.names {
-                if ui.button(n).clicked() {
-                    *act = Some(RowAct::AddTo(i, n.clone()));
-                }
-            }
-        });
+        if let Some(name) = playlist_menu(ui, icon::PLAYLIST, c.names) {
+            *act = Some(RowAct::AddTo(i, name));
+        }
         if !t.is_radio() && !t.artist.trim().is_empty() && ui.button(format!("{}  Go to artist", icon::USER)).clicked() {
             *act = Some(RowAct::Artist(i));
         }
@@ -5153,6 +5119,32 @@ fn import_row(ui: &mut Ui, job: &Importing, accent: Color32) {
     p.rect_filled(track, 1, white(24));
     p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * shown, 2.0)), 1, accent);
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+}
+
+/// "Add to playlist" in a song's menu. A click in its field is for typing, so it doesn't close it.
+fn playlist_menu(ui: &mut Ui, ic: &str, names: &[String]) -> Option<String> {
+    let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (_, inner) = egui::containers::menu::SubMenuButton::new(format!("{ic}  Add to playlist")).config(stay).ui(ui, |ui| pick_playlist(ui, names));
+    inner?.inner
+}
+
+/// The playlists a song can go to, under a field that makes a new one.
+fn pick_playlist(ui: &mut Ui, names: &[String]) -> Option<String> {
+    let id = ui.id().with("new-playlist");
+    let mut name = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    let r = ui.add(input(&mut name, &format!("{}  New playlist", icon::PLUS), 200.0, 13.0));
+    let made = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty();
+    let mut picked = made.then(|| std::mem::take(&mut name).trim().to_string());
+    ui.data_mut(|d| d.insert_temp(id, name));
+    for n in names {
+        if ui.button(n).clicked() {
+            picked = Some(n.clone());
+        }
+    }
+    if picked.is_some() {
+        ui.close();
+    }
+    picked
 }
 
 fn pill(ui: &mut Ui, label: &str, fill: Color32, color: Color32) -> egui::Response {
@@ -5994,8 +5986,7 @@ impl App {
         let songs: Vec<(String, String)> = self.lib.radio_songs.iter().filter(|(_, s)| seen.insert(s.to_lowercase())).cloned().collect();
         self.cover_header(ui, (icon::BROADCAST, white(24)), &[], "From the radio", "Heard on radio", &count(songs.len(), "song"));
         if songs.is_empty() {
-            let sub = "Play a station and the songs it plays are listed here, ready to keep";
-            self.empty_state(ui, empty::Ghost::Covers(icon::BROADCAST), "Nothing heard yet", sub, &[empty::Go::Radio]);
+            self.empty_state(ui, empty::Ghost::Radio, "Nothing heard", &[empty::Go::Radio]);
             return;
         }
         let mut act: Option<(String, u8)> = None; // 0 play, 1 heart, 2 search
@@ -6444,7 +6435,7 @@ impl App {
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
                     if pool.is_empty() {
-                        ui.label(RichText::new("Nothing matches. Press Enter to search YouTube").color(MUTED));
+                        empty::scene(ui, empty::Ghost::Look, "No songs found", 176.0, self.aura.accent, self.lib.settings.motion);
                     }
                     for t in &pool {
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
@@ -6513,7 +6504,7 @@ impl App {
             if self.busy.contains("artist") {
                 self.searching(ui);
             } else {
-                ui.label(RichText::new("No songs found for this artist").color(MUTED));
+                self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
             }
             return;
         }

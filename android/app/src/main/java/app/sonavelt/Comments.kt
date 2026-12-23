@@ -104,7 +104,7 @@ fun LazyListScope.comments(app: AppState) {
     val tube = app.tube
     val talk = tube.talk
     val all = talk.all
-    if (tube.page?.comments == null) return item { Empty("Comments are turned off") }
+    if (tube.page?.comments == null) return item { Scene(app, Ghost.Hush, "Comments are turned off") }
     item {
         Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             all.orders.forEachIndexed { i, (name, _) ->
@@ -112,11 +112,8 @@ fun LazyListScope.comments(app: AppState) {
             }
         }
         when {
-            talk.failed -> {
-                Empty("Couldn't load the comments")
-                Pill("Try again", white(26), TEXT) { tube.comments(Part.Order(talk.order)) }
-            }
-            all.list.isEmpty() -> if (talk.loading) LoadingRows(4) else Empty("No comments yet")
+            talk.failed -> Trouble(app, "Couldn't load the comments") { tube.comments(Part.Order(talk.order)) }
+            all.list.isEmpty() -> if (talk.loading) LoadingRows(4) else Scene(app, Ghost.Talk, "No comments")
         }
     }
     // while another order is on its way

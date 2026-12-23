@@ -256,7 +256,7 @@ private fun MoreSheet(app: AppState, t: Track, lyrics: (() -> Unit)?, close: () 
         }
         if (lists) {
             val names = app.lib.playlists.keys.toList()
-            if (names.isEmpty()) T("No playlists yet", 14, MUTED, modifier = Modifier.padding(8.dp))
+            NewListField { n -> close(); app.addToPlaylist(n, t); app.toast("Added to $n") }
             LazyColumn(Modifier.heightIn(max = 360.dp)) {
                 items(names) { n -> MenuItem(Ic.PLAYLIST, n) { close(); app.addToPlaylist(n, t); app.toast("Added to $n") } }
             }
@@ -280,12 +280,9 @@ private fun MoreSheet(app: AppState, t: Track, lyrics: (() -> Unit)?, close: () 
 
 @Composable
 private fun NothingPlaying(app: AppState) = Column(Modifier.fillMaxSize()) {
-    T("Nothing playing", 36, TEXT, Serif)
-    T("Find something on YouTube or the radio", 15, TEXT2)
-    Spacer(Modifier.height(16.dp))
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { GoButtons(app, listOf(Go.Search, Go.Radio)) }
+    EmptyState(app, Ghost.Records, "Nothing playing", listOf(Go.Search, Go.Radio))
     Spacer(Modifier.height(24.dp))
-    T("Recently played", 15, TEXT2, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     val recent = app.lib.recent.toList()
+    if (recent.isNotEmpty()) T("Recently played", 15, TEXT2, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     LazyColumn { itemsIndexed(recent) { i, _ -> TrackRow(app, recent, i, View.NowPlaying, false, false) } }
 }

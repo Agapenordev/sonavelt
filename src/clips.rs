@@ -528,7 +528,6 @@ impl App {
                 }
             }
             Ok(f) => {
-                held.problem = f.clips.is_empty().then(|| "No videos found".into());
                 held.found = f;
             }
             // what's there stays; the end of the list isn't asked for again
@@ -670,15 +669,16 @@ impl App {
         let shelf = &self.tube.shelf;
         let Some(held) = shelf.lists.get(&list) else { return };
         let of = if let List::Channel(id, _) | List::Within(id, _) = &list { Some(id.clone()) } else { None };
-        if held.found.clips.is_empty() && of.is_none() && held.problem.is_some() {
-            let why = held.problem.clone().unwrap_or_default();
-            ui.label(RichText::new(why).size(16.0).color(TEXT2));
-            ui.add_space(12.0);
-            if pill(ui, "Try again", white(26), TEXT).clicked() {
+        let (accent, moving) = (self.aura.accent, self.lib.settings.motion);
+        let none = held.found.clips.is_empty() && !held.loading;
+        if let Some(why) = held.problem.as_ref().filter(|_| none && of.is_none()) {
+            ui.add_space(48.0);
+            if empty::trouble(ui, why, accent, moving) {
                 self.find_videos(&list, false);
             }
             return;
         }
+        let mut again = false;
         let mut act = None;
         // everything on a channel's page shares one place on it
         let salt = of.clone().map_or(list.clone(), |id| List::Channel(id, 0));
@@ -694,12 +694,17 @@ impl App {
                 ui.add_space(20.0);
             }
             head(ui, art, &self.lib, act);
-            if let Some(why) = held.problem.as_ref().filter(|_| held.found.clips.is_empty() && !held.loading) {
-                ui.label(RichText::new(why).size(16.0).color(TEXT2));
+            if none {
+                ui.add_space(32.0);
+                match (&held.problem, &list) {
+                    (Some(why), _) => again = empty::trouble(ui, why, accent, moving),
+                    (None, List::Channel(..)) => _ = empty::scene(ui, Ghost::Videos, "No videos", 216.0, accent, moving),
+                    _ => _ = empty::scene(ui, Ghost::Look, "No videos found", 216.0, accent, moving),
+                }
             }
         });
-        if end {
-            self.find_videos(&list, true);
+        if end || again {
+            self.find_videos(&list, end);
         }
         if let Some(what) = act {
             self.act(what);
@@ -715,8 +720,7 @@ impl App {
     pub(crate) fn subscriptions_page(&mut self, ui: &mut Ui) {
         if self.lib.channels.is_empty() {
             ui.add_space(24.0);
-            let words = "Subscribe to channels, or import yours";
-            return self.empty_state(ui, Ghost::Faces, "Your channels' new videos", words, &[empty::Go::Bring]);
+            return self.empty_state(ui, Ghost::Faces, "No channels", &[empty::Go::Bring]);
         }
         ui.horizontal(|ui| {
             title(ui, "Subscriptions");
@@ -729,7 +733,8 @@ impl App {
         let shelf = &self.tube.shelf;
         let waiting = self.busy.contains("news") || !shelf.news.complete(&self.lib.channels);
         if shelf.new.is_empty() && !waiting {
-            ui.label(RichText::new("No videos found").size(16.0).color(TEXT2));
+            ui.add_space(32.0);
+            empty::scene(ui, Ghost::Videos, "No videos", 216.0, self.aura.accent, self.lib.settings.motion);
         }
         let mut act = None;
         grid(ui, &mut self.art, &self.lib, "subscriptions", &shelf.new, (waiting, false, ""), &mut act, |_, _, _| {});

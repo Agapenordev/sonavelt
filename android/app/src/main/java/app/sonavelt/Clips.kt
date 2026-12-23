@@ -5,6 +5,7 @@ package app.sonavelt
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -46,6 +47,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -160,7 +163,7 @@ fun SubscriptionsPage(app: AppState) = Page { width ->
     val tube = app.tube
     item { TopRow(app) }
     if (channels.isEmpty()) {
-        item { EmptyState(app, Ghost.Faces, "Your channels' new videos", "Subscribe to channels, or import yours", listOf(Go.Bring)) }
+        item { EmptyState(app, Ghost.Faces, "No channels", listOf(Go.Bring)) }
         return@Page
     }
     item {
@@ -183,7 +186,7 @@ fun SubscriptionsPage(app: AppState) = Page { width ->
             Spacer(Modifier.weight(1f))
             T("All channels", 14, TEXT2, modifier = Modifier.tap { app.go(View.Channels) }.padding(vertical = 8.dp))
         }
-        if (tube.fresh.isEmpty() && !tube.newsWaiting) Empty("No videos found")
+        if (tube.fresh.isEmpty() && !tube.newsWaiting) EmptyState(app, Ghost.Videos, "No videos")
     }
     if (tube.fresh.isEmpty() && tube.newsWaiting) ghostCards(width) else clipCards(app, tube.fresh, width)
 }
@@ -194,7 +197,7 @@ fun ChannelsPage(app: AppState) = Page {
     val channels = app.lib.channels.toList()
     item {
         BackRow(app, "Your channels") {}
-        if (channels.isEmpty()) EmptyState(app, Ghost.Faces, "No channels yet", "Subscribe to channels, or import yours", listOf(Go.Bring))
+        if (channels.isEmpty()) EmptyState(app, Ghost.Faces, "No channels", listOf(Go.Bring))
     }
     items(channels, key = { it.id }) { ChannelRow(app, it) }
 }
@@ -207,7 +210,7 @@ fun YouPage(app: AppState) = Page {
     item {
         TopRow(app)
         RailHead("History") { if (watched.isNotEmpty()) T("See all", 14, TEXT2, modifier = Modifier.tap { app.go(View.Watched) }.padding(8.dp)) }
-        if (watched.isEmpty()) T("What you watch is listed here", 14, MUTED, lines = 2, modifier = Modifier.padding(bottom = 16.dp))
+        if (watched.isEmpty()) Box(Modifier.padding(bottom = 20.dp)) { Scene(app, Ghost.Past, "No videos watched", 120.dp) }
         else LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(watched, key = { it.id }) { c ->
                 Column(Modifier.width(168.dp).tap(onLong = { app.clipMenu = c }) { app.tube.open(c) }) {
@@ -222,7 +225,12 @@ fun YouPage(app: AppState) = Page {
             if (lists.isNotEmpty()) T("See all", 14, TEXT2, modifier = Modifier.tap { app.go(View.VideoLists) }.padding(8.dp))
             IconBtn(Ic.PLUS, TEXT, 40.dp, 18) { app.namingList = "" }
         }
-        if (lists.isEmpty()) T("No playlists yet", 14, MUTED, lines = 2, modifier = Modifier.padding(bottom = 16.dp))
+        // the place of the first one, which makes it
+        if (lists.isEmpty()) Box(
+            Modifier.padding(bottom = 20.dp).size(168.dp, 95.dp).clip(RoundedCornerShape(10.dp)).background(white(10)).border(1.dp, HAIR, RoundedCornerShape(10.dp))
+                .semantics { contentDescription = "New playlist" }.tap { app.namingList = "" },
+            contentAlignment = Alignment.Center,
+        ) { Icon(Ic.PLUS, 24, TEXT2) }
         else LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(lists.take(12), key = { it.id }) { VideoListCard(app, it, Modifier.width(168.dp)) }
         }
@@ -263,9 +271,9 @@ fun LazyListScope.clipGrid(app: AppState, list: Listing, width: Dp) {
     when {
         held == null -> ghostCards(width)
         held.problem != null -> item {
-            Empty(held.problem)
-            Pill("Try again", white(26), TEXT) { app.tube.find(list) }
+            Trouble(app, held.problem) { app.tube.find(list) }
         }
+        held.clips.isEmpty() -> item { EmptyState(app, if (list is Listing.Of) Ghost.Videos else Ghost.Look, "No videos found") }
         else -> {
             clipCards(app, held.clips, width, (list as? Listing.Of)?.channel ?: (list as? Listing.Within)?.channel)
             // on screen a little before the end is reached

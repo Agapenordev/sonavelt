@@ -71,8 +71,7 @@ fun ChannelPage(app: AppState, id: String) {
             val c = page?.channel ?: app.lib.channels.firstOrNull { it.id == id }
             if (c != null) Head(app, c, page)
             tube.pages[id]?.exceptionOrNull()?.let { e ->
-                Empty(e.message ?: "Couldn't reach YouTube")
-                Pill("Try again", white(26), TEXT) { tube.channel(id) }
+                Trouble(app, e.message ?: "Couldn't reach YouTube") { tube.channel(id) }
             }
             if (page != null) Parts(app, id, page, now)
         }
@@ -169,10 +168,7 @@ private fun LazyListScope.part(app: AppState, c: Channel, tab: ChannelTab, width
     val s = got?.getOrNull()
     if (s == null) {
         if (got == null) ghostCards(width)
-        else item {
-            Empty(got.exceptionOrNull()?.message ?: "Couldn't reach YouTube")
-            Pill("Try again", white(26), TEXT) { tube.more(c.id, tab) }
-        }
+        else item { Trouble(app, got.exceptionOrNull()?.message ?: "Couldn't reach YouTube") { tube.more(c.id, tab) } }
         return
     }
     if (tab == ChannelTab.Playlists) {
@@ -181,7 +177,7 @@ private fun LazyListScope.part(app: AppState, c: Channel, tab: ChannelTab, width
             Row(Modifier.padding(bottom = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) { row.forEach { SetCard(app, it, Modifier.width(w)) } }
         }
     } else items(s.posts, key = { it.id }) { PostCard(app, c, it) }
-    if (s.sets.isEmpty() && s.posts.isEmpty()) item { Empty(if (tab == ChannelTab.Posts) "No posts here yet" else "No playlists here yet") }
+    if (s.sets.isEmpty() && s.posts.isEmpty()) item { if (tab == ChannelTab.Posts) EmptyState(app, Ghost.Talk, "No posts") else EmptyState(app, Ghost.Rows, "No playlists") }
     else if (s.more != null) item(key = "more${s.sets.size + s.posts.size}") {
         LaunchedEffect(Unit) { tube.more(c.id, tab) }
         Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { Spinner() }

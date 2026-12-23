@@ -550,6 +550,15 @@ pub fn youtube_mix(id: &str, n: usize) -> Result<Vec<Track>, String> {
     yt_flat(&["-I", &format!("1:{n}"), &format!("https://www.youtube.com/watch?v={id}&list=RDAMVM{id}")])
 }
 
+/// yt-dlp's last words, for people: without its own label, and plainly when there was no way through.
+fn yt_dlp_says(stderr: &str) -> String {
+    let last = stderr.lines().last().unwrap_or("YouTube search failed");
+    if ["Failed to resolve", "Unable to download", "Connection refused", "timed out"].iter().any(|e| last.contains(e)) {
+        return "Couldn't reach YouTube".into();
+    }
+    last.trim_start_matches("ERROR: ").to_string()
+}
+
 fn yt_flat(args: &[&str]) -> Result<Vec<Track>, String> {
     // Start the session while the first search is running, before a song is selected.
     static WARM: std::sync::Once = std::sync::Once::new();
@@ -558,7 +567,7 @@ fn yt_flat(args: &[&str]) -> Result<Vec<Track>, String> {
     });
     let out = youtube_command()?.args(["--flat-playlist", "-j", "--no-warnings"]).args(args).output().map_err(|e| format!("yt-dlp not found: {e}"))?;
     if !out.status.success() && out.stdout.is_empty() {
-        return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("YouTube search failed").to_string());
+        return Err(yt_dlp_says(&String::from_utf8_lossy(&out.stderr)));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -1537,6 +1546,13 @@ fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yt_dlp_errors_are_readable() {
+        let lost = "WARNING: x\nERROR: query \"zzz\" page 1: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve";
+        assert_eq!(yt_dlp_says(lost), "Couldn't reach YouTube");
+        assert_eq!(yt_dlp_says("ERROR: [youtube:tab] PL1: The playlist does not exist."), "[youtube:tab] PL1: The playlist does not exist.");
+    }
 
     #[test]
     fn spotify_links_give_kind_and_id() {

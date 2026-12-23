@@ -171,7 +171,7 @@ fun HomePage(app: AppState) {
         if (mixesAt == shelves.size) item { MixShelf(app) }
         if (home.shelves.isEmpty() && "home" in app.busy) item { Loading() }
         if (home.shelves.isEmpty() && "home" !in app.busy && lib.recent.isEmpty()) item {
-            EmptyState(app, Ghost.Records, "Nothing here yet", "Play a few songs first", listOf(Go.Search, Go.Radio))
+            EmptyState(app, Ghost.Records, "Nothing played", listOf(Go.Search, Go.Radio))
         }
     }
 }
@@ -249,13 +249,17 @@ fun YouTubePage(app: AppState) {
         }
     }
     when (app.searchTab) {
-        SearchTab.Songs -> if ("yt" in app.busy) item { Searching(app.accent) } else cardGrid(app, app.yt, View.YouTube, true, width, app.ytAt)
+        SearchTab.Songs -> when {
+            "yt" in app.busy -> item { Searching(app.accent) }
+            app.yt.isEmpty() -> item { EmptyState(app, Ghost.Look, "No songs found") }
+            else -> cardGrid(app, app.yt, View.YouTube, true, width, app.ytAt)
+        }
         SearchTab.Stations -> when {
             "stations" in app.busy -> item { Searching(app.accent) }
-            app.stations.isEmpty() -> item { Empty("No stations match") }
+            app.stations.isEmpty() -> item { EmptyState(app, Ghost.Look, "No stations found") }
             else -> cardGrid(app, app.stations, View.Radio, false, width, app.stationsAt)
         }
-        SearchTab.Library -> if (app.found.isEmpty()) item { Empty("Nothing in your library matches") } else trackRows(app, app.found, View.YouTube)
+        SearchTab.Library -> if (app.found.isEmpty()) item { EmptyState(app, Ghost.Look, "No songs found") } else trackRows(app, app.found, View.YouTube)
     }
   }
 }
@@ -353,7 +357,7 @@ fun RadioPage(app: AppState) = Page { width ->
     when {
         list.isNotEmpty() -> cardGrid(app, list, View.Radio, false, width, app.radiosAt)
         "radio" in app.busy -> item { Loading() }
-        else -> item { Empty("Nothing here yet") }
+        else -> item { EmptyState(app, Ghost.Look, "No stations found") }
     }
 }
 
@@ -476,7 +480,7 @@ fun LocalPage(app: AppState) {
         }
         if (granted) {
             if (app.local.isEmpty() && "local" in app.busy) item { LoadingRows() }
-            if (app.local.isEmpty() && "local" !in app.busy) item { EmptyState(app, Ghost.Covers(Ic.FOLDER_SIMPLE), "No music on this phone yet", "Songs you copy to the phone land here", listOf(Go.Search)) }
+            if (app.local.isEmpty() && "local" !in app.busy) item { EmptyState(app, Ghost.Folder, "No music on this phone", listOf(Go.Search)) }
             trackRows(app, app.local, View.Local)
         }
     }
@@ -494,12 +498,12 @@ fun ListPage(app: AppState, view: View) {
                 if (lib.favorites.isNotEmpty()) PlayButtons(app, { lib.favorites.toList() })
                 FilterBox(app, lib.favorites.size)
             }
-            if (lib.favorites.isEmpty()) item { EmptyState(app, Ghost.Covers(Ic.HEART), "No favorites yet", "Tap the heart on any song to keep it here", listOf(Go.Search)) }
+            if (lib.favorites.isEmpty()) item { EmptyState(app, Ghost.Heart, "No favorites", listOf(Go.Search)) }
             trackRows(app, lib.favorites.toList(), view, removable = true)
         }
         View.Recent -> Page {
             item { Header("Recently played") }
-            if (lib.recent.isEmpty()) item { EmptyState(app, Ghost.Records, "Nothing played yet", "What you play lands here", listOf(Go.Search, Go.Radio)) }
+            if (lib.recent.isEmpty()) item { EmptyState(app, Ghost.Records, "Nothing played", listOf(Go.Search, Go.Radio)) }
             trackRows(app, lib.recent.toList(), view, removable = true)
         }
         View.Queue -> Page {
@@ -515,7 +519,7 @@ fun ListPage(app: AppState, view: View) {
                     Pill("Clear upcoming", white(26), TEXT) { app.player.removeMediaItems(app.qpos + 1, app.player.mediaItemCount) }
                 }
             }
-            if (app.queue.isEmpty()) item { EmptyState(app, Ghost.Records, "The queue is empty", "What comes next shows up here", listOf(Go.Search)) }
+            if (app.queue.isEmpty()) item { EmptyState(app, Ghost.Rows, "The queue is empty", listOf(Go.Search)) }
             queueRows(app)
         }
         else -> {}
@@ -532,7 +536,7 @@ fun PlaylistPage(app: AppState, name: String) {
             if (list.isNotEmpty()) PlayButtons(app, { list }, add) else Box(Modifier.padding(bottom = 16.dp)) { Pill("Add songs", app.accent, INK, Ic.PLUS) { app.picker = name } }
             FilterBox(app, list.size)
         }
-        if (list.isEmpty()) item { EmptyState(app, Ghost.Covers(Ic.PLAYLIST), "An empty playlist", "Add some here, or hold a song anywhere and pick Add to playlist") }
+        if (list.isEmpty()) item { EmptyState(app, Ghost.Rows, "Empty playlist") }
         trackRows(app, list, View.Playlist(name), removable = true)
     }
 }
@@ -565,7 +569,7 @@ fun HeardPage(app: AppState) {
             Header("Heard on radio", count(songs.size, "song"))
             if ("heard" in app.busy) Box(Modifier.padding(bottom = 8.dp)) { Spinner() }
         }
-        if (songs.isEmpty()) item { EmptyState(app, Ghost.Covers(Ic.BROADCAST), "Nothing heard yet", "Play a station and the songs it plays show up here", listOf(Go.Radio)) }
+        if (songs.isEmpty()) item { EmptyState(app, Ghost.Radio, "Nothing heard", listOf(Go.Radio)) }
         items(songs) { (station, song) ->
             Row(Modifier.fillMaxWidth().height(ROW_H.dp).tap { app.heard(song, false) }, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 8.dp)) {

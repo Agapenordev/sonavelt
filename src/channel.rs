@@ -24,6 +24,8 @@ struct Part {
     shelf: Shelf,
     loading: bool,
     problem: Option<String>,
+    /// It was read, and there is nothing
+    none: bool,
 }
 
 #[derive(Default)]
@@ -53,9 +55,8 @@ impl App {
         let page = match self.tube.shelf.pages.all.get(id) {
             Some(Ok(page)) => page.clone(),
             Some(Err(why)) => {
-                ui.label(RichText::new(why).size(16.0).color(TEXT2));
-                ui.add_space(12.0);
-                if pill(ui, "Try again", white(26), TEXT).clicked() {
+                ui.add_space(48.0);
+                if empty::trouble(ui, why, self.aura.accent, self.lib.settings.motion) {
                     self.tube.shelf.pages.all.remove(id);
                 }
                 return;
@@ -110,11 +111,14 @@ impl App {
         let part = self.tube.shelf.pages.parts.entry(key.clone()).or_default();
         let empty = part.shelf.sets.is_empty() && part.shelf.posts.is_empty();
         if let Some(why) = &part.problem {
-            ui.label(RichText::new(why).size(16.0).color(TEXT2));
-            ui.add_space(12.0);
-            if pill(ui, "Try again", white(26), TEXT).clicked() {
+            if empty::trouble(ui, why, self.aura.accent, self.lib.settings.motion) {
                 *part = Part::default();
             }
+            return;
+        }
+        if part.none {
+            let (ghost, name) = if tab == Tab::Posts { (empty::Ghost::Talk, "No posts") } else { (empty::Ghost::Rows, "No playlists") };
+            empty::scene(ui, ghost, name, 176.0, self.aura.accent, self.lib.settings.motion);
             return;
         }
         if tab == Tab::Playlists {
@@ -171,9 +175,7 @@ impl App {
                 let after = part.shelf.sets.len() + part.shelf.posts.len();
                 // nothing new came: that was the end
                 part.shelf.more = s.more.filter(|_| after > before);
-                if after == 0 {
-                    part.problem = Some(if key.1 == Tab::Posts { "No posts here yet" } else { "No playlists here yet" }.into());
-                }
+                part.none = after == 0;
             }
             Err(_) if further => part.shelf.more = None,
             Err(e) => part.problem = Some(e),

@@ -149,8 +149,8 @@ impl App {
         ui.add_space(8.0);
         let parts = parts(&self.lib.watched, &self.tube.past, unix_now(), when::offset());
         if parts.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new("No videos found").size(16.0).color(TEXT2));
+            ui.add_space(48.0);
+            empty::scene(ui, empty::Ghost::Look, "No videos found", 216.0, self.aura.accent, self.lib.settings.motion);
         }
         egui::ScrollArea::vertical().id_salt("history").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

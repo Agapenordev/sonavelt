@@ -58,7 +58,7 @@ private fun LazyListScope.artists(app: AppState, width: Dp) {
     item { SectionTitle("Your artists", "The artists you play most") }
     when {
         yours.isEmpty() && "photos" in app.busy -> item { Loading(round = true) }
-        yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists yet", "Play a few songs first", listOf(Go.Search, Go.Import)) }
+        yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists", listOf(Go.Search, Go.Import)) }
         else -> groupGrid(app, yours, true, width)
     }
     if (ideas.isNotEmpty() || "ideas" in app.busy) {
@@ -71,7 +71,7 @@ private fun LazyListScope.songs(app: AppState, width: Dp) {
     val list = app.newSongs()
     if (list.isEmpty()) {
         if ("home" in app.busy) item { Loading() }
-        else item { EmptyState(app, Ghost.Covers(Ic.MUSIC_NOTES), "Nothing new yet", "Play a few songs first", listOf(Go.Search, Go.Import)) }
+        else item { EmptyState(app, Ghost.Notes, "No new songs", listOf(Go.Search, Go.Import)) }
         return
     }
     // covers in a grid, like the desktop's Songs page
@@ -89,7 +89,7 @@ private fun LazyListScope.albums(app: AppState, width: Dp) {
     }.filter { it.third.isNotEmpty() }
     when {
         sections.isEmpty() && "albums" in app.busy -> item { Loading() }
-        sections.isEmpty() -> item { EmptyState(app, Ghost.Covers(Ic.VINYL_RECORD), "No albums yet", "Play a few songs first", listOf(Go.Search)) }
+        sections.isEmpty() -> item { EmptyState(app, Ghost.Vinyl, "No albums", listOf(Go.Search)) }
     }
     for ((title, sub, groups) in sections) {
         item { SectionTitle(title, sub) }
@@ -149,7 +149,7 @@ fun ArtistPage(app: AppState, name: String) {
             CoverHeader(app, listOfNotNull(photo?.photoTrack()) + all.take(if (photo == null) 4 else 0), "Artist", photo?.name ?: name, meta, round = photo != null)
             if (all.isNotEmpty()) PlayButtons(app, { all })
         }
-        if (all.isEmpty()) item { if (finding) LoadingRows() else Empty("No songs found for this artist") }
+        if (all.isEmpty()) item { if (finding) LoadingRows() else EmptyState(app, Ghost.Look, "No songs found") }
         trackRows(app, all, View.Artist(name))
     }
 }
@@ -167,7 +167,7 @@ fun AlbumPage(app: AppState, name: String) {
                 if (release != null && name !in app.lib.playlists) IconBtn(Ic.PLUS, null, 44.dp, 22) { app.savePlaylistOf(name, songs) }
             }
         }
-        if (songs.isEmpty() && release != null) item { if ("album" in app.busy) LoadingRows() else Empty("Couldn't find this one on YouTube Music") }
+        if (songs.isEmpty() && release != null) item { if ("album" in app.busy) LoadingRows() else EmptyState(app, Ghost.Look, "Couldn't find this one on YouTube Music") }
         trackRows(app, songs, View.Album(name))
     }
 }

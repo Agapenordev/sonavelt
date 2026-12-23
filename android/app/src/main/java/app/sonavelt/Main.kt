@@ -320,7 +320,7 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
         m.why?.let { T(it, 13, TEXT2, lines = 2, modifier = Modifier.padding(bottom = 8.dp)) }
         if (playlists) {
             val names = app.lib.playlists.keys.toList()
-            if (names.isEmpty()) T("Create one in Library", 14, MUTED, modifier = Modifier.padding(8.dp))
+            NewListField { act(RowAct.AddTo(m.i, it)) }
             LazyColumn(Modifier.heightIn(max = 360.dp)) { items(names) { n -> MenuItem(Ic.PLAYLIST, n) { act(RowAct.AddTo(m.i, n)) } } }
             return@Sheet
         }
@@ -418,7 +418,7 @@ private fun NoticesSheet(app: AppState) = Sheet({ app.notices = false }) {
             if (Updater.whatsNew.isNotEmpty()) {
                 if (update) Box(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(1.dp).background(HAIR))
                 Notice(Ic.SPARKLE, TEXT, "What's new in $VERSION", "The version you're on", Updater.whatsNew) {}
-            } else if (!update) T("Nothing new", 14, MUTED)
+            } else if (!update) Scene(app, Ghost.Bell, "Nothing new")
         }
     }
 }
@@ -518,7 +518,7 @@ private fun PickerSheet(app: AppState, name: String) {
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.heightIn(max = 420.dp)) {
             if ("yt" in app.busy) item { Searching(app.accent) }
-            if (pool.isEmpty() && "yt" !in app.busy) item { T("Nothing matches. Press search to look on YouTube", 14, MUTED, lines = 2, modifier = Modifier.padding(8.dp)) }
+            if (pool.isEmpty() && "yt" !in app.busy) item { Scene(app, Ghost.Look, "No songs found", 176.dp) }
             items(pool, key = { it.key }) { t ->
                 val added = t.key in inList
                 Row(Modifier.fillMaxWidth().height(52.dp).tap { if (!added) app.addToPlaylist(name, t) }, verticalAlignment = Alignment.CenterVertically) {

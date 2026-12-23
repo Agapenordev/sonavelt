@@ -120,8 +120,9 @@ impl App {
     /// The comments, read once they're nearly on screen. `first` is what to ask for them; none when they're turned off.
     pub(crate) fn comments(&mut self, ui: &mut Ui, first: Option<&str>, act: &mut Option<Do>) {
         ui.add_space(28.0);
+        let (accent, moving) = (self.aura.accent, self.lib.settings.motion);
         if first.is_none() {
-            ui.label(RichText::new("Comments are turned off").size(15.0).color(TEXT2));
+            empty::scene(ui, empty::Ghost::Hush, "Comments are turned off", 168.0, accent, moving);
             return;
         }
         let near = ui.cursor().top() < ui.clip_rect().bottom() + 400.0;
@@ -144,15 +145,13 @@ impl App {
         });
         ui.add_space(20.0);
         if talk.failed {
-            ui.label(RichText::new("Couldn't load the comments").size(14.0).color(TEXT2));
-            ui.add_space(8.0);
-            if pill(ui, "Try again", white(26), TEXT).clicked() {
+            if empty::trouble(ui, "Couldn't load the comments", accent, moving) {
                 pick = Some(Pick::Part(Part::Order(talk.order)));
             }
         } else if talk.loading && talk.all.list.is_empty() || !talk.asked {
             ghost_rows(ui, 4);
         } else if talk.all.list.is_empty() {
-            ui.label(RichText::new("No comments yet").size(14.0).color(TEXT2));
+            empty::scene(ui, empty::Ghost::Talk, "No comments", 168.0, accent, moving);
         }
         // while another order is on its way
         ui.set_opacity(if talk.loading && talk.all.more.is_none() && !talk.all.list.is_empty() { 0.5 } else { 1.0 });

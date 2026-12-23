@@ -81,7 +81,7 @@ fun VideoListsPage(app: AppState) = Page { width ->
         BackRow(app, "Playlists") {
             IconBtn(Ic.PLUS, TEXT, 44.dp, 20) { app.namingList = "" }
         }
-        if (lists.isEmpty()) EmptyState(app, Ghost.Covers(Ic.QUEUE), "Your playlists", "Make one, or import yours", listOf(Go.NewList, Go.Bring))
+        if (lists.isEmpty()) EmptyState(app, Ghost.Rows, "No playlists", listOf(Go.NewList, Go.Bring))
     }
     val (cols, w) = cardColumns(width, 160.dp, 14.dp)
     items(lists.chunked(cols), key = { it[0].id }) { row ->
@@ -167,14 +167,13 @@ fun KeptPage(app: AppState, view: View) {
             }
             when {
                 linked?.isFailure == true -> {
-                    Empty(linked.exceptionOrNull()?.message ?: "Couldn't reach YouTube")
-                    Pill("Try again", white(26), TEXT) { tube.openLinked((view as View.LinkedList).id) }
+                    Trouble(app, linked.exceptionOrNull()?.message ?: "Couldn't reach YouTube") { tube.openLinked((view as View.LinkedList).id) }
                 }
                 view is View.LinkedList && linked == null -> Loading(5)
                 clips.isEmpty() -> when (view) {
-                    View.Later -> EmptyState(app, Ghost.Covers(Ic.CLOCK), "Nothing saved yet", "Save videos from their menu", listOf(Go.Bring))
-                    View.Liked -> EmptyState(app, Ghost.Covers(Ic.THUMBS_UP), "No liked videos yet", "Videos you like are kept here", listOf(Go.Bring))
-                    else -> { T(name, 24, TEXT, SemiBold, lines = 2); Empty("No videos yet") }
+                    View.Later -> EmptyState(app, Ghost.Clock, "Nothing in Watch later", listOf(Go.Bring))
+                    View.Liked -> EmptyState(app, Ghost.Like, "No liked videos", listOf(Go.Bring))
+                    else -> { T(name, 24, TEXT, SemiBold, lines = 2); EmptyState(app, Ghost.Videos, "No videos") }
                 }
                 else -> ListHead(app, view, name, clips)
             }
@@ -369,10 +368,7 @@ private fun Found(app: AppState, b: Brought) {
     T("Found", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     for ((glyph, label, n) in parts) TickRow(label !in skip, glyph, label, grouped(n)) { skip = if (label in skip) skip - label else skip + label }
     if (only != null && parts.none { it.second == only }) T("Nothing for $only in this file", 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp))
-    if (b.lists.isEmpty() && (only == null || only == "Playlists")) Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        T("No playlists in this file", 13, MUTED)
-        T("Get them by link", 13, LINK_BLUE, modifier = Modifier.tap { app.openBring("Playlists") })
-    }
+    if (b.lists.isEmpty() && (only == null || only == "Playlists")) T("Get playlists by link", 13, LINK_BLUE, modifier = Modifier.tap { app.openBring("Playlists") }.padding(vertical = 8.dp))
     Spacer(Modifier.height(12.dp))
     val any = parts.any { it.second !in skip }
     Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

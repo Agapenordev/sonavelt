@@ -85,12 +85,12 @@ fun HistoryPage(app: AppState) {
                 if (app.lib.settings.pauseHistory) T("Paused", 14, TEXT2)
                 IconBtn(Ic.DOTS_THREE_VERTICAL, TEXT, 44.dp, 20) { app.listMenu = View.Watched }
             }
-            if (all.isEmpty()) return@item EmptyState(app, Ghost.Covers(Ic.CLOCK_COUNTER_CLOCKWISE), "No videos watched yet", "What you watch is listed here", listOf(Go.Bring))
+            if (all.isEmpty()) return@item EmptyState(app, Ghost.Past, "No videos watched", listOf(Go.Bring))
             Input(find, "Search history", { find = it }, Modifier.fillMaxWidth())
             LazyRow(Modifier.bleed(20.dp).padding(top = 12.dp), contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(Kind.entries) { k -> Chip(k.label, k == kind) { kind = k } }
             }
-            if (days.isEmpty()) Empty("No videos found")
+            if (days.isEmpty()) EmptyState(app, Ghost.Look, "No videos found")
         }
         days.forEachIndexed { i, day ->
             // a day can come twice when a video in between doesn't say when it was watched

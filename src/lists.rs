@@ -9,8 +9,6 @@ use takeout::Brought;
 use tube::Do;
 use youtube::Clip;
 
-const NO_LISTS: &str = "No playlists in this file";
-
 /// The videos that play one after another, from a playlist's page.
 pub(crate) struct Line {
     pub(crate) name: String,
@@ -308,8 +306,7 @@ impl App {
     pub(crate) fn lists_page(&mut self, ui: &mut Ui) {
         if self.lib.video_lists.is_empty() {
             ui.add_space(24.0);
-            let words = "Make one, or import yours";
-            return self.empty_state(ui, Ghost::Covers(icon::QUEUE), "Your playlists", words, &[Go::NewList, Go::Bring]);
+            return self.empty_state(ui, Ghost::Rows, "No playlists", &[Go::NewList, Go::Bring]);
         }
         ui.horizontal(|ui| {
             title(ui, "Playlists");
@@ -368,9 +365,8 @@ impl App {
             match self.tube.shelf.linked.get(id) {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
-                    ui.label(RichText::new(e).size(16.0).color(TEXT2));
-                    ui.add_space(12.0);
-                    if pill(ui, "Try again", white(26), TEXT).clicked() {
+                    ui.add_space(48.0);
+                    if empty::trouble(ui, e, self.aura.accent, self.lib.settings.motion) {
                         self.open_linked(id.clone());
                     }
                     return;
@@ -386,20 +382,21 @@ impl App {
         let mut act = None;
         let mut moved = None;
         if clips.is_empty() && !matches!(view, View::VideoList(_) | View::LinkedList(_)) {
-            let (ic, what, words) = match view {
-                View::Later => (icon::CLOCK, "Nothing saved yet", "Save videos from their menu"),
-                View::Liked => (icon::THUMBS_UP, "No liked videos yet", "Videos you like are kept here"),
-                _ => (icon::CLOCK_COUNTER_CLOCKWISE, "No videos watched yet", "What you watch is listed here"),
+            let (ghost, name) = match view {
+                View::Later => (Ghost::Clock, "Nothing in Watch later"),
+                View::Liked => (Ghost::Like, "No liked videos"),
+                _ => (Ghost::Past, "No videos watched"),
             };
             ui.add_space(24.0);
-            return self.empty_state(ui, Ghost::Covers(ic), what, words, &[Go::Bring]);
+            return self.empty_state(ui, ghost, name, &[Go::Bring]);
         }
         egui::ScrollArea::vertical().id_salt(self.name_of(view)).auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(980.0);
             self.list_head(ui, view, &clips, &mut act);
             ui.add_space(20.0);
             if clips.is_empty() {
-                ui.label(RichText::new("No videos yet").size(15.0).color(TEXT2));
+                ui.add_space(24.0);
+                empty::scene(ui, Ghost::Videos, "No videos", 216.0, self.aura.accent, self.lib.settings.motion);
             }
             self.rows(ui, view, &clips, &mut act, &mut moved);
             ui.add_space(24.0 + self.under_mini());
@@ -435,7 +432,8 @@ impl App {
         let waiting = clips.iter().filter(|c| c.title.is_empty() && !self.tube.shelf.asked.contains(&c.id)).count();
         let time = if total > 0.0 { long(total) } else { String::new() };
         let more = if waiting > 0 { format!("Getting {} more names", grouped(waiting)) } else { String::new() };
-        let what = dotted(&[&format!("{} video{}", grouped(clips.len()), if clips.len() == 1 { "" } else { "s" }), &time, &more]);
+        let many = if clips.is_empty() { String::new() } else { format!("{} video{}", grouped(clips.len()), if clips.len() == 1 { "" } else { "s" }) };
+        let what = dotted(&[&many, &time, &more]);
         text(ui.painter(), at + vec2(0.0, tall + 6.0), &what, 14.0, TEXT2, w, FontFamily::Proportional);
         let buttons = Rect::from_min_max(pos2(at.x, pic.bottom() - 40.0), pos2(r.right(), pic.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::left_to_right(Align::Center)), |ui| {
@@ -747,10 +745,7 @@ impl App {
                 }
                 if b.lists.is_empty() && im.only.is_none_or(|i| i == 1) {
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(NO_LISTS).size(13.0).color(MUTED));
-                        link = ui.link(RichText::new("Get them by link").size(13.0).color(LINK_BLUE)).clicked();
-                    });
+                    link = ui.link(RichText::new("Get playlists by link").size(13.0).color(LINK_BLUE)).clicked();
                 }
                 ui.add_space(20.0);
                 let any = parts(b).iter().zip(im.skip).any(|(p, skip)| p.2 > 0 && !skip);
