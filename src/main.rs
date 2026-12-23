@@ -2225,7 +2225,17 @@ impl App {
                     self.toast(format!("Can't play: {err}"));
                 }
             } else if e.ended() && !self.tube.lead {
-                self.next(true);
+                let station = self.current.as_ref().is_some_and(Track::is_radio);
+                if !e.resume(station) {
+                    if station {
+                        e.stop();
+                        if !self.station_fallback() {
+                            self.toast("The station stopped sending");
+                        }
+                    } else {
+                        self.next(true);
+                    }
+                }
             }
         }
         self.tube_tick();

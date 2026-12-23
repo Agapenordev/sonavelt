@@ -628,10 +628,10 @@ impl App {
         self.names_tick();
         let Some(w) = &mut self.tube.watch else { return };
         let was_over = w.ended;
-        if let Some(e) = &w.engine {
+        if let Some(e) = &mut w.engine {
             e.set_volume(volume);
             w.error = e.take_error().or(w.error.take());
-            w.ended = w.ended || (e.ended() && w.error.is_none());
+            w.ended = w.ended || (e.ended() && w.error.is_none() && !e.resume(false));
             if w.clip.length == 0.0 {
                 w.clip.length = e.duration().unwrap_or(0.0);
             }

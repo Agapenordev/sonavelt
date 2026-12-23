@@ -266,6 +266,17 @@ impl Engine {
     pub fn ended(&self) -> bool {
         self.active() && self.shared.reader_done.load(Relaxed) && self.shared.buf.lock().unwrap().is_empty()
     }
+    /// Goes on with a stream that ended before its song did (ffmpeg calls a dropped connection a normal end), or with a
+    /// station, which has no end. False when it was the end, or when the last try got nowhere.
+    pub fn resume(&mut self, station: bool) -> bool {
+        let remote = self.input.as_ref().is_some_and(|i| !matches!(i, Input::FileOrUrl(path) if !path.starts_with("http")));
+        let cut = station || self.duration().is_some_and(|d| self.position() + 5.0 < d);
+        let go = remote && cut && self.elapsed_audio() > 5.0;
+        if go {
+            self.restart(if station { 0.0 } else { self.position() });
+        }
+        go
+    }
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
     }
@@ -425,18 +436,13 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     if cancelled {
         let _ = running.kill();
     }
-    let status = running.wait();
+    let _ = running.wait();
     if cancelled {
         return Ok(());
     }
     if total == 0 {
         let msg = last_err.lock().unwrap().clone();
         return Err(if msg.is_empty() { "playback failed".into() } else { msg });
-    }
-    // Audio already played, so this is reported rather than returned: a retry would replay it from the start.
-    if !status.is_ok_and(|s| s.success()) {
-        let msg = last_err.lock().unwrap().clone();
-        *sh.error.lock().unwrap() = Some(if msg.is_empty() { "playback stopped early".into() } else { msg });
     }
     Ok(())
 }
@@ -450,7 +456,7 @@ fn read_stderr(mut input: impl BufRead, mut on_line: impl FnMut(&str)) {
     let mut line = Vec::new();
     loop {
         let avail = match input.fill_buf() {
-            Ok(b) if b.is_empty() => break,
+            Ok([]) => break,
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -544,6 +550,64 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = std::fs::remove_file(file);
         assert!(e.position() > 100.2 && !e.ended(), "position {}", e.position());
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use std::io::{Read, Write};
+
+    // Sound device + ffmpeg, about 20 s; run with `cargo test -- --ignored dropped`.
+    #[test]
+    #[ignore]
+    fn a_dropped_connection_goes_on_where_it_stopped() {
+        let file = std::env::temp_dir().join(format!("sonavelt-cut-{}.mp3", std::process::id()));
+        assert!(crate::sources::tool("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=60", "-y"]).arg(&file).status().unwrap().success());
+        let data = std::fs::read(&file).unwrap();
+        let _ = std::fs::remove_file(file);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.mp3", server.local_addr().unwrap());
+        let back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let up = back.clone();
+        std::thread::spawn(move || {
+            for (n, conn) in server.incoming().flatten().enumerate() {
+                let mut conn = conn;
+                let mut req = [0; 2048];
+                let got = conn.read(&mut req).unwrap_or(0);
+                let up = up.load(std::sync::atomic::Ordering::Relaxed);
+                if n > 0 && !up {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req[..got]).to_lowercase();
+                let from = req.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse::<usize>().ok()).unwrap_or(0);
+                let end = if up { data.len() } else { data.len() / 5 };
+                let (total, last) = (data.len(), data.len() - 1);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{last}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    total - from
+                );
+                let _ = conn.write_all(&data[from.min(end)..end]);
+            }
+        });
+        let mut e = super::Engine::new().unwrap();
+        e.set_volume(0.0);
+        e.play(&url, 0.0);
+        let start = std::time::Instant::now();
+        while !e.ended() {
+            assert!(e.take_error().is_none() && start.elapsed().as_secs() < 40);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let at = e.position();
+        assert!((8.0..16.0).contains(&at), "what had arrived was played: {at}");
+        back.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(e.resume(false));
+        while e.elapsed_audio() < 0.5 {
+            assert!(e.take_error().is_none() && start.elapsed().as_secs() < 50);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(e.position() > at && !e.ended());
+        assert!(!e.resume(false), "nothing new was heard since the last try");
     }
 }
 
