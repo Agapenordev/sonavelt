@@ -6,7 +6,7 @@ use super::*;
 /// One stop: the place it lights up (as recorded in `App::marks`), its title and what it says.
 const STEPS: [(Option<&str>, &str, &str); 8] = [
     (None, "Welcome to Sonavelt", "A quick look around"),
-    (Some("sides"), "Music and YouTube", "Switch between the two here"),
+    (Some("sides"), "Music and YouTube", "This button switches between the two"),
     (Some("search"), "Find any song", "Songs, artists and albums from YouTube"),
     (Some("radio"), "Tune in to radio", "Thousands of stations from around the world"),
     (Some("discover"), "Your music, sorted", "Your artists, songs and albums, and new ones picked for you"),
@@ -17,6 +17,8 @@ const STEPS: [(Option<&str>, &str, &str); 8] = [
 
 pub(crate) struct Tour {
     step: usize,
+    /// Only the button that switches sides, for those who get no tour or not yet
+    hint: bool,
     /// When this step began, for the card's entrance
     since: f64,
     /// The lit area as drawn, gliding toward the step's place
@@ -27,6 +29,9 @@ pub(crate) struct Tour {
 fn card_spot(hole: Rect, screen: Rect) -> (egui::Align2, egui::Pos2) {
     if hole.width() > screen.width() * 0.5 {
         (egui::Align2::CENTER_BOTTOM, pos2(screen.center().x, hole.top() - 20.0))
+    } else if hole.center().x < screen.center().x && hole.top() < 60.0 {
+        // beside its middle, the card would be pushed against the top of the window
+        (egui::Align2::LEFT_TOP, pos2(hole.right() + 24.0, hole.top()))
     } else if hole.center().x < screen.center().x {
         (egui::Align2::LEFT_CENTER, pos2(hole.right() + 24.0, hole.center().y))
     } else {
@@ -75,26 +80,32 @@ fn after(step: usize, forward: bool, steps: usize) -> Option<usize> {
 impl App {
     pub(crate) fn start_tour(&mut self) {
         self.set_view(View::Home);
-        self.tour = Some(Tour { step: 0, since: self.ctx.input(|i| i.time), shown: None });
+        self.tour = Some(Tour { step: 0, hint: false, since: self.ctx.input(|i| i.time), shown: None });
     }
 
     fn end_tour(&mut self) {
-        self.tour = None;
-        if self.lib.tour_pending {
-            self.lib.tour_pending = false;
-            self.lib.save();
-        }
+        let Some(tour) = self.tour.take() else { return };
+        self.lib.tour_pending &= tour.hint;
+        self.lib.switch_shown |= self.lib.settings.youtube();
+        self.lib.save();
     }
 
     /// Draws the tour over everything, if one is on, and takes all input while it is.
     pub(crate) fn tour(&mut self, ctx: &egui::Context) {
-        if self.tour.is_none() && self.lib.tour_pending && self.tube.side == tube::Side::Music && (self.tools_missing.is_empty() || self.tools_later) {
-            self.start_tour();
+        if self.tour.is_none() && (self.tools_missing.is_empty() || self.tools_later) {
+            let both = self.lib.settings.music() && self.lib.settings.youtube();
+            if self.lib.tour_pending && self.tube.side == tube::Side::Music {
+                self.start_tour();
+            } else if both && !self.lib.switch_shown && self.view != View::NowPlaying {
+                self.tour = Some(Tour { step: 0, hint: true, since: ctx.input(|i| i.time), shown: None });
+            }
         }
         let accent = self.aura.accent;
         // nothing to switch between without YouTube
-        let steps: Vec<_> = STEPS.into_iter().filter(|s| s.0 != Some("sides") || self.lib.settings.youtube()).collect();
+        let youtube = self.lib.settings.youtube();
         let Some(tour) = &mut self.tour else { return };
+        let hint = tour.hint;
+        let steps: Vec<_> = STEPS.into_iter().filter(|s| if s.0 == Some("sides") { youtube } else { !hint }).collect();
         let screen = ctx.content_rect();
         let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.1)));
         let (place, title, words) = steps[tour.step];
@@ -131,7 +142,7 @@ impl App {
                     if place.is_none() {
                         ui.add(egui::Image::new((self.logo.id(), Vec2::splat(40.0))));
                         ui.add_space(6.0);
-                    } else {
+                    } else if !hint {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
                         for i in 1..steps.len() {
                             let c = pos2(r.left() + 3.0 + (i - 1) as f32 * 14.0, r.center().y);
@@ -149,6 +160,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let next = match step {
+                                _ if hint => "Got it",
                                 0 => "Show me around",
                                 _ if last => "Start listening",
                                 _ => "Next",
@@ -214,6 +226,8 @@ mod tests {
         let bar = Rect::from_min_size(pos2(0.0, 912.0), vec2(1600.0, 88.0));
         let gear = Rect::from_min_size(pos2(1540.0, 24.0), vec2(32.0, 32.0));
         assert_eq!(card_spot(side, screen).0, egui::Align2::LEFT_CENTER);
+        let switch = Rect::from_min_size(pos2(150.0, 36.0), vec2(40.0, 32.0));
+        assert_eq!(card_spot(switch, screen), (egui::Align2::LEFT_TOP, pos2(214.0, 36.0)));
         assert_eq!(card_spot(bar, screen).0, egui::Align2::CENTER_BOTTOM);
         assert_eq!(card_spot(gear, screen).0, egui::Align2::RIGHT_TOP);
     }

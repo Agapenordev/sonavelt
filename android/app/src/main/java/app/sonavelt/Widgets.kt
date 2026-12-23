@@ -357,6 +357,7 @@ private fun ModeButton(app: AppState) {
     // the page around it is a new one after the switch, so the change is picked up from when that was
     val t = remember { Animatable(if (System.nanoTime() - app.swapped < 300_000_000) 0f else 1f) }
     LaunchedEffect(Unit) { t.animateTo(1f, tween(280)) }
+    LaunchedEffect(app.lib.settings.sides) { app.hintSwitch() }
     val music = app.onVideos != t.value > 0.5f
     Box(
         Modifier.mark(app, "sides").size(40.dp, 36.dp).clip(RoundedCornerShape(10.dp)).background(white((18 * h).toInt())).tap(src) { app.side(!app.onVideos) }

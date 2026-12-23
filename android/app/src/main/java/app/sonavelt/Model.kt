@@ -139,6 +139,8 @@ class Library(
     var videoQuality: Int = 0,
     /** Set for a new library; the first-run tour clears it. */
     var tourPending: Boolean = false,
+    /** The button that switches between music and YouTube was pointed out. */
+    var switchShown: Boolean = false,
     /** The version whose "What's new" was opened; a newer build shows its notes as unread. */
     var seenVersion: String = "",
     /** A playlist's own picture, by playlist name: the cover of an imported Spotify playlist. */
@@ -270,11 +272,12 @@ class Library(
     }
 }
 
-/** Writes `text` to a temporary file, then renames it over `file`, so a crash mid-write never leaves half a file. */
+/** Writes `text` to a temporary file, then renames it over `file`, so a crash mid-write never leaves half a file,
+ * and a phone that dies right after never an empty one. */
 fun writeAtomic(file: File, text: String) {
     val tmp = File(file.path + ".tmp")
     try {
-        tmp.writeText(text)
+        tmp.outputStream().use { it.write(text.toByteArray()); it.fd.sync() }
         if (!tmp.renameTo(file)) throw IOException("Couldn't replace ${file.name}")
     } catch (e: Exception) {
         tmp.delete()

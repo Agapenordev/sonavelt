@@ -44,7 +44,7 @@ import kotlin.math.roundToInt
 /** One stop: the place it lights up (a name in `AppState.marks`), its title and what it says. */
 private val STEPS = listOf(
     Triple(null, "Welcome to Sonavelt", "A quick look around"),
-    Triple("sides", "Music and YouTube", "Switch between the two here"),
+    Triple("sides", "Music and YouTube", "This button switches between the two"),
     Triple("tab-search", "Find any song", "Songs, artists and albums from YouTube"),
     Triple("tab-radio", "Tune in to radio", "Thousands of stations from around the world"),
     Triple("tab-discover", "Your music, sorted", "Your artists, songs and albums, and new ones picked for you"),
@@ -56,7 +56,7 @@ private val STEPS = listOf(
 @Composable
 fun TourOverlay(app: AppState, step: Int) {
     // a stop whose place isn't on screen (no song in the player yet) is left out
-    val stops = STEPS.filter { it.first == null || app.marks[it.first] != null && (it.first != "sides" || app.lib.settings.youtube) }
+    val stops = STEPS.filter { if (app.hint) it.first == "sides" else it.first == null || app.marks[it.first] != null && (it.first != "sides" || app.lib.settings.youtube) }
     val (place, title, words) = stops.getOrNull(step) ?: return LaunchedEffect(Unit) { app.endTour() }
     val last = step == stops.lastIndex
     BackHandler { app.endTour() }
@@ -101,15 +101,14 @@ fun TourOverlay(app: AppState, step: Int) {
                     .graphicsLayer { alpha = card.value; translationY = 10.dp.toPx() * (1 - card.value) }
                     .clip(RoundedCornerShape(16.dp)).background(MENU).border(1.dp, HAIR, RoundedCornerShape(16.dp)).padding(20.dp),
             ) {
-                T("${step + 1} of ${stops.size}", 11, MUTED, Mono)
-                Spacer(Modifier.height(6.dp))
+                if (!app.hint) T("${step + 1} of ${stops.size}", 11, MUTED, Mono, modifier = Modifier.padding(bottom = 6.dp))
                 T(title, 28, TEXT, Serif, lines = 2)
                 Spacer(Modifier.height(4.dp))
                 T(words, 15, TEXT2, lines = 4)
                 Spacer(Modifier.height(18.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
                     if (!last) T("Skip", 15, TEXT2, modifier = Modifier.tap { app.endTour() }.padding(horizontal = 12.dp, vertical = 10.dp))
-                    Pill(if (last) "Done" else if (step == 0) "Show me" else "Next", app.accent, INK) { if (last) app.endTour() else app.tour = step + 1 }
+                    Pill(if (app.hint) "Got it" else if (last) "Done" else if (step == 0) "Show me" else "Next", app.accent, INK) { if (last) app.endTour() else app.tour = step + 1 }
                 }
             }
         }

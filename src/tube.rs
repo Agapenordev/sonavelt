@@ -16,6 +16,8 @@ pub(crate) enum Side {
     YouTube,
 }
 
+/// How tall the bar across the top is
+pub(crate) const TOP: f32 = 76.0 + edge::ROOM as f32;
 /// The search field's id
 const FIELD: &str = "video-search";
 
@@ -348,10 +350,10 @@ impl App {
     /// YouTube mode: a bar with the search across the top, a few places on the left, and videos.
     pub(crate) fn tube_ui(&mut self, ui: &mut Ui) {
         egui::Panel::top("tube-top")
-            .exact_size(76.0)
+            .exact_size(TOP)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 32, top: 20, bottom: 12 }))
+            .frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 32, top: 20 + edge::ROOM, bottom: 12 }))
             .show(ui, |ui| self.tube_top(ui));
         self.tube_side(ui);
         let left = if matches!(self.view, View::Watch(_)) { 32 } else { 16 };

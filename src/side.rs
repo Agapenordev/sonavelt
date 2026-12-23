@@ -144,13 +144,13 @@ impl App {
         }
         let all = ui.ctx().content_rect();
         let from = self.view.clone();
-        let shade = egui::Area::new("drawer-shade".into()).order(egui::Order::Middle).fixed_pos(all.min + vec2(0.0, 76.0)).show(ui.ctx(), |ui| {
-            let (r, resp) = ui.allocate_exact_size(all.size() - vec2(0.0, 76.0), Sense::click());
+        let shade = egui::Area::new("drawer-shade".into()).order(egui::Order::Middle).fixed_pos(all.min + vec2(0.0, tube::TOP)).show(ui.ctx(), |ui| {
+            let (r, resp) = ui.allocate_exact_size(all.size() - vec2(0.0, tube::TOP), Sense::click());
             ui.painter().rect_filled(r, 0, black((150.0 * t) as u8));
             resp.clicked()
         });
-        egui::Area::new("drawer".into()).order(egui::Order::Foreground).fixed_pos(all.min + vec2(-WIDE * (1.0 - ease(t)), 76.0)).show(ui.ctx(), |ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(WIDE, all.height() - 76.0), Sense::click());
+        egui::Area::new("drawer".into()).order(egui::Order::Foreground).fixed_pos(all.min + vec2(-WIDE * (1.0 - ease(t)), tube::TOP)).show(ui.ctx(), |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(WIDE, all.height() - tube::TOP), Sense::click());
             ui.painter().rect_filled(r, CornerRadius { nw: 0, sw: 0, ne: 16, se: 0 }, MENU);
             let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 0.0))));
             ui.set_clip_rect(r);

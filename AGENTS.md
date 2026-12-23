@@ -36,7 +36,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/sources.rs` | Local scan and tags, YouTube search/stream/download, radio directory and on-air song, lyrics, albums for you and artist photos (Deezer; an album's songs from YouTube Music when opened) |
 | `src/align.rs` | Lyrics lined up with the upload by sound: the recording and the upload compared by when they get louder, for slowed edits and videos with intros (kept in `~/.cache/sonavelt/lyric-fit.json`) |
 | `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
-| `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General |
+| `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General. Those who don't get it see its light once on the button that switches sides |
+| `src/edge.rs` | The window's edge on Windows: the buttons in the corner, the strip to move it by, and resizing |
 | `src/empty.rs` | Empty places: the small moving scenes, without words, and the next-step buttons a page shows when there is nothing on it or it couldn't be read |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
@@ -104,7 +105,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 - CI builds and tests on Windows too. Platform code sits behind `#[cfg(...)]` in its own module, with
   a do-nothing stub elsewhere, so `main.rs` stays almost free of cfgs. The desktop entry is
   Linux-only; the tray and media controls exist on both.
-- On Windows 11 the title bar takes the color of the top of the background (`color_title_bar`).
+- On Windows the system's title bar is left out and the app draws the window's edge itself (`edge.rs`): keep the top 32 px free of anything
+  to click there (`edge::ROOM`). On Windows 11 the line around the window takes the color of the background (`color_title_bar`).
 - Start ffmpeg and yt-dlp with `sources::tool()`, never `Command::new`: it keeps a console window
   from flashing up on Windows.
 - Paths come from `dirs`; never hard-code `~/.config` or `/`.

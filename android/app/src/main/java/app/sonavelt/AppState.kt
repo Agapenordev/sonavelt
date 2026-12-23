@@ -255,6 +255,8 @@ class AppState(val ctx: Context) {
     private var bellSeen by mutableStateOf(false)
     /** The tour's step while it runs, and where the places it lights up are on screen. */
     var tour by mutableStateOf<Int?>(null)
+    /** The tour is only of the button that switches sides, for those who get no tour or not yet. */
+    var hint = false; private set
     val marks = mutableStateMapOf<String, Rect>()
 
     var local by mutableStateOf(emptyList<Track>())
@@ -422,7 +424,15 @@ class AppState(val ctx: Context) {
 
     /** A new library starts with the tour, once a page of the music side, which it is of, is up. */
     private fun offerTour() {
-        if (raw.tourPending && raw.settings.sides != null) main.launch { delay(700); if (raw.tourPending && !onVideos && tour == null) tour = 0 }
+        if (raw.tourPending && raw.settings.sides != null) main.launch { delay(700); if (raw.tourPending && !onVideos && tour == null) { hint = false; tour = 0 } }
+    }
+
+    /** Points out the button that switches sides, once, when it's on screen. */
+    suspend fun hintSwitch() {
+        delay(900)
+        if (raw.switchShown || raw.settings.sides == null || tour != null || raw.tourPending && !onVideos) return
+        hint = true
+        tour = 0
     }
 
     // ---------- library and navigation ----------
@@ -688,11 +698,13 @@ class AppState(val ctx: Context) {
         if (raw.seenVersion != VERSION) { raw.seenVersion = VERSION; changed() }
     }
 
-    fun startTour() { tab(View.Home); tour = 0 }
+    fun startTour() { tab(View.Home); hint = false; tour = 0 }
 
     fun endTour() {
         tour = null
-        if (raw.tourPending) { raw.tourPending = false; changed() }
+        if (!hint) raw.tourPending = false
+        if (raw.settings.youtube) raw.switchShown = true
+        changed()
     }
 
     fun toast(s: String) { toast = s to System.nanoTime() }

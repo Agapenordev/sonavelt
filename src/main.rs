@@ -10,6 +10,7 @@ mod clips;
 mod comments;
 mod discord;
 mod discover;
+mod edge;
 mod empty;
 mod history;
 mod home;
@@ -88,6 +89,7 @@ fn main() -> eframe::Result {
                 .with_title("Sonavelt")
                 .with_app_id("sonavelt")
                 .with_icon(std::sync::Arc::new(egui::IconData { rgba: logo::rgba(256), width: 256, height: 256 }))
+                .with_decorations(!edge::OWN)
                 .with_inner_size([1320.0, 860.0])
                 .with_min_inner_size([980.0, 640.0]),
             ..Default::default()
@@ -145,6 +147,10 @@ impl eframe::App for Window<'_> {
     }
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         eframe::App::ui(self.0, ui, frame);
+        edge::show(ui.ctx());
+    }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        edge::resize(ctx, raw);
     }
 }
 
@@ -4509,7 +4515,7 @@ impl App {
                 .exact_size(264.0)
                 .resizable(false)
                 .show_separator_line(true)
-                .frame(side(Margin { left: 12, right: 12, top: 20, bottom: 8 }))
+                .frame(side(Margin { left: 12, right: 12, top: 20 + edge::ROOM, bottom: 8 }))
                 .show(ui, |ui| self.nav(ui));
         }
         if self.panel {
@@ -4517,11 +4523,11 @@ impl App {
                 .exact_size(340.0)
                 .resizable(false)
                 .show_separator_line(true)
-                .frame(side(Margin { left: 16, right: 8, top: 16, bottom: 8 }))
+                .frame(side(Margin { left: 16, right: 8, top: 16 + edge::ROOM * 3 / 2, bottom: 8 }))
                 .show(ui, |ui| self.queue_panel(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(Margin { left: 32, right: 32, top: 24, bottom: 8 }))
+            .frame(egui::Frame::new().inner_margin(Margin { left: 32, right: 32, top: 24 + edge::ROOM, bottom: 8 }))
             .show(ui, |ui| self.central(ui));
     }
 }
@@ -6241,8 +6247,8 @@ impl App {
         }
     }
 
-    /// Windows 11 draws the title bar in a color the app picks: follow the top of the background
-    /// so the bar and the app read as one surface. Windows 10 keeps a plain dark bar.
+    /// Windows 11 draws the line around the window in a color the app picks: follow the top of the background
+    /// so the two read as one surface. Windows 10 keeps a plain dark one.
     #[cfg(windows)]
     fn color_title_bar(&mut self, frame: &eframe::Frame) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};

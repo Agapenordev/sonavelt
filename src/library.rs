@@ -508,6 +508,8 @@ pub struct Library {
     pub setup_pending: bool,
     /// Set when first-run setup is done; the tour clears it
     pub tour_pending: bool,
+    /// The button that switches between music and YouTube was pointed out
+    pub switch_shown: bool,
     /// The version whose "What's new" was opened; a newer build shows its notes as unread
     pub seen_version: String,
     pub settings: Settings,
@@ -640,6 +642,7 @@ impl Default for Library {
             positions: HashMap::new(),
             setup_pending: false,
             tour_pending: false,
+            switch_shown: false,
             seen_version: String::new(),
             searches: vec![],
             video_searches: vec![],
@@ -761,9 +764,13 @@ impl Library {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // write-then-rename so a crash mid-write never corrupts the library
+        // write-then-rename so a crash mid-write never corrupts the library; on the disk first, or a power cut
+        // right after the rename leaves an empty file
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(tmp, p)
     }
 

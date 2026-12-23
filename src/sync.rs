@@ -1204,14 +1204,14 @@ impl SyncState {
             std::fs::create_dir_all(dir)?;
         }
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        // write-then-rename, and the key is never readable by others, not even briefly
+        // write-then-rename, on the disk first so a power cut leaves no empty file, and the key is never readable by others, not even briefly
         let tmp = p.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let done = opts.open(&tmp).and_then(|mut f| f.write_all(&data)).and_then(|_| std::fs::rename(&tmp, p));
+        let done = opts.open(&tmp).and_then(|mut f| f.write_all(&data).and_then(|()| f.sync_all())).and_then(|_| std::fs::rename(&tmp, p));
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
