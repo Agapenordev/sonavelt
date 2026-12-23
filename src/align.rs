@@ -7,6 +7,10 @@ use crate::library::{Source, Track};
 use crate::sources::{self, Lyrics};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// One cache writer at a time: two songs can finish their fits together, and each write would drop the other's entry.
+static CACHE_WRITE: Mutex<()> = Mutex::new(());
 
 /// Loudness frames per second.
 const FPS: usize = 50;
@@ -46,10 +50,21 @@ pub fn lyric_fit(t: &Track, l: &Lyrics) -> Option<Fit> {
         measure(id, t, l)
     };
     let fit = measure(id, t, l).or_else(again).ok()?;
+    let _writing = CACHE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut saved = read();
     saved.insert(key, fit);
-    let _ = serde_json::to_vec(&saved).map(|b| std::fs::write(&file, b));
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = serde_json::to_vec(&saved).map(|b| write_atomic(&file, &b));
     fit
+}
+
+/// Written beside the cache and renamed over it, so a crash mid-write can't leave a truncated file.
+fn write_atomic(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, file)
 }
 
 fn measure(id: &str, t: &Track, l: &Lyrics) -> Result<Option<Fit>, ()> {
@@ -75,8 +90,17 @@ fn onsets(url: &str, secs: f64) -> Option<Vec<f32>> {
     let mut cmd = sources::tool("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-user_agent", sources::PLAYER_UA, "-rw_timeout", "20000000", "-i", url, "-t", &format!("{secs:.1}")]);
     let out = cmd.args(["-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"]).output().ok()?;
+    onsets_from_pcm(out.status.success(), &out.stdout)
+}
+
+/// The onsets of mono f32 PCM at `RATE`. None when the decode failed, since what it left behind is partial and a
+/// partial result must not be kept as "no match", or when there is too little to match.
+fn onsets_from_pcm(decoded: bool, pcm: &[u8]) -> Option<Vec<f32>> {
+    if !decoded {
+        return None;
+    }
     let hop = RATE / FPS;
-    let samples: Vec<f32> = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let samples: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let energy: Vec<f32> = samples.chunks_exact(hop).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / hop as f32 + 1e-10).log10()).collect();
     (energy.len() >= 20 * FPS).then(|| (0..energy.len()).map(|i| if i == 0 { 0.0 } else { (energy[i] - energy[i - 1]).max(0.0) }).collect())
 }
@@ -180,6 +204,26 @@ mod tests {
         assert!((ratio - 1.15).abs() <= 0.0005 && lag == 6 * FPS as i32, "{ratio} {lag}");
         assert_eq!(best_fit(&rec, &song(9, 150), None), None);
         assert_eq!(best_fit(&rec, &song(9, 150), Some(1.15)), None);
+    }
+
+    #[test]
+    fn failed_or_short_decodes_give_no_onsets() {
+        let pcm = vec![0u8; 4 * RATE * 21];
+        assert!(onsets_from_pcm(true, &pcm).is_some());
+        assert!(onsets_from_pcm(false, &pcm).is_none());
+        assert!(onsets_from_pcm(true, &pcm[..4 * RATE * 5]).is_none());
+    }
+
+    #[test]
+    fn cache_writes_replace_the_file_whole() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-align-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lyric-fit.json");
+        write_atomic(&file, b"{\"a\":1}").unwrap();
+        write_atomic(&file, b"{}").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+        assert!(!dir.join("lyric-fit.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

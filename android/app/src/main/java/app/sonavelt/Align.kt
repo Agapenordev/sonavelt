@@ -57,9 +57,9 @@ private fun measureFit(t: Track, l: Lyrics): Fit? {
     val guess = t.duration?.takeIf { speedEdit(t.title) }?.let { (it / l.length).coerceIn(0.65, 1.8) }
     val recUrl = YouTube.audioUrl(rec.ref)
     val upUrl = YouTube.audioUrl(t.ref)
-    val ref = onsets(recUrl, YouTube.headersFor(recUrl), WINDOW) ?: return null
+    val ref = onsets(recUrl, YouTube.headersFor(recUrl), WINDOW)
     // a video may open with up to a minute of something else; an edit starts about when the song does
-    val up = onsets(upUrl, YouTube.headersFor(upUrl), if (guess == null) WINDOW + 60 else WINDOW * guess * 1.05 + 20) ?: return null
+    val up = onsets(upUrl, YouTube.headersFor(upUrl), if (guess == null) WINDOW + 60 else WINDOW * guess * 1.05 + 20)
     return bestFit(ref, up, guess)?.let { (ratio, lag) -> Fit(ratio, lag.toDouble() / FPS, lag.toDouble() / FPS + WINDOW * ratio) }
 }
 
@@ -126,13 +126,14 @@ fun stretch(env: FloatArray, ratio: Double): FloatArray {
 }
 
 /** Onset strength (how much louder each 20 ms is than the one before) of the first `secs` seconds of an audio
- *  address, decoded on the phone; null if it can't be read. */
-fun onsets(url: String, headers: Map<String, String>, secs: Double): FloatArray? {
+ *  address, decoded on the phone. Throws when it can't be read or is too short, so the caller doesn't keep a
+ *  failed read as "no match". */
+fun onsets(url: String, headers: Map<String, String>, secs: Double): FloatArray {
     val ex = MediaExtractor()
     var codec: MediaCodec? = null
     try {
         ex.setDataSource(url, headers)
-        val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return null
+        val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: error("no audio")
         ex.selectTrack(track)
         val fmt = ex.getTrackFormat(track)
         val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
@@ -188,10 +189,8 @@ fun onsets(url: String, headers: Map<String, String>, secs: Double): FloatArray?
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
             }
         }
-        if (energy.size < 20 * FPS) return null
+        if (energy.size < 20 * FPS) error("too short to line up")
         return FloatArray(energy.size) { i -> if (i == 0) 0f else max(0f, energy[i] - energy[i - 1]) }
-    } catch (_: Exception) {
-        return null
     } finally {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
