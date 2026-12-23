@@ -297,6 +297,15 @@ class PortTest {
         assertNull(youtubeId("https://example.com/x"))
     }
 
+    @Test fun youtubeNeedsAYoutubeHostAndAVParameter() {
+        val (tracks, _) = fromM3u("https://stream.example.com/live?rev=abcdefghijk\nhttps://stream.example.net/live?dev=ABCDEFGHIJK\n")
+        assertEquals(listOf("r:https://stream.example.com/live?rev=abcdefghijk", "r:https://stream.example.net/live?dev=ABCDEFGHIJK"), tracks.map { it.src })
+        assertEquals("abcdefghijk", youtubeId("https://www.youtube.com/watch?v=abcdefghijk"))
+        assertEquals("abcdefghijk", youtubeId("https://m.youtube.com/watch?feature=x&v=abcdefghijk"))
+        assertEquals("abcdefghijk", youtubeId("https://youtube.com/shorts/abcdefghijk?feature=share"))
+        assertNull(youtubeId("https://stream.example.com/live?v=abcdefghijk"))
+    }
+
     @Test fun theClosestLengthWins() {
         fun pick(secs: Double?) = bestMatch(listOf(yt("live", "x", 300.0), yt("song", "x", 212.0), yt("edit", "x", 205.0)), secs)!!.title
         assertEquals("song", pick(211.0))

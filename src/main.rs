@@ -879,15 +879,8 @@ impl App {
                     shuffle(&mut self.queue[self.qpos + 1..], seed());
                 }
             }
-            // back to the order it had, at the song that's playing
-            Some(order) => {
-                if let Some(cur) = self.queue.get(self.qpos)
-                    && let Some(at) = order.iter().position(|t| t.source == cur.source)
-                {
-                    self.queue = order;
-                    self.qpos = at;
-                }
-            }
+            // back to the order it had, keeping the edits made while shuffling
+            Some(order) => self.queue = library::unshuffle(&order, &self.queue, self.qpos),
         }
     }
 

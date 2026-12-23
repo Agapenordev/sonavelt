@@ -876,11 +876,16 @@ impl Library {
 
     /// Remove a song from your history and everything it taught the recommendations.
     pub fn forget(&mut self, t: &Track) {
+        self.forget_in_memory(t);
+        self.save();
+    }
+
+    fn forget_in_memory(&mut self, t: &Track) {
         self.recent.retain(|r| r.source != t.source);
         self.plays.remove(&t.key());
+        self.feedback.skips.remove(&t.key());
         self.listened.remove(&t.key());
         self.positions.remove(&t.key());
-        self.save();
     }
 
     pub fn searched(&mut self, q: &str) {
@@ -929,8 +934,27 @@ pub fn by_artist(t: &Track, a: &str) -> bool {
     let title = t.title.to_lowercase();
     // "Artist - Song", "Song - Artist" (common on lyric channels), and features
     artist_key(&t.artist) == a
-        || title.starts_with(&format!("{a} "))
+        || title.starts_with(&format!("{a} - "))
         || ["- ", ", ", "& ", "ft. ", "feat. ", "x "].iter().any(|p| title.contains(&format!("{p}{a}")))
+}
+
+/// Shuffle off: the songs still to play go back into the order they had before shuffle. Songs
+/// added while shuffling keep their place in the queue; songs taken out stay out. Everything up
+/// to and including `qpos` (what has played, and what's playing) is kept as it is.
+pub fn unshuffle(order: &[Track], queue: &[Track], qpos: usize) -> Vec<Track> {
+    let (head, tail) = queue.split_at((qpos + 1).min(queue.len()));
+    let pos = |t: &Track| order.iter().position(|o| o.source == t.source);
+    let mut known: Vec<Track> = tail.iter().filter(|&t| pos(t).is_some()).cloned().collect();
+    known.sort_by_key(|t| pos(t));
+    let mut known = known.into_iter();
+    let mut out = head.to_vec();
+    for t in tail {
+        match pos(t) {
+            Some(_) => out.extend(known.next()),
+            None => out.push(t.clone()),
+        }
+    }
+    out
 }
 
 /// A playlist as an M3U file other players open: files by path, YouTube and radio by URL.
@@ -986,9 +1010,22 @@ pub fn from_m3u(text: &str) -> Vec<Track> {
     out
 }
 
+/// The video id of a YouTube link. The host decides, so a `v=` in another site's URL (a station's `?dev=`) is not one.
 fn youtube_id_from_url(url: &str) -> Option<&str> {
-    let id =
-        url.split_once("youtu.be/").map(|(_, s)| s).or_else(|| url.split_once("v=").map(|(_, s)| s)).or_else(|| url.split_once("/shorts/").map(|(_, s)| s))?;
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, after) = rest.split_at(host_end);
+    let host = host.to_ascii_lowercase();
+    let id = if host == "youtu.be" {
+        after.strip_prefix('/')?
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        match after.strip_prefix("/shorts/") {
+            Some(s) => s,
+            None => after.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix("v="))?,
+        }
+    } else {
+        return None;
+    };
     let id = id.split(['&', '?', '#', '/']).next()?;
     (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).then_some(id)
 }
@@ -1290,6 +1327,45 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_song_clears_its_skips() {
+        let mut lib = Library::default();
+        let t = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            source: Source::YouTube("dQw4w9WgXcQ".into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        lib.recent.push(t.clone());
+        lib.feedback.skips.insert(t.key(), 2);
+        // forget() saves to the real library file, so the part that changes memory is tested on its own
+        lib.forget_in_memory(&t);
+        assert!(lib.recent.is_empty());
+        assert!(!lib.feedback.skips.contains_key(&t.key()));
+    }
+
+    #[test]
+    fn unshuffle_keeps_edits_and_puts_the_rest_back_in_order() {
+        let track = |t: &str| Track {
+            title: t.into(),
+            artist: String::new(),
+            source: Source::YouTube(t.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        let titles = |v: Vec<Track>| v.into_iter().map(|t| t.title).collect::<Vec<_>>();
+        let order: Vec<Track> = ["A", "B", "C", "D", "E"].map(track).to_vec();
+        // B is playing; X was queued next, C was taken out, the rest is still shuffled
+        let queue: Vec<Track> = ["B", "X", "D", "A", "E"].map(track).to_vec();
+        assert_eq!(titles(unshuffle(&order, &queue, 0)), ["B", "X", "A", "D", "E"]);
+        // what has played stays where it was
+        let queue: Vec<Track> = ["E", "B", "A"].map(track).to_vec();
+        assert_eq!(titles(unshuffle(&order, &queue, 0)), ["E", "A", "B"]);
+    }
+
+    #[test]
     fn unhearting_and_hiding_dismiss() {
         let mut lib = Library::default();
         let song = |title: &str, artist: &str| Track {
@@ -1312,6 +1388,22 @@ mod tests {
         lib.feedback.hidden_artists.push(artist_key("Billie Eilish"));
         assert!(lib.dismissed(&song("lovely - billie eilish ft. khalid (slowed n reverb)", "starclouds")), "song - artist titles");
         assert!(!by_artist(&song("Samaradise - X", "Other"), "samara"), "word boundary");
+    }
+
+    #[test]
+    fn hiding_an_artist_keeps_songs_whose_titles_only_start_alike() {
+        let song = |title: &str, artist: &str| Track {
+            title: title.into(),
+            artist: artist.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        assert!(!by_artist(&song("Blue Monday", "New Order"), "blue"));
+        assert!(!by_artist(&song("Blue Bayou", "Roy Orbison"), "blue"));
+        assert!(by_artist(&song("Blue - Lottery", "Other"), "blue"), "artist in front of a dash");
+        assert!(by_artist(&song("Lottery", "Blue"), "blue"), "artist field");
     }
 
     #[test]
@@ -1369,6 +1461,13 @@ mod tests {
         assert_eq!(parsed[0].source, yt.source);
         assert_eq!(parsed[0].title, "Song");
         assert_eq!(parsed[0].artist, "Artist");
+
+        let links = from_m3u(
+            "https://stream.example.net/live?dev=ABCDEFGHIJK\nhttps://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ\nhttps://youtu.be/dQw4w9WgXcQ?t=3\n",
+        );
+        assert!(matches!(links[0].source, Source::Radio(_)), "a station's dev= is not a video");
+        assert_eq!(links[1].source, Source::YouTube("dQw4w9WgXcQ".into()));
+        assert_eq!(links[2].source, Source::YouTube("dQw4w9WgXcQ".into()));
 
         let csv = "Track Name,Artist Name(s),Duration (ms)\n\"Hello, World\",\"A;B\",180000\n";
         assert_eq!(from_spotify_csv(csv), vec![("Hello, World".into(), "A, B".into(), Some(180.0))]);
