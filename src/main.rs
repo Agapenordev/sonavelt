@@ -4,6 +4,9 @@ mod align;
 mod art;
 mod audio;
 mod awake;
+mod channels;
+mod clips;
+mod comments;
 mod discord;
 mod discover;
 mod empty;
@@ -16,6 +19,7 @@ mod recommend;
 mod relay;
 mod rtl;
 mod sources;
+mod subtitles;
 mod sync;
 mod theme;
 mod tools;
@@ -189,6 +193,16 @@ enum Msg {
     /// Videos for a list, and whether they go after the ones already shown.
     Videos(tube::List, bool, Result<youtube::Found, String>),
     VideoPage(String, Result<youtube::Page, String>),
+    Channel(String, Result<youtube::ChannelPage, String>),
+    /// New videos by channel, and channels with their name and picture.
+    News(Vec<(String, Vec<youtube::Clip>)>),
+    Channels(Vec<youtube::Channel>),
+    /// The channels in a file; None when no file was chosen.
+    ChannelsFile(Option<Result<Vec<youtube::Channel>, String>>),
+    /// Subtitles, by the video and their language.
+    Subtitles(String, String, Option<Vec<subtitles::Cue>>),
+    /// Comments of a video, and which.
+    Comments(String, comments::Part, Result<youtube::Comments, String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -218,6 +232,10 @@ enum View {
     VideoSearch(String),
     Watched,
     Watch(Box<youtube::Clip>),
+    Subscriptions,
+    Channel(String),
+    Later,
+    Liked,
 }
 
 /// What the Search page shows for a query.
@@ -1245,6 +1263,11 @@ impl App {
         self.sel_anchor = None;
         match self.view.clone() {
             View::Watch(clip) => self.play_clip(*clip),
+            View::Channel(id) => {
+                if self.tube.shelf.news.saw(&id, unix_now()) {
+                    self.tube.shelf.news.save();
+                }
+            }
             View::VideoSearch(q) => self.tube.query = q,
             View::Songs => self.songs = self.new_songs(),
             View::Album(name) => {
@@ -2012,6 +2035,17 @@ impl App {
                 }
                 Msg::Videos(q, more, r) => self.videos_found(q, more, r),
                 Msg::VideoPage(id, r) => self.video_page_ready(&id, r),
+                Msg::Channel(id, r) => self.channel_found(id, r),
+                Msg::News(found) => self.news_found(found),
+                Msg::Channels(found) => self.named_channels(found),
+                Msg::Subtitles(id, key, cues) => self.subtitles_ready(&id, &key, cues),
+                Msg::ChannelsFile(r) => self.channels_imported(r),
+                Msg::Comments(id, part, r) => {
+                    self.busy.remove("comments");
+                    if let Some((_, _, talk)) = self.tube.talk().filter(|t| t.0 == id) {
+                        talk.answer(part, r);
+                    }
+                }
                 Msg::RadioNow(generation, now) => {
                     self.busy.remove("icy");
                     // keep the last known song when one poll comes back empty
@@ -4086,8 +4120,10 @@ impl App {
             }
             View::Found => self.set_view(View::YouTube),
             View::Videos => self.videos_page(ui),
-            View::VideoSearch(q) => self.video_results(ui, &q),
-            View::Watched => self.watched_page(ui),
+            View::VideoSearch(q) => self.list_page(ui, tube::List::Search(q)),
+            View::Channel(id) => self.channel_page(ui, &id),
+            View::Subscriptions => self.subscriptions_page(ui),
+            v @ (View::Watched | View::Later | View::Liked) => self.kept_page(ui, &v),
             View::Watch(_) => self.watch_page(ui),
             View::Radio => {
                 self.radio_filters(ui);
@@ -4262,6 +4298,8 @@ impl eframe::App for App {
                         .inner_margin(Margin::symmetric(18, 10))
                         .stroke(Stroke::new(1.0, HAIR))
                         .show(ui, |ui| {
+                            // an area keeps its last size: a longer message would be broken to the one before
+                            ui.set_max_width(600.0);
                             ui.label(RichText::new(msg).color(TEXT));
                         });
                 });
@@ -4328,6 +4366,7 @@ fn track_source<'a>(
         View::Found => found,
         View::Songs | View::Album(_) => songs,
         View::Artists | View::Albums | View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => &[],
+        View::Subscriptions | View::Channel(_) | View::Later | View::Liked => &[],
     }
 }
 
@@ -6446,12 +6485,16 @@ impl App {
                                         segmented(ui, &mut s.suggest_every, &[(0.0, "Off"), (5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min")]);
                                     });
                                     let fb = &self.lib.feedback;
-                                    let desc = format!(
+                                    let mut desc = format!(
                                         "{} and {} hidden from Home, {} un-hearted",
                                         count(fb.hidden.len(), "song"),
                                         count(fb.hidden_artists.len(), "artist"),
                                         count(fb.unliked.len(), "song")
                                     );
+                                    if !(fb.hidden_videos.is_empty() && fb.hidden_channels.is_empty()) {
+                                        let (videos, channels) = (count(fb.hidden_videos.len(), "video"), count(fb.hidden_channels.len(), "channel"));
+                                        desc = format!("{desc}. On YouTube, {videos} and {channels}");
+                                    }
                                     let mut reset = false;
                                     row(ui, "What you've hidden", &desc, |ui| {
                                         reset = ui.button("Reset").clicked();

@@ -1,7 +1,8 @@
 //! The picture of a YouTube video: a second ffmpeg decodes it to frames, shown when the sound gets to them.
 //! The sound is the clock. A picture that's late skips frames, and one that fails leaves the still.
 
-use crate::sources::{self, VideoFormat};
+use crate::sources::{self, Looks, VideoFormat};
+use crate::subtitles::Caption;
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::VecDeque;
 use std::io::Read;
@@ -41,18 +42,18 @@ impl Drop for Decoder {
     }
 }
 
-type Formats = Arc<OnceLock<Vec<VideoFormat>>>;
+type Found = Arc<OnceLock<Looks>>;
 
 impl Decoder {
-    fn start(id: &str, formats: &Formats, height: u32, from: f64) -> Self {
+    fn start(id: &str, looks: &Found, height: u32, from: f64) -> Self {
         let shared = Arc::new(Shared::default());
         shared.clock.store(from.to_bits(), Relaxed);
         shared.decoded.store(from.to_bits(), Relaxed);
-        let (sh, id, formats) = (shared.clone(), id.to_owned(), formats.clone());
+        let (sh, id, looks) = (shared.clone(), id.to_owned(), looks.clone());
         thread::spawn(move || {
-            let formats = formats.get_or_init(|| sources::video_formats(&id));
+            let looks = looks.get_or_init(|| sources::video_looks(&id));
             // when an address is refused the next best may not be
-            let ok = sources::video_choices(formats, height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
+            let ok = sources::video_choices(&looks.formats, height).into_iter().take(3).any(|f| sh.cancelled.load(Relaxed) || decode(&sh, f, from));
             sh.broken.store(!ok, Relaxed);
             sh.ended.store(true, Relaxed);
         });
@@ -147,7 +148,7 @@ fn rgb(yuv: &[u8], w: usize, h: usize) -> ColorImage {
 /// The picture of one video, at the size it's shown.
 pub struct Video {
     pub id: String,
-    formats: Formats,
+    looks: Found,
     now: Decoder,
     /// The same picture at another size, taking over once it has caught up.
     next: Option<Decoder>,
@@ -157,8 +158,26 @@ pub struct Video {
 
 impl Video {
     pub fn new(id: &str, height: u32, at: f64) -> Self {
-        let formats = Formats::default();
-        Self { id: id.to_owned(), now: Decoder::start(id, &formats, height, at), formats, next: None, tries: 1, tex: None }
+        let looks = Found::default();
+        Self { id: id.to_owned(), now: Decoder::start(id, &looks, height, at), looks, next: None, tries: 1, tex: None }
+    }
+
+    /// The languages it has subtitles in, once that's known.
+    pub fn captions(&self) -> &[Caption] {
+        self.looks.get().map_or(&[], |l| &l.captions)
+    }
+
+    /// The qualities there are up to 1440p (a larger picture takes too long to decode here), best first.
+    pub fn qualities(&self) -> Vec<u32> {
+        let mut all: Vec<u32> = self.looks.get().map_or(&[][..], |l| &l.formats).iter().map(|f| f.quality() as u32).filter(|q| *q <= 1440).collect();
+        all.sort_by_key(|q| std::cmp::Reverse(*q));
+        all.dedup();
+        all
+    }
+
+    /// The quality on screen.
+    pub fn quality(&self) -> Option<usize> {
+        self.tex.as_ref().map(|t| t.size()[0].min(t.size()[1]))
     }
 
     pub fn loading(&self) -> bool {
@@ -176,19 +195,19 @@ impl Video {
     /// Bring the picture to where the sound is.
     pub fn show(&mut self, ctx: &Context, at: f64, height: u32) {
         if self.now.jumped(at) {
-            self.now = Decoder::start(&self.id, &self.formats, height, at);
+            self.now = Decoder::start(&self.id, &self.looks, height, at);
             self.next = None;
             self.tries = 1;
         } else if self.now.shared.broken.load(Relaxed) && self.tries < TRIES {
             self.tries += 1;
-            if self.formats.get().is_none_or(Vec::is_empty) {
-                self.formats = Formats::default(); // the lookup itself failed
+            if self.looks.get().is_none_or(|l| l.formats.is_empty()) {
+                self.looks = Found::default(); // the lookup itself failed
             }
-            self.now = Decoder::start(&self.id, &self.formats, height, at);
+            self.now = Decoder::start(&self.id, &self.looks, height, at);
             self.next = None;
         } else if height != self.next.as_ref().unwrap_or(&self.now).height && self.tex.is_some() {
             // half a second on, so its first frame is one the sound hasn't passed
-            self.next = Some(Decoder::start(&self.id, &self.formats, height, at + 0.5));
+            self.next = Some(Decoder::start(&self.id, &self.looks, height, at + 0.5));
         }
         let mut frame = self.now.frame(at);
         if let Some(next) = &self.next
@@ -259,14 +278,14 @@ mod tests {
     #[ignore]
     fn video_live() {
         // the first lookup also finds the host, which can take longer than a request may
-        let found = (0..5).find_map(|_| Some(sources::video_formats("djV11Xbc914")).filter(|f| !f.is_empty()));
+        let found = (0..5).find_map(|_| Some(sources::video_looks("djV11Xbc914").formats).filter(|f| !f.is_empty()));
         println!("{:?}", found.expect("no addresses").iter().map(|f| (f.width, f.height, f.fps)).collect::<Vec<_>>());
         let (yuv, start) = (vec![90; 1920 * 1080 * 3 / 2], std::time::Instant::now());
         (0..20).for_each(|_| drop(std::hint::black_box(rgb(&yuv, 1920, 1080))));
         println!("1080p to screen colors: {:.1} ms", start.elapsed().as_secs_f64() * 50.0);
         for (height, at) in [(720, 0.0), (1080, 0.0), (720, 100.0)] {
             let start = std::time::Instant::now();
-            let d = Decoder::start("djV11Xbc914", &Formats::default(), height, at);
+            let d = Decoder::start("djV11Xbc914", &Found::default(), height, at);
             let mut first = None;
             let mut shown = 0;
             while start.elapsed().as_secs_f64() < first.unwrap_or(12.0) + 4.0 {

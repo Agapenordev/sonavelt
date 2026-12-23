@@ -485,6 +485,16 @@ pub struct Library {
     pub video_searches: Vec<String>,
     /// Videos you watched, newest first
     pub watched: Vec<crate::youtube::Clip>,
+    /// Videos to watch later, videos you liked, and the ids of those you didn't, newest first
+    pub watch_later: Vec<crate::youtube::Clip>,
+    pub liked: Vec<crate::youtube::Clip>,
+    pub disliked: Vec<String>,
+    /// The subtitles you turned on ("en", or "en:auto" for those YouTube heard), empty when they're off
+    pub video_subtitles: String,
+    /// The picture quality you chose (720 for 720p); 0 fits it to its size on screen
+    pub video_quality: u32,
+    /// Channels you subscribed to, newest first
+    pub channels: Vec<crate::youtube::Channel>,
     /// Queue preserved across restarts, with `qpos` pointing at the current entry.
     pub queue: Vec<Track>,
     pub qpos: usize,
@@ -522,6 +532,9 @@ pub struct Feedback {
     pub hidden_artists: Vec<String>,
     /// Genres you blocked, lowercase ("phonk", "trap").
     pub hidden_genres: Vec<String>,
+    /// Videos and channels the YouTube side shouldn't offer (ids).
+    pub hidden_videos: Vec<String>,
+    pub hidden_channels: Vec<String>,
     /// Times a song was skipped in its first 30 seconds.
     pub skips: HashMap<String, u32>,
     /// Times a pick was shown on Home. Picks you keep passing over fade, like on YouTube.
@@ -569,6 +582,12 @@ impl Default for Library {
             searches: vec![],
             video_searches: vec![],
             watched: vec![],
+            watch_later: vec![],
+            liked: vec![],
+            disliked: vec![],
+            video_subtitles: String::new(),
+            video_quality: 0,
+            channels: vec![],
             queue: vec![],
             qpos: 0,
             covers: BTreeMap::new(),

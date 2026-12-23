@@ -18,6 +18,53 @@ pub struct Clip {
     pub views: String,
     pub age: String,
     pub length: f64,
+    /// When it came out, in seconds since 1970; 0 when only `age` says
+    #[serde(skip_serializing_if = "is_zero")]
+    pub published: u64,
+    /// Where you stopped watching, in seconds
+    #[serde(skip_serializing_if = "is_nothing")]
+    pub stopped: f64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+fn is_nothing(n: &f64) -> bool {
+    *n == 0.0
+}
+
+impl Clip {
+    /// How old it is at `now`, in words.
+    pub fn aged(&self, now: u64) -> String {
+        if self.published == 0 { self.age.clone() } else { ago(now.saturating_sub(self.published)) }
+    }
+}
+
+/// Seconds as YouTube says them: "3 hours ago".
+fn ago(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..60 => return "just now".into(),
+        60..3600 => (secs / 60, "minute"),
+        3600..86400 => (secs / 3600, "hour"),
+        86400..604_800 => (secs / 86400, "day"),
+        604_800..2_592_000 => (secs / 604_800, "week"),
+        2_592_000..31_536_000 => (secs / 2_592_000, "month"),
+        _ => (secs / 31_536_000, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+    /// As YouTube words them: "@name", "4.86M subscribers"
+    #[serde(skip)]
+    pub handle: String,
+    #[serde(skip)]
+    pub subscribers: String,
 }
 
 /// Videos found, and what to ask for the ones after them.
@@ -25,6 +72,55 @@ pub struct Clip {
 pub struct Found {
     pub clips: Vec<Clip>,
     pub more: Option<String>,
+    /// Channels a search found
+    pub channels: Vec<Channel>,
+}
+
+/// A channel's page, with its newest videos.
+#[derive(Clone, Debug, Default)]
+pub struct ChannelPage {
+    pub channel: Channel,
+    pub banner: Option<String>,
+    pub about: String,
+    /// "257 videos"
+    pub count: String,
+    /// The orders its videos come in, and what to ask for each
+    pub orders: Vec<(String, String)>,
+    pub found: Found,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub channel_id: String,
+    pub avatar: Option<String>,
+    pub text: String,
+    pub age: String,
+    pub likes: String,
+    /// "3 replies", and what to ask for them
+    pub replies: Option<(String, String)>,
+    pub pinned: bool,
+    /// By the video's own channel
+    pub creator: bool,
+    /// The channel gave it a heart
+    pub heart: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Comments {
+    /// "946"; empty when YouTube doesn't say
+    pub count: String,
+    pub list: Vec<Comment>,
+    pub more: Option<String>,
+    /// Top and Newest, and what to ask for each
+    pub orders: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    pub title: String,
+    pub start: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,12 +146,17 @@ pub struct Page {
     /// Links in the description, by the characters they cover
     pub links: Vec<(Range<usize>, Link)>,
     pub related: Vec<Clip>,
+    pub chapters: Vec<Chapter>,
+    /// What to ask for the comments; none when they're turned off
+    pub comments: Option<String>,
 }
 
 /// Search for videos only, without channels, playlists and films.
 const VIDEOS_ONLY: &str = "EgIQAQ==";
 /// The same, from the last month.
 const NEW_VIDEOS: &str = "EgQIBBAB";
+/// A channel's videos, newest first.
+const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 /// What the home page can show instead of videos picked for you.
 pub const TOPICS: [&str; 12] = ["Gaming", "News", "Documentary", "Science", "Technology", "Comedy", "Sports", "Cooking", "Nature", "Travel", "Cars", "Podcast"];
@@ -72,7 +173,12 @@ fn ask(endpoint: &str, mut body: Value) -> Result<Value, String> {
 }
 
 pub fn search(query: &str) -> Result<Found, String> {
-    ask("search", json!({ "query": query, "params": VIDEOS_ONLY })).map(|a| found(&a))
+    // a search for everything names the channels meant, but soon runs out of videos
+    let q = query.to_owned();
+    let everything = std::thread::spawn(move || ask("search", json!({ "query": q })));
+    let videos = ask("search", json!({ "query": query, "params": VIDEOS_ONLY })).map(|a| found(&a));
+    let channels = everything.join().ok().and_then(Result::ok).map(|a| found(&a).channels).unwrap_or_default();
+    videos.map(|f| Found { channels, ..f })
 }
 
 /// The results after the ones that came with `more`.
@@ -85,20 +191,21 @@ pub fn topic(name: &str) -> Result<Found, String> {
     ask("search", json!({ "query": name, "params": NEW_VIDEOS })).map(|a| found(&a))
 }
 
-/// The home page: videos related to the ones you watched last, or a little of several topics before you watched any.
-/// YouTube makes no home page for someone signed out.
-pub fn feed(watched: &[String]) -> Result<Found, String> {
-    let ask: Vec<_> = if watched.is_empty() {
+/// Videos for the home page: `own` (new ones from your channels) among those related to the `seeds`, or a little of
+/// several topics when there are none. YouTube makes no home page for someone signed out.
+pub fn feed(seeds: &[String], own: Vec<Clip>) -> Result<Found, String> {
+    let ask: Vec<_> = if seeds.is_empty() {
         TOPICS.iter().take(5).map(|t| std::thread::spawn(|| topic(t).map(|f| f.clips))).collect()
     } else {
-        watched.iter().take(5).cloned().map(|id| std::thread::spawn(move || page(&id).map(|p| p.related))).collect()
+        seeds.iter().cloned().map(|id| std::thread::spawn(move || page(&id).map(|p| p.related))).collect()
     };
-    let lists: Vec<_> = ask.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(String::new()))).collect();
+    let mut lists: Vec<_> = ask.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(String::new()))).collect();
     if let Some(Err(e)) = lists.first().filter(|_| lists.iter().all(Result::is_err)) {
         return Err(e.clone());
     }
-    let clips = in_turn(lists.into_iter().flatten().collect());
-    Ok(Found { clips: clips.into_iter().filter(|c| !watched.contains(&c.id)).collect(), more: None })
+    lists.insert(0, Ok(own));
+    // it goes on from its own videos: see `App::find_videos`
+    Ok(Found { clips: in_turn(lists.into_iter().flatten().collect()), more: Some("feed".into()), ..Default::default() })
 }
 
 /// The first of each list, then the second of each, and so on; every video once.
@@ -109,6 +216,40 @@ fn in_turn(lists: Vec<Vec<Clip>>) -> Vec<Clip> {
 
 pub fn page(id: &str) -> Result<Page, String> {
     parse_page(&ask("next", json!({ "videoId": id }))?, id).ok_or_else(|| "This video isn't available".into())
+}
+
+pub fn channel(id: &str) -> Result<ChannelPage, String> {
+    parse_channel(&ask("browse", json!({ "browseId": id, "params": VIDEOS_TAB }))?, id).ok_or_else(|| "This channel isn't available".into())
+}
+
+/// A channel's videos in another order, or the ones after those already there.
+pub fn channel_more(token: &str, of: &Channel) -> Result<Found, String> {
+    ask("browse", json!({ "continuation": token })).map(|a| uploads(&a, of))
+}
+
+pub fn comments(token: &str) -> Result<Comments, String> {
+    ask("next", json!({ "continuation": token })).map(|a| parse_comments(&a))
+}
+
+/// A channel's newest long videos with the times they came out, from the feed YouTube keeps for readers. Without lengths.
+pub fn newest(channel_id: &str) -> Result<Vec<Clip>, String> {
+    let list = channel_id.strip_prefix("UC").ok_or("Not a channel")?;
+    let url = format!("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{list}");
+    match sources::PLAYER.get(&url).timeout(std::time::Duration::from_secs(12)).call() {
+        Ok(r) => Ok(parse_feed(&r.into_string().map_err(|_| "YouTube's answer couldn't be read")?)),
+        // no long videos at all
+        Err(ureq::Error::Status(404, _)) => Ok(vec![]),
+        Err(_) => Err("Couldn't reach YouTube".into()),
+    }
+}
+
+/// The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is.
+pub fn lengths(ids: &[String]) -> Option<std::collections::HashMap<String, f64>> {
+    let url = format!("https://www.youtube.com/watch_videos?video_ids={}", ids.join(","));
+    let answer = ureq::AgentBuilder::new().redirects(0).build().get(&url).timeout(std::time::Duration::from_secs(12)).call().ok()?;
+    let list = answer.header("location")?.split(['?', '&']).find_map(|p| p.strip_prefix("list="))?.to_owned();
+    let answer = ask("browse", json!({ "browseId": format!("VL{list}") })).ok()?;
+    Some(under(&answer, "lockupViewModel").into_iter().filter_map(from_lockup).map(|c| (c.id, c.length)).collect())
 }
 
 /// The video a pasted YouTube link leads to.
@@ -167,6 +308,9 @@ fn seconds(s: &str) -> Option<f64> {
 
 fn picture(sources: &Value) -> Option<String> {
     let largest = sources.as_array()?.iter().max_by_key(|s| s["width"].as_u64().unwrap_or(0))?["url"].as_str()?;
+    if largest.starts_with("//") {
+        return Some(format!("https:{largest}"));
+    }
     largest.starts_with("https://").then(|| largest.to_owned())
 }
 
@@ -176,8 +320,171 @@ fn channel_id(v: &Value) -> String {
 
 fn found(answer: &Value) -> Found {
     let clips = unique(under(answer, "videoRenderer").into_iter().filter_map(from_search));
-    let more = under(answer, "continuationItemRenderer").iter().find_map(|c| c["continuationEndpoint"]["continuationCommand"]["token"].as_str());
-    Found { clips, more: more.map(str::to_owned) }
+    Found { clips, more: next(answer), channels: under(answer, "channelRenderer").into_iter().filter_map(from_channel).collect() }
+}
+
+/// What to ask for the rest of a list.
+fn next(v: &Value) -> Option<String> {
+    under(v, "continuationItemRenderer").iter().find_map(|c| c["continuationEndpoint"]["continuationCommand"]["token"].as_str()).map(str::to_owned)
+}
+
+pub fn is_channel(id: &str) -> bool {
+    id.len() == 24 && id.starts_with("UC") && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn from_channel(v: &Value) -> Option<Channel> {
+    let (a, b) = (words(&v["subscriberCountText"]), words(&v["videoCountText"]));
+    // YouTube puts the handle where the subscribers belong, and those where the videos do
+    let (handle, subscribers) = if a.starts_with('@') { (a, b) } else { (String::new(), a) };
+    Some(Channel {
+        id: v["channelId"].as_str().filter(|id| is_channel(id))?.to_owned(),
+        name: words(&v["title"]),
+        avatar: picture(&v["thumbnail"]["thumbnails"]),
+        handle,
+        subscribers,
+    })
+}
+
+/// A list on a channel's own page, which doesn't say whose the videos are.
+fn uploads(answer: &Value, of: &Channel) -> Found {
+    let own = |c: Clip| Clip { channel: of.name.clone(), channel_id: of.id.clone(), avatar: of.avatar.clone(), ..c };
+    Found { clips: unique(under(answer, "lockupViewModel").into_iter().filter_map(from_lockup).map(own)), more: next(answer), channels: vec![] }
+}
+
+fn parse_channel(answer: &Value, id: &str) -> Option<ChannelPage> {
+    let meta = &answer["metadata"]["channelMetadataRenderer"];
+    let header = &answer["header"]["pageHeaderRenderer"];
+    let mut channel = Channel {
+        id: id.to_owned(),
+        name: words(&json!({ "simpleText": meta["title"].as_str()? })),
+        avatar: picture(&meta["avatar"]["thumbnails"]),
+        ..Default::default()
+    };
+    let mut count = String::new();
+    for text in under(header, "metadataParts").into_iter().filter_map(Value::as_array).flatten().map(|p| words(&p["text"])) {
+        if text.starts_with('@') {
+            channel.handle = text;
+        } else if text.contains(" subscriber") {
+            channel.subscribers = text;
+        } else if text.contains(" video") {
+            count = text;
+        }
+    }
+    let tab = under(answer, "richGridRenderer").into_iter().next().unwrap_or(&Value::Null);
+    let order = |c: &&Value| Some((words(&json!({ "simpleText": c["text"] })), under(c, "token").first()?.as_str()?.to_owned()));
+    Some(ChannelPage {
+        banner: under(header, "imageBannerViewModel").first().and_then(|b| picture(&b["image"]["sources"])),
+        about: meta["description"].as_str().unwrap_or_default().trim().to_owned(),
+        count,
+        orders: under(&tab["header"], "chipViewModel").iter().filter_map(order).collect(),
+        found: uploads(tab, &channel),
+        channel,
+    })
+}
+
+fn parse_comments(answer: &Value) -> Comments {
+    let header = under(answer, "commentsHeaderRenderer").into_iter().next().unwrap_or(&Value::Null);
+    let count: String = words(&header["countText"]).chars().take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | 'K' | 'M')).collect();
+    let orders = under(header, "subMenuItems").into_iter().filter_map(Value::as_array).flatten();
+    let bodies: std::collections::HashMap<&str, &Value> =
+        under(answer, "commentEntityPayload").into_iter().filter_map(|c| Some((c["properties"]["commentId"].as_str()?, c))).collect();
+    let hearts: Vec<&str> = under(answer, "engagementToolbarStateEntityPayload")
+        .into_iter()
+        .filter(|s| s["heartState"] == "TOOLBAR_HEART_STATE_HEARTED")
+        .filter_map(|s| s["key"].as_str())
+        .collect();
+    let mut list = vec![];
+    // the replies to a comment come without the thread around them
+    let threads = under(answer, "commentThreadRenderer");
+    let views = if threads.is_empty() { under(answer, "commentViewModel") } else { threads };
+    for t in views {
+        let view = under(t, "commentViewModel").into_iter().find(|v| v["commentId"].is_string()).unwrap_or(t);
+        let Some(body) = view["commentId"].as_str().and_then(|id| bodies.get(id)) else { continue };
+        let (props, author, bar) = (&body["properties"], &body["author"], &body["toolbar"]);
+        let replies = &t["replies"]["commentRepliesRenderer"];
+        list.push(Comment {
+            id: props["commentId"].as_str().unwrap_or_default().to_owned(),
+            author: author["displayName"].as_str().unwrap_or_default().to_owned(),
+            channel_id: author["channelId"].as_str().unwrap_or_default().to_owned(),
+            avatar: author["avatarThumbnailUrl"].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned),
+            text: crate::library::plain_text(props["content"]["content"].as_str().unwrap_or_default()),
+            age: props["publishedTime"].as_str().unwrap_or_default().to_owned(),
+            likes: bar["likeCountNotliked"].as_str().unwrap_or_default().trim().to_owned(),
+            replies: next(replies).map(|t| (words(&replies["viewReplies"]["buttonRenderer"]["text"]), t)),
+            pinned: view["pinnedText"].is_string(),
+            creator: author["isCreator"] == true,
+            heart: view["toolbarStateKey"].as_str().is_some_and(|k| hearts.contains(&k)),
+        });
+    }
+    // the threads carry the way to their replies: only what stands after them leads on
+    let after = under(answer, "continuationItems").into_iter().filter_map(Value::as_array).filter_map(|items| items.last()).find_map(|last| {
+        let last = &last["continuationItemRenderer"];
+        let token = last["continuationEndpoint"]["continuationCommand"]["token"].as_str();
+        token.or(last["button"]["buttonRenderer"]["command"]["continuationCommand"]["token"].as_str())
+    });
+    Comments {
+        count,
+        list,
+        more: after.map(str::to_owned),
+        orders: orders
+            .filter_map(|o| Some((o["title"].as_str()?.to_owned(), o["serviceEndpoint"]["continuationCommand"]["token"].as_str()?.to_owned())))
+            .collect(),
+    }
+}
+
+/// Undo the escapes of XML.
+pub fn entities(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The videos in a channel's feed.
+fn parse_feed(xml: &str) -> Vec<Clip> {
+    let plain = |s: &str| crate::library::plain_text(&entities(s));
+    let read = |entry: &str| {
+        let tag = |name: &str| Some(entry.split_once(&format!("<{name}>"))?.1.split_once("</")?.0.trim().to_owned());
+        let views = entry.split_once("<media:statistics views=\"").and_then(|(_, v)| v.split_once('"')?.0.parse().ok());
+        Some(Clip {
+            id: tag("yt:videoId").filter(|id| is_id(id))?,
+            title: plain(&tag("title")?),
+            channel: plain(&tag("name").unwrap_or_default()),
+            channel_id: tag("yt:channelId").filter(|id| is_channel(id))?,
+            views: views.map(|n| format!("{} view{}", short(n), if n == 1 { "" } else { "s" })).unwrap_or_default(),
+            published: unix_time(&tag("published")?)?,
+            ..Default::default()
+        })
+    };
+    xml.split("<entry>").skip(1).filter_map(read).collect()
+}
+
+/// 1234567 as "1.2M".
+fn short(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..10_000 => format!("{:.1}K", (n / 100) as f64 / 10.0).replace(".0", ""),
+        10_000..1_000_000 => format!("{}K", n / 1000),
+        1_000_000..10_000_000 => format!("{:.1}M", (n / 100_000) as f64 / 10.0).replace(".0", ""),
+        10_000_000..1_000_000_000 => format!("{}M", n / 1_000_000),
+        _ => format!("{:.1}B", (n / 100_000_000) as f64 / 10.0).replace(".0", ""),
+    }
+}
+
+/// "1,848,951,425 views" as lists word it: "1.8B views".
+pub fn brief(views: &str) -> String {
+    match views.split_once(' ').and_then(|(n, what)| Some((n.replace(',', "").parse().ok()?, what))) {
+        Some((n, what)) => format!("{} {what}", short(n)),
+        None => views.to_owned(),
+    }
+}
+
+/// "2026-12-15T14:00:01+00:00" in seconds since 1970. YouTube's feeds are always in UTC.
+fn unix_time(s: &str) -> Option<u64> {
+    let mut n = s.split(|c: char| !c.is_ascii_digit()).map(|p| p.parse::<i64>().ok());
+    let mut part = || n.next().flatten();
+    let (y, m, d, h, min, sec) = (part()?, part()?, part()?, part()?, part()?, part()?);
+    // days since 1970, counting years from March so the leap day comes last
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 1 - 719_468;
+    u64::try_from(days * 86400 + h * 3600 + min * 60 + sec).ok()
 }
 
 fn unique(clips: impl Iterator<Item = Clip>) -> Vec<Clip> {
@@ -196,6 +503,7 @@ fn from_search(v: &Value) -> Option<Clip> {
         views: words(&v["shortViewCountText"]),
         age: words(&v["publishedTimeText"]),
         length: seconds(&words(&v["lengthText"]))?,
+        ..Default::default()
     })
 }
 
@@ -235,6 +543,13 @@ fn parse_page(answer: &Value, id: &str) -> Option<Page> {
     let likes = under(main, "likeButtonViewModel").iter().flat_map(|b| under(b, "title")).filter_map(Value::as_str).next().unwrap_or_default();
     let (description, links) = described(&side["attributedDescription"], id);
     let related = &answer["contents"]["twoColumnWatchNextResults"]["secondaryResults"];
+    let chapter = |c: &Value| Some(Chapter { title: words(&c["title"]), start: c["timeRangeStartMillis"].as_f64()? / 1000.0 });
+    // the ones the channel wrote before those YouTube made up
+    let mut lists: Vec<&Value> = under(answer, "markersMap").into_iter().filter_map(Value::as_array).flatten().collect();
+    lists.sort_by_key(|l| l["key"] != "DESCRIPTION_CHAPTERS");
+    let chapters =
+        lists.iter().filter_map(|l| l["value"]["chapters"].as_array()).map(|l| l.iter().filter_map(|c| chapter(&c["chapterRenderer"])).collect::<Vec<_>>());
+    let comments = under(answer, "itemSectionRenderer").into_iter().find(|s| s["sectionIdentifier"] == "comment-item-section").and_then(next);
     Some(Page {
         title: words(&main["title"]),
         views: words(&main["viewCount"]["videoViewCountRenderer"]["viewCount"]),
@@ -248,6 +563,8 @@ fn parse_page(answer: &Value, id: &str) -> Option<Page> {
         description,
         links,
         related: unique(under(related, "lockupViewModel").into_iter().filter_map(from_lockup).filter(|c| c.id != id)),
+        chapters: { chapters }.find(|c| c.len() > 1).unwrap_or_default(),
+        comments,
     })
 }
 
@@ -297,6 +614,11 @@ fn decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_s_views_are_worded_as_in_lists() {
+        assert_eq!((brief("1,848,951,425 views"), brief("No views")), ("1.8B views".into(), "No views".into()));
+    }
 
     #[test]
     fn links_to_videos_are_recognized() {
@@ -382,6 +704,57 @@ mod tests {
     }
 
     #[test]
+    fn a_channels_feed_is_read() {
+        let xml = r#"<feed><title>Videos</title><entry><id>yt:video:aaaaaaaaaaa</id><yt:videoId>aaaaaaaaaaa</yt:videoId>
+            <yt:channelId>UCaaaaaaaaaaaaaaaaaaaaaa</yt:channelId><title>Salt &amp; &quot;pepper&quot;</title><author><name>Someone</name></author>
+            <published>2026-12-15T14:00:01+00:00</published><media:group><media:title>x</media:title>
+            <media:statistics views="1383287"/></media:group></entry><entry><title>broken</title></entry></feed>"#;
+        let clips = parse_feed(xml);
+        assert_eq!(clips.len(), 1);
+        let c = &clips[0];
+        assert_eq!((c.title.as_str(), c.channel.as_str(), c.views.as_str(), c.published), ("Salt & \"pepper\"", "Someone", "1.3M views", 1_797_343_201));
+        assert_eq!(c.aged(1_797_343_201 + 7300), "2 hours ago");
+    }
+
+    #[test]
+    fn times_and_counts_in_words() {
+        assert_eq!(unix_time("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(unix_time("2024-02-29T12:00:00+00:00"), Some(1_709_208_000));
+        assert_eq!(unix_time("yesterday"), None);
+        let words: Vec<_> = [5, 60, 86_400, 86_400 * 8, 86_400 * 400].map(ago).into();
+        assert_eq!(words, ["just now", "1 minute ago", "1 day ago", "1 week ago", "1 year ago"]);
+        let counts: Vec<_> = [999, 1000, 1499, 23_456, 2_000_000, 34_567_890].map(short).into();
+        assert_eq!(counts, ["999", "1K", "1.4K", "23K", "2M", "34M"]);
+    }
+
+    #[test]
+    fn comments_are_read_with_their_replies_and_marks() {
+        let thread = |id: &str, replies: Value| {
+            json!({ "commentThreadRenderer": { "replies": replies, "commentViewModel": { "commentViewModel":
+            { "commentId": id, "toolbarStateKey": format!("k{id}"), "pinnedText": "Pinned" } } } })
+        };
+        let more = |t: &str| json!({ "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": t } } } });
+        let body = |id: &str| {
+            json!({ "payload": { "commentEntityPayload": { "properties": { "commentId": id, "content": { "content": "Hi" }, "publishedTime": "1 day ago" },
+            "author": { "displayName": "@me", "channelId": "UCx", "isCreator": true }, "toolbar": { "likeCountNotliked": "12" } } } })
+        };
+        let c = parse_comments(&json!({
+            "items": [{ "continuationItems": [{ "commentsHeaderRenderer": { "countText": { "runs": [{ "text": "1,946" }, { "text": " Comments" }] },
+                "sortMenu": { "subMenuItems": [{ "title": "Top", "serviceEndpoint": { "continuationCommand": { "token": "top" } } }] } } }] },
+                { "continuationItems": [thread("a", json!({ "commentRepliesRenderer": { "contents": [more("replies")],
+                    "viewReplies": { "buttonRenderer": { "text": { "runs": [{ "text": "3 replies" }] } } } } })), more("next")] }],
+            "mutations": [body("a"), { "payload": { "engagementToolbarStateEntityPayload": { "key": "ka", "heartState": "TOOLBAR_HEART_STATE_HEARTED" } } }]
+        }));
+        assert_eq!((c.count.as_str(), c.more.as_deref(), c.orders.len(), c.list.len()), ("1,946", Some("next"), 1, 1));
+        let a = &c.list[0];
+        assert_eq!((a.author.as_str(), a.text.as_str(), a.likes.as_str()), ("@me", "Hi", "12"));
+        assert_eq!(a.replies, Some(("3 replies".into(), "replies".into())));
+        assert!(a.pinned && a.creator && a.heart);
+        let replies = parse_comments(&json!({ "continuationItems": [{ "commentViewModel": { "commentId": "b" } }], "mutations": [body("b")] }));
+        assert_eq!((replies.list.len(), replies.more), (1, None));
+    }
+
+    #[test]
     fn a_feed_takes_from_each_list_in_turn() {
         let list = |ids: &[&str]| ids.iter().map(|id| Clip { id: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
         let ids: Vec<String> = in_turn(vec![list(&["a", "b", "c"]), list(&["d"]), list(&["b", "e"])]).into_iter().map(|c| c.id).collect();
@@ -401,7 +774,25 @@ mod tests {
         assert!(!p.likes.is_empty() && p.channel_id.starts_with("UC") && !p.links.is_empty());
         assert!(p.related.len() >= 10 && p.related.iter().all(|c| !c.channel.is_empty() && !c.views.is_empty()), "{:?}", p.related);
         assert!(page("aaaaaaaaaaa").is_err());
+        assert!(p.comments.is_some());
+        let c = comments(&p.comments.unwrap()).unwrap();
+        println!("{} comments, {:?}", c.count, c.list.first());
+        assert!(!c.count.is_empty() && c.list.len() >= 10 && c.more.is_some() && c.orders.len() == 2 && c.list.iter().all(|c| !c.author.is_empty()));
+        let replies = comments(&c.list.iter().find_map(|c| c.replies.clone()).unwrap().1).unwrap();
+        assert!(!replies.list.is_empty());
+        assert!(comments(&c.more.unwrap()).unwrap().list[0].id != c.list[0].id);
+        assert!(page("8jLOx1hD3_o").unwrap().chapters.len() > 5);
+        let c = channel(&p.channel_id).unwrap();
+        println!("{:?} {} {:?} {:?}", c.channel, c.count, c.banner, c.orders.iter().map(|o| &o.0).collect::<Vec<_>>());
+        assert!(c.channel.handle.starts_with('@') && !c.channel.subscribers.is_empty() && c.channel.avatar.is_some() && c.orders.len() == 3);
+        assert!(c.found.clips.len() >= 20 && c.found.clips[0].channel == c.channel.name);
+        assert!(channel_more(&c.orders[1].1, &c.channel).unwrap().clips[0].id != c.found.clips[0].id);
+        assert!(channel_more(&c.found.more.unwrap(), &c.channel).unwrap().clips.len() >= 5);
+        let new = newest(&p.channel_id).unwrap();
+        assert!(new.len() == 15 && new.iter().all(|c| c.published > 0 && c.length == 0.0));
+        assert_eq!(lengths(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
+        assert_eq!(search("practical engineering").unwrap().channels[0].id, "UCMOqf8ab-42UUQIdVoKwjlQ");
         assert!(topic("Science").unwrap().clips.len() >= 10);
-        assert!(feed(&[]).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()]).unwrap().clips.len() >= 10);
+        assert!(feed(&[], vec![]).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()], vec![]).unwrap().clips.len() >= 10);
     }
 }

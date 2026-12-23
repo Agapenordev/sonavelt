@@ -2,6 +2,7 @@
 //! and lyrics (lrclib.net). All functions block; call them from a worker thread.
 
 use crate::library::{Source, Track};
+use crate::subtitles::Caption;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -681,14 +682,32 @@ pub struct VideoFormat {
 
 impl VideoFormat {
     /// What YouTube calls 720p: the short side, so an upright video counts the same.
-    fn quality(&self) -> usize {
+    pub fn quality(&self) -> usize {
         self.width.min(self.height)
     }
 }
 
-/// The pictures YouTube has of a video. Empty when it refuses or can't be reached.
-pub fn video_formats(id: &str) -> Vec<VideoFormat> {
-    player_answer(id).map(|a| parse_video_formats(&a, id)).unwrap_or_default()
+/// The pictures and subtitles YouTube has of a video. Empty when it refuses or can't be reached.
+#[derive(Default)]
+pub struct Looks {
+    pub formats: Vec<VideoFormat>,
+    pub captions: Vec<Caption>,
+}
+
+pub fn video_looks(id: &str) -> Looks {
+    player_answer(id).map(|a| Looks { formats: parse_video_formats(&a, id), captions: parse_captions(&a) }).unwrap_or_default()
+}
+
+fn parse_captions(data: &Value) -> Vec<Caption> {
+    let tracks = data["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let name = |t: &Value| t["name"]["simpleText"].as_str().or(t["name"]["runs"][0]["text"].as_str()).unwrap_or_default().to_owned();
+    tracks
+        .iter()
+        .filter_map(|t| {
+            let url = t["baseUrl"].as_str().filter(|u| u.starts_with("https://www.youtube.com/"))?;
+            Some(Caption { lang: t["languageCode"].as_str()?.to_owned(), name: name(t), auto: t["kind"] == "asr", url: url.to_owned() })
+        })
+        .collect()
 }
 
 fn parse_video_formats(data: &Value, id: &str) -> Vec<VideoFormat> {

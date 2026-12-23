@@ -2,9 +2,12 @@
 //! of its own, so the queue and the song's place are as you left them. Starting one side pauses the other.
 
 use super::*;
+use clips::{Shelf, block, clip_row, dotted, face, subscribe_button, track, web};
+use comments::Talk;
 use egui_phosphor::fill;
 use std::ops::Range;
-use youtube::{Clip, Found, Link, Page};
+use subtitles::{Caption, Cue};
+use youtube::{Channel, Chapter, Clip, Link, Page};
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) enum Side {
@@ -22,14 +25,8 @@ pub(crate) enum List {
     Feed,
     Topic(&'static str),
     Search(String),
-}
-
-#[derive(Default)]
-struct Held {
-    found: Found,
-    loading: bool,
-    /// Why there's nothing to show
-    problem: Option<String>,
+    /// A channel's videos, in one of the orders its page has
+    Channel(String, usize),
 }
 
 pub(crate) struct Tube {
@@ -39,11 +36,7 @@ pub(crate) struct Tube {
     pub(crate) query: String,
     /// Your last searches are open under the field
     suggest: bool,
-    lists: HashMap<List, Held>,
-    /// What the home page shows
-    home: List,
-    /// The video you had watched last when the feed was made
-    feed_from: Option<String>,
+    pub(crate) shelf: Shelf,
     watch: Option<Watch>,
     /// The video was started last: the player bar and media keys act on it, not on the music.
     pub(crate) lead: bool,
@@ -62,9 +55,7 @@ impl Default for Tube {
             other: (View::Videos, vec![], vec![]),
             query: String::new(),
             suggest: false,
-            lists: HashMap::new(),
-            home: List::Feed,
-            feed_from: None,
+            shelf: Shelf::default(),
             watch: None,
             lead: false,
             full: false,
@@ -87,6 +78,11 @@ struct Watch {
     error: Option<String>,
     /// The whole description is showing
     open: bool,
+    talk: Talk,
+    /// When where you stopped was last kept
+    kept: Instant,
+    /// The subtitles asked for, by their language; no cues until they're here
+    subtitles: Option<(String, Vec<Cue>)>,
 }
 
 impl Watch {
@@ -96,6 +92,9 @@ impl Watch {
     fn loading(&self) -> bool {
         self.playing() && self.engine.as_ref().is_some_and(|e| e.elapsed_audio() < 0.05)
     }
+    fn chapters(&self) -> &[Chapter] {
+        self.page.as_ref().and_then(|p| p.as_ref().ok()).map_or(&[], |p| &p.chapters)
+    }
     fn position(&self) -> f64 {
         self.engine.as_ref().map_or(0.0, |e| e.position())
     }
@@ -104,50 +103,52 @@ impl Watch {
     }
 }
 
-/// What a click on the player asks for, done once it's drawn.
-enum Do {
+impl Tube {
+    /// The open video's comments, its id, and what to ask for the first of them.
+    pub(crate) fn talk(&mut self) -> Option<(String, String, &mut Talk)> {
+        let w = self.watch.as_mut()?;
+        let first = w.page.as_ref()?.as_ref().ok()?.comments.clone()?;
+        Some((w.clip.id.clone(), first, &mut w.talk))
+    }
+}
+
+/// What a click on a page asks for, done once it's drawn.
+pub(crate) enum Do {
     Toggle,
     Seek(f64),
     Full(bool),
     Speed(f64),
+    /// The language of the subtitles, empty for none
+    Subtitles(String),
+    /// The picture's height, 0 to fit its size on screen
+    Quality(u32),
     Close,
     Open(Clip),
     Web(String),
+    Copy(String),
+    Channel(String),
+    Subscribe(Channel),
+    Like(Clip),
+    Dislike(Clip),
+    Later(Clip),
+    Hide(Clip),
+    HideChannel(Clip),
+    /// The pointer rests on it: have its sound ready
+    Warm(Clip),
 }
 
-/// A video as a track, for what only knows tracks: artwork, sound addresses and the desktop.
-fn track(c: &Clip) -> Track {
-    Track { title: c.title.clone(), artist: c.channel.clone(), source: Source::YouTube(c.id.clone()), duration: Some(c.length), art: None, album: None }
+/// The chapter a moment is in.
+fn chapter_at(all: &[Chapter], at: f64) -> Option<&Chapter> {
+    all.iter().rev().find(|c| c.start <= at + 0.01)
 }
 
-/// A channel's picture, as a track the artwork cache can load.
-fn face(id: &str, picture: &Option<String>) -> Option<Track> {
-    let art = Some(picture.clone()?);
-    Some(Track { title: String::new(), artist: String::new(), source: Source::YouTube(format!("channel:{id}")), duration: None, art, album: None })
-}
-
-fn web(id: &str) -> String {
-    format!("https://www.youtube.com/watch?v={id}")
-}
-
-fn dotted(parts: &[&str]) -> String {
-    parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("  ·  ")
-}
-
-/// Text on at most `rows` lines; how tall it came out.
-fn block(p: &egui::Painter, pos: egui::Pos2, s: &str, font: FontId, color: Color32, w: f32, rows: usize) -> f32 {
-    let s = if rtl::has(s) { rtl::arranged(p, s, &font, w, rows) } else { s.to_owned() };
-    let mut job = egui::text::LayoutJob::single_section(s, egui::TextFormat::simple(font, color));
-    job.wrap = egui::text::TextWrapping { max_width: w, max_rows: rows, ..Default::default() };
-    let g = p.layout_job(job);
-    let h = g.size().y;
-    p.galley(pos, g, color);
-    h
-}
-
-/// The seek bar, with the time under the pointer. The second to go to, when one was picked.
-fn seek_bar(ui: &mut Ui, w: f32, at: f64, length: f64) -> Option<f64> {
+/// The seek bar, parted by chapters, with the time under the pointer. The second to go to, when one was picked.
+fn seek_bar(ui: &mut Ui, w: f32, at: f64, length: f64, chapters: &[Chapter]) -> Option<f64> {
     let (bar, jump) = slider(ui, w, (at / length.max(1.0)) as f32, false, VIDEO_RED);
+    for c in chapters.iter().filter(|c| c.start > 0.0 && c.start < length) {
+        let x = bar.rect.left() + bar.rect.width() * (c.start / length) as f32;
+        ui.painter().rect_filled(Rect::from_center_size(pos2(x, bar.rect.center().y), vec2(2.0, 6.0)), 0, black(210));
+    }
     if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|_| bar.hovered() || bar.dragged()) {
         let x = p.x.clamp(bar.rect.left(), bar.rect.right());
         let label = Rect::from_center_size(pos2(x, bar.rect.top() - 18.0), vec2(64.0, 26.0));
@@ -155,75 +156,56 @@ fn seek_bar(ui: &mut Ui, w: f32, at: f64, length: f64) -> Option<f64> {
         p.rect_filled(label, 8, MENU);
         let secs = ((x - bar.rect.left()) / bar.rect.width()) as f64 * length;
         p.text(label.center(), egui::Align2::CENTER_CENTER, fmt_time(secs), FontId::proportional(13.0), TEXT);
+        if let Some(c) = chapter_at(chapters, secs) {
+            let w = p.layout_no_wrap(c.title.clone(), FontId::proportional(13.0), TEXT).size().x.min(320.0);
+            // kept over the bar at both ends
+            let mid = x.clamp((bar.rect.left() + w / 2.0).min(bar.rect.center().x), (bar.rect.right() - w / 2.0).max(bar.rect.center().x));
+            let r = Rect::from_center_size(pos2(mid, label.top() - 18.0), vec2(w + 20.0, 28.0));
+            p.rect_filled(r, 8, MENU);
+            text(&p, pos2(r.left() + 10.0, r.center().y - 8.0), &c.title, 13.0, TEXT, w + 1.0, FontFamily::Proportional);
+        }
     }
     jump.map(|f| f as f64 * length)
 }
 
-/// A video's still with its length in the corner.
-fn still(p: &egui::Painter, art: &mut ArtCache, c: &Clip, r: Rect, radius: u8) {
-    art_img(p, art, &track(c), r, radius);
-    let g = p.layout_no_wrap(fmt_time(c.length), FontId::new(12.0, semibold()), TEXT);
-    let tag = Rect::from_min_max(r.max - g.size() - vec2(18.0, 11.0), r.max - vec2(6.0, 6.0));
-    p.rect_filled(tag, 5, black(200));
-    p.galley(tag.center() - g.size() / 2.0, g, TEXT);
+/// Where to go on with a video: from the start after a few seconds of it, or once it was nearly over.
+fn resume_at(c: &Clip) -> f64 {
+    if c.stopped < 10.0 || c.stopped > c.length * 0.97 || c.stopped > c.length - 15.0 { 0.0 } else { c.stopped }
 }
 
-/// A video in a grid: its still, title, channel, views and age.
-fn clip_card(ui: &Ui, art: &mut ArtCache, c: &Clip, r: Rect) -> egui::Response {
-    let resp = ui.interact(r, ui.id().with(&c.id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.title));
-    let p = ui.painter();
-    let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 9.0 / 16.0));
-    still(p, art, c, pic, 12);
-    p.rect_filled(pic, 12, white((16.0 * h) as u8));
-    let top = pic.left_bottom() + vec2(0.0, 12.0);
-    let mut left = 0.0;
-    if let Some(who) = face(&c.channel_id, &c.avatar) {
-        art_img(p, art, &who, Rect::from_min_size(top, Vec2::splat(32.0)), 16);
-        left = 44.0;
+fn take_out(clips: &mut Vec<Clip>, id: &str) -> bool {
+    let before = clips.len();
+    clips.retain(|c| c.id != id);
+    clips.len() < before
+}
+
+/// Like with how many did, and dislike beside it. True for the first, false for the second.
+fn thumbs(ui: &mut Ui, likes: &str, liked: bool, disliked: bool) -> Option<bool> {
+    let label = ui.painter().layout_no_wrap(likes.to_owned(), FontId::new(14.0, semibold()), TEXT);
+    let words = if likes.is_empty() { 0.0 } else { label.size().x + 8.0 };
+    let (r, _) = ui.allocate_exact_size(vec2(92.0 + words, 36.0), Sense::hover());
+    let up = Rect::from_min_max(r.min, pos2(r.right() - 46.0, r.bottom()));
+    let down = Rect::from_min_max(pos2(up.right(), r.top()), r.max);
+    let mut hit = None;
+    ui.painter().rect_filled(r, 18, white(26));
+    for (part, ic, on, tip, corners) in [
+        (up, if liked { fill::THUMBS_UP } else { icon::THUMBS_UP }, liked, "Like", CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }),
+        (down, if disliked { fill::THUMBS_DOWN } else { icon::THUMBS_DOWN }, disliked, "Dislike", CornerRadius { nw: 0, sw: 0, ne: 18, se: 18 }),
+    ] {
+        let resp = ui.interact(part, ui.id().with(tip), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+        ui.painter().rect_filled(part, corners, white((20.0 * h) as u8));
+        let font = FontId::new(19.0, if on { filled() } else { FontFamily::Proportional });
+        let x = if tip == "Like" { part.left() + 24.0 } else { part.center().x - 1.0 };
+        ui.painter().text(pos2(x, part.center().y), egui::Align2::CENTER_CENTER, ic, font, TEXT);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, tip));
+        if resp.on_hover_text(if on { "Kept on your devices only. Press again to take it back" } else { tip }).clicked() {
+            hit = Some(tip == "Like");
+        }
     }
-    let w = r.width() - left - 4.0;
-    let y = top.y + block(p, top + vec2(left, -1.0), &c.title, FontId::new(14.5, semibold()), TEXT, w, 2) + 4.0;
-    text(p, pos2(top.x + left, y), &c.channel, 13.0, TEXT2, w, FontFamily::Proportional);
-    text(p, pos2(top.x + left, y + 18.0), &dotted(&[&c.views, &c.age]), 13.0, MUTED, w, FontFamily::Proportional);
-    resp
-}
-
-/// A video in a narrow column: its still with the words beside it.
-fn clip_row(ui: &mut Ui, art: &mut ArtCache, c: &Clip, w: f32) -> egui::Response {
-    let pic = vec2(w, w * 9.0 / 16.0);
-    let big = w > 200.0;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), pic.y), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if !ui.is_rect_visible(r) {
-        return resp;
-    }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.title));
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
-    let p = ui.painter();
-    p.rect_filled(r.expand(4.0), 10, white((13.0 * h) as u8));
-    let pic = Rect::from_min_size(r.min, pic);
-    still(p, art, c, pic, 8);
-    let at = pic.right_top() + vec2(if big { 16.0 } else { 12.0 }, 0.0);
-    let w = r.right() - at.x;
-    let (title, small) = if big { (17.0, 13.5) } else { (13.5, 12.5) };
-    let y = at.y + block(p, at, &c.title, FontId::new(title, semibold()), TEXT, w, 2) + 4.0;
-    text(p, pos2(at.x, y), &c.channel, small, TEXT2, w, FontFamily::Proportional);
-    text(p, pos2(at.x, y + small + 4.5), &dotted(&[&c.views, &c.age]), small, MUTED, w, FontFamily::Proportional);
-    resp
-}
-
-/// A topic above the feed; the chosen one is lit.
-fn topic_chip(ui: &mut Ui, label: &str, on: bool) -> bool {
-    let g = ui.painter().layout_no_wrap(label.into(), FontId::new(13.5, semibold()), Color32::PLACEHOLDER);
-    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 34.0), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.15);
-    ui.painter().rect_filled(r, 9, lerp(white((22.0 + 16.0 * h) as u8), TEXT, t));
-    ui.painter().galley(r.center() - g.size() / 2.0, g, lerp(TEXT, INK, t));
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    ui.painter().galley(pos2(up.left() + 40.0, r.center().y - label.size().y / 2.0), label, TEXT);
+    ui.painter().vline(up.right(), r.shrink2(vec2(0.0, 9.0)).y_range(), Stroke::new(1.0, white(40)));
+    hit
 }
 
 impl View {
@@ -231,7 +213,9 @@ impl View {
     fn side(&self) -> Option<Side> {
         match self {
             View::Settings => None,
-            View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => Some(Side::YouTube),
+            View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) | View::Subscriptions | View::Channel(_) | View::Later | View::Liked => {
+                Some(Side::YouTube)
+            }
             _ => Some(Side::Music),
         }
     }
@@ -297,21 +281,47 @@ impl App {
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 8 }))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for (ic, label, v) in [(icon::HOUSE, "Home", View::Videos), (icon::CLOCK_COUNTER_CLOCKWISE, "History", View::Watched)] {
-                        if nav_item(ui, ic, label, None, self.view == v, None, TEXT) {
-                            if v == View::Videos {
-                                self.fresh_feed();
-                            }
-                            self.set_view(v);
-                        }
-                    }
-                });
+                .show(ui, |ui| self.tube_nav(ui));
         }
         let left = if matches!(self.view, View::Watch(_)) { 32 } else { 16 };
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left, right: 20, top: 4, bottom: 0 })).show(ui, |ui| self.central(ui));
         self.mini_player(ui.ctx());
+    }
+
+    fn tube_nav(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let heading = |ui: &mut Ui, s: &str| {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(s).font(FontId::new(14.0, semibold())).color(TEXT2));
+                });
+                ui.add_space(6.0);
+            };
+            for (ic, label, v) in [
+                (icon::HOUSE, "Home", View::Videos),
+                (icon::MONITOR_PLAY, "Subscriptions", View::Subscriptions),
+                (icon::CLOCK_COUNTER_CLOCKWISE, "History", View::Watched),
+                (icon::CLOCK, "Watch later", View::Later),
+                (icon::THUMBS_UP, "Liked videos", View::Liked),
+            ] {
+                if v == View::Watched {
+                    heading(ui, "You");
+                }
+                if nav_item(ui, ic, label, None, self.view == v, None, TEXT) {
+                    if v == View::Videos && self.view == v {
+                        self.fresh_feed();
+                    }
+                    self.set_view(v);
+                }
+            }
+            if !self.lib.channels.is_empty() {
+                heading(ui, "Your channels");
+                self.channel_nav(ui);
+            }
+            ui.add_space(16.0);
+        });
     }
 
     fn tube_top(&mut self, ui: &mut Ui) {
@@ -449,12 +459,14 @@ impl App {
             *address = (Default::default(), Instant::now());
         }
         let address = address.0.clone();
+        self.keep_place();
+        let from = self.lib.watched.iter().find(|w| w.id == clip.id).map_or(0.0, resume_at);
         let old = self.tube.watch.take().and_then(|w| w.engine);
         let (engine, error) = match old.map_or_else(audio::Engine::new, Ok) {
             Ok(mut e) => {
                 self.speed_of(&mut e);
                 e.set_volume(self.lib.volume);
-                e.start(audio::Input::YouTube(clip.id.clone(), address), 0.0);
+                e.start(audio::Input::YouTube(clip.id.clone(), address), from);
                 (Some(e), None)
             }
             Err(e) => (None, Some(format!("No audio output: {e}"))),
@@ -462,8 +474,34 @@ impl App {
         self.pause_music();
         self.tube.started += 1;
         let id = clip.id.clone();
-        self.tube.watch = Some(Watch { clip, page: None, engine, picture: None, seen: Instant::now(), ended: false, error, open: false });
+        self.tube.watch = Some(Watch {
+            clip,
+            page: None,
+            engine,
+            picture: None,
+            seen: Instant::now(),
+            ended: false,
+            error,
+            open: false,
+            talk: Talk::default(),
+            kept: Instant::now(),
+            subtitles: None,
+        });
         self.spawn("video-page", move || Msg::VideoPage(id.clone(), youtube::page(&id)));
+    }
+
+    /// Keep where the open video is, to go on from there next time.
+    fn keep_place(&mut self) {
+        let Some(w) = &mut self.tube.watch else { return };
+        w.kept = Instant::now();
+        let (at, length) = (if w.ended { w.duration() } else { w.position() }, w.duration());
+        if w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
+            return;
+        }
+        if let Some(c) = self.lib.watched.iter_mut().find(|c| c.id == w.clip.id && (c.stopped - at).abs() > 1.0) {
+            (c.stopped, c.length) = (at, length);
+            self.lib.save();
+        }
     }
 
     fn speed_of(&self, e: &mut audio::Engine) {
@@ -483,6 +521,10 @@ impl App {
         if play {
             w.ended = false;
             self.pause_music();
+        } else {
+            self.keep_place();
+            // so it's there when you go on with it on another device
+            self.sync_due = self.sync_due.min(Instant::now() + Duration::from_secs(3));
         }
     }
 
@@ -523,6 +565,7 @@ impl App {
     }
 
     fn close_video(&mut self) {
+        self.keep_place();
         self.set_video_full(false);
         self.tube.watch = None;
         (self.tube.lead, self.tube.awake) = (false, None);
@@ -538,11 +581,16 @@ impl App {
 
     pub(crate) fn tube_tick(&mut self) {
         let volume = self.lib.volume;
+        self.news_tick();
         let Some(w) = &mut self.tube.watch else { return };
+        let was_over = w.ended;
         if let Some(e) = &w.engine {
             e.set_volume(volume);
             w.error = e.take_error().or(w.error.take());
             w.ended = w.ended || (e.ended() && w.error.is_none());
+            if w.clip.length == 0.0 {
+                w.clip.length = e.duration().unwrap_or(0.0);
+            }
         }
         // its page is off the screen: the sound goes on alone
         if w.picture.is_some() && w.seen.elapsed() > Duration::from_secs(1) {
@@ -556,6 +604,9 @@ impl App {
         }
         if playing {
             self.ctx.request_repaint();
+        }
+        if playing && w.kept.elapsed() > Duration::from_secs(15) || w.ended && !was_over {
+            self.keep_place();
         }
     }
 
@@ -595,7 +646,7 @@ impl App {
         }
     }
 
-    fn act(&mut self, what: Do) {
+    pub(crate) fn act(&mut self, what: Do) {
         match what {
             Do::Toggle => self.toggle_video(),
             Do::Seek(to) => self.seek_video(to),
@@ -603,6 +654,47 @@ impl App {
             Do::Close => self.close_video(),
             Do::Open(clip) => self.open_clip(clip),
             Do::Web(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Do::Subtitles(lang) => {
+                self.lib.video_subtitles = lang;
+                self.lib.save();
+            }
+            Do::Quality(q) => {
+                self.lib.video_quality = q;
+                self.lib.save();
+            }
+            Do::Copy(id) => {
+                self.ctx.copy_text(web(&id));
+                self.toast("Link copied");
+            }
+            Do::Channel(id) => self.set_view(View::Channel(id)),
+            Do::Subscribe(c) => self.subscribe(c),
+            Do::Like(c) => {
+                self.lib.disliked.retain(|id| *id != c.id);
+                if !take_out(&mut self.lib.liked, &c.id) {
+                    self.lib.liked.insert(0, c);
+                }
+                self.lib.save();
+            }
+            Do::Dislike(c) => {
+                take_out(&mut self.lib.liked, &c.id);
+                match self.lib.disliked.iter().position(|id| *id == c.id) {
+                    Some(i) => drop(self.lib.disliked.remove(i)),
+                    None => self.lib.disliked.insert(0, c.id),
+                }
+                self.lib.save();
+            }
+            Do::Later(c) => {
+                if take_out(&mut self.lib.watch_later, &c.id) {
+                    self.toast("Removed from Watch later");
+                } else {
+                    self.lib.watch_later.insert(0, c);
+                    self.toast("Saved to Watch later");
+                }
+                self.lib.save();
+            }
+            Do::Hide(c) => self.hide_video(c, false),
+            Do::HideChannel(c) => self.hide_video(c, true),
+            Do::Warm(c) => self.warm_up([&track(&c)]),
             Do::Speed(v) => {
                 self.tube.speed = v;
                 if let Some(mut e) = self.tube.watch.as_mut().and_then(|w| w.engine.take()) {
@@ -635,57 +727,6 @@ impl App {
         self.set_view(View::VideoSearch(q));
     }
 
-    /// Ask for a list, or for more of it. What's there stays until the answer comes.
-    fn find_videos(&mut self, list: &List, more: bool) {
-        let held = self.tube.lists.entry(list.clone()).or_default();
-        let next = held.found.more.clone();
-        if held.loading || more && next.is_none() {
-            return;
-        }
-        (held.loading, held.problem) = (true, None);
-        let watched: Vec<String> = self.lib.watched.iter().take(5).map(|c| c.id.clone()).collect();
-        if *list == List::Feed {
-            self.tube.feed_from = watched.first().cloned();
-        }
-        let list = list.clone();
-        self.spawn("videos", move || {
-            let r = match (&list, next.filter(|_| more)) {
-                (_, Some(next)) => youtube::search_more(&next),
-                (List::Feed, None) => youtube::feed(&watched),
-                (List::Topic(t), None) => youtube::topic(t),
-                (List::Search(q), None) => youtube::search(q),
-            };
-            Msg::Videos(list, more, r)
-        });
-    }
-
-    /// Home was asked for: picks that go with what you watched since the last ones.
-    fn fresh_feed(&mut self) {
-        if self.tube.lists.contains_key(&List::Feed) && self.lib.watched.first().map(|c| &c.id) != self.tube.feed_from.as_ref() {
-            self.find_videos(&List::Feed, false);
-        }
-    }
-
-    pub(crate) fn videos_found(&mut self, list: List, more: bool, r: Result<Found, String>) {
-        self.busy.remove("videos");
-        let held = self.tube.lists.entry(list).or_default();
-        held.loading = false;
-        match r {
-            Ok(f) if more => {
-                held.found.more = f.more;
-                let known: HashSet<String> = held.found.clips.iter().map(|c| c.id.clone()).collect();
-                held.found.clips.extend(f.clips.into_iter().filter(|c| !known.contains(&c.id)));
-            }
-            Ok(f) => {
-                held.problem = f.clips.is_empty().then(|| "No videos found".into());
-                held.found = f;
-            }
-            // what's there stays; the end of the list isn't asked for again
-            Err(_) if more => held.found.more = None,
-            Err(e) => held.problem = Some(e),
-        }
-    }
-
     pub(crate) fn video_page_ready(&mut self, id: &str, r: Result<Page, String>) {
         self.busy.remove("video-page");
         let Some(w) = self.tube.watch.as_mut().filter(|w| w.clip.id == id) else { return };
@@ -694,6 +735,11 @@ impl App {
             if c.title.is_empty() {
                 (c.title, c.channel, c.channel_id, c.avatar) = (p.title.clone(), p.channel.clone(), p.channel_id.clone(), p.avatar.clone());
             }
+            // opened by a link: only its page and its sound say these
+            if c.views.is_empty() {
+                c.views = youtube::brief(&p.views);
+            }
+            c.stopped = self.lib.watched.iter().find(|old| old.id == c.id).map_or(0.0, |old| old.stopped);
             if !self.private {
                 self.lib.watched.retain(|old| old.id != c.id);
                 self.lib.watched.insert(0, c.clone());
@@ -779,139 +825,6 @@ impl App {
         }
     }
 
-    // ---------- lists ----------
-
-    /// Home: a feed, and topics to look into instead.
-    pub(crate) fn videos_page(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            for (name, list) in std::iter::once(("All", List::Feed)).chain(youtube::TOPICS.iter().map(|t| (*t, List::Topic(t)))) {
-                if topic_chip(ui, name, self.tube.home == list) {
-                    self.tube.home = list;
-                }
-            }
-        });
-        ui.add_space(16.0);
-        self.video_grid(ui, self.tube.home.clone());
-    }
-
-    pub(crate) fn video_results(&mut self, ui: &mut Ui, q: &str) {
-        self.video_grid(ui, List::Search(q.to_owned()));
-    }
-
-    fn video_grid(&mut self, ui: &mut Ui, list: List) {
-        if !self.tube.lists.contains_key(&list) {
-            self.find_videos(&list, false);
-        }
-        let Some(held) = self.tube.lists.get(&list) else { return };
-        if held.found.clips.is_empty() && held.problem.is_some() {
-            let why = held.problem.clone().unwrap_or_default();
-            ui.label(RichText::new(why).size(16.0).color(TEXT2));
-            ui.add_space(12.0);
-            if pill(ui, "Try again", white(26), TEXT).clicked() {
-                self.find_videos(&list, false);
-            }
-            return;
-        }
-        let mut open = None;
-        let mut rest = None;
-        let out = egui::ScrollArea::vertical().id_salt(&list).auto_shrink(false).show(ui, |ui| {
-            let gap = 16.0;
-            let (cols, w) = card_columns(ui.available_width() - 12.0, 300.0, gap);
-            let size = vec2(w, w * 9.0 / 16.0 + 92.0);
-            ui.spacing_mut().item_spacing.y = 24.0;
-            if held.found.clips.is_empty() {
-                let a = ghost_alpha(ui);
-                for _ in 0..3 {
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, size.y), Sense::hover());
-                    for i in 0..cols {
-                        let at = r.min + vec2(i as f32 * (w + gap), 0.0);
-                        let (pic, p) = (Rect::from_min_size(at, vec2(w, w * 9.0 / 16.0)), ui.painter());
-                        p.rect_filled(pic, 12, white(a));
-                        p.circle_filled(pic.left_bottom() + vec2(16.0, 28.0), 16.0, white(a));
-                        p.rect_filled(Rect::from_min_size(pic.left_bottom() + vec2(44.0, 14.0), vec2(w * 0.7, 12.0)), 4, white(a));
-                        p.rect_filled(Rect::from_min_size(pic.left_bottom() + vec2(44.0, 36.0), vec2(w * 0.4, 10.0)), 4, white(a * 2 / 3));
-                    }
-                }
-            }
-            for row in held.found.clips.chunks(cols) {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, size.y), Sense::hover());
-                if !ui.is_rect_visible(r) {
-                    continue;
-                }
-                for (i, c) in row.iter().enumerate() {
-                    let resp = clip_card(ui, &mut self.art, c, Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 0.0), size));
-                    if resp.hovered() && ui.input(|i| i.pointer.time_since_last_movement()) > 0.15 {
-                        rest = Some(track(c));
-                    }
-                    if resp.clicked() {
-                        open = Some(c.clone());
-                    }
-                }
-            }
-            if held.found.more.is_some() {
-                ui.vertical_centered(|ui| ui.spinner());
-            }
-            ui.add_space(24.0);
-        });
-        // the next ones, a screen before the end is reached
-        if out.state.offset.y + out.inner_rect.height() * 2.0 > out.content_size.y {
-            self.find_videos(&list, true);
-        }
-        if let Some(t) = rest {
-            self.warm_up([&t]);
-        }
-        if let Some(c) = open {
-            self.open_clip(c);
-        }
-    }
-
-    /// The videos you watched, newest first.
-    pub(crate) fn watched_page(&mut self, ui: &mut Ui) {
-        let (mut open, mut forget) = (None, None);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(900.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("History").font(FontId::new(24.0, semibold())).color(TEXT));
-                if !self.lib.watched.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Clear history").clicked() {
-                            forget = Some(usize::MAX);
-                        }
-                    });
-                }
-            });
-            ui.add_space(12.0);
-            if self.lib.watched.is_empty() {
-                ui.label(RichText::new("Videos you watch are listed here, on this device only").size(16.0).color(TEXT2));
-            }
-            ui.spacing_mut().item_spacing.y = 12.0;
-            for (i, c) in self.lib.watched.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let row = ui.allocate_ui(vec2(ui.available_width() - 48.0, 132.0), |ui| clip_row(ui, &mut self.art, c, 234.0)).inner;
-                    if row.clicked() {
-                        open = Some(c.clone());
-                    }
-                    if icon_btn(ui, icon::X, None, 32.0).on_hover_text("Remove from history").clicked() {
-                        forget = Some(i);
-                    }
-                });
-            }
-            ui.add_space(24.0);
-        });
-        match forget {
-            Some(usize::MAX) => self.lib.watched.clear(),
-            Some(i) => drop(self.lib.watched.remove(i)),
-            None => {}
-        }
-        if forget.is_some() {
-            self.lib.save();
-        }
-        if let Some(c) = open {
-            self.open_clip(c);
-        }
-    }
-
     // ---------- a video's page ----------
 
     pub(crate) fn watch_page(&mut self, ui: &mut Ui) {
@@ -932,6 +845,9 @@ impl App {
                     self.player(&mut ui.new_child(egui::UiBuilder::new().max_rect(area)), area, false);
                     ui.add_space(18.0);
                     self.about(ui, &clip, page.as_ref(), &mut act);
+                    if let Some(Ok(p)) = &page {
+                        self.comments(ui, p.comments.as_deref(), &mut act);
+                    }
                     ui.add_space(32.0);
                 });
                 ui.add_space(28.0);
@@ -942,9 +858,7 @@ impl App {
                         Some(Ok(p)) if !p.related.is_empty() => {
                             ui.label(RichText::new("Related").font(FontId::new(18.0, semibold())).color(TEXT));
                             for c in &p.related {
-                                if clip_row(ui, &mut self.art, c, 156.0).clicked() {
-                                    act = Some(Do::Open(c.clone()));
-                                }
+                                clip_row(ui, &mut self.art, &self.lib, c, 156.0, &mut act);
                             }
                         }
                         None => ghost_rows(ui, 6),
@@ -970,24 +884,44 @@ impl App {
             Some(p) => (&p.channel, &p.channel_id, &p.avatar),
             None => (&clip.channel, &clip.channel_id, &clip.avatar),
         };
+        let channel = Channel { id: id.clone(), name: channel.clone(), avatar: picture.clone(), ..Default::default() };
         let p = ui.painter().clone();
-        let mut x = row.left();
-        if let Some(who) = face(id, picture) {
-            art_img(&p, &mut self.art, &who, Rect::from_min_size(row.min + vec2(0.0, 2.0), Vec2::splat(40.0)), 20);
-            x += 52.0;
-        }
+        face(&p, &mut self.art, id, &channel.name, picture, Rect::from_min_size(row.min + vec2(0.0, 2.0), Vec2::splat(40.0)));
+        let x = row.left() + 52.0;
         let subscribers = page.map_or("", |p| &p.subscribers);
         let up = if subscribers.is_empty() { 12.0 } else { 3.0 };
-        text(&p, pos2(x, row.top() + up), channel, 15.0, TEXT, row.width() * 0.5, semibold());
-        text(&p, pos2(x, row.top() + 24.0), subscribers, 13.0, TEXT2, row.width() * 0.5, FontFamily::Proportional);
+        let w = row.width() * 0.3;
+        text(&p, pos2(x, row.top() + up), &channel.name, 15.0, TEXT, w, semibold());
+        text(&p, pos2(x, row.top() + 24.0), subscribers, 13.0, TEXT2, w, FontFamily::Proportional);
+        let name = p.layout_no_wrap(channel.name.clone(), FontId::new(15.0, semibold()), TEXT).size().x;
+        let under = p.layout_no_wrap(subscribers.to_owned(), FontId::proportional(13.0), TEXT2).size().x;
+        let who = Rect::from_min_max(row.min, pos2(x + name.max(under).min(w), row.bottom()));
+        if !id.is_empty() && ui.interact(who, ui.id().with("who"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *act = Some(Do::Channel(id.clone()));
+        }
+        let rest = Rect::from_min_max(pos2(who.right() + 20.0, row.top()), row.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::left_to_right(Align::Center)), |ui| {
+            subscribe_button(ui, &self.lib, &channel, act)
+        });
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if icon_btn(ui, icon::ARROW_SQUARE_OUT, None, 36.0).on_hover_text("Open on YouTube").clicked() {
                 *act = Some(Do::Web(web(&clip.id)));
             }
             if icon_btn(ui, icon::LINK, None, 36.0).on_hover_text("Copy link").clicked() {
-                ui.ctx().copy_text(web(&clip.id));
-                self.toast("Link copied");
+                *act = Some(Do::Copy(clip.id.clone()));
+            }
+            let later = self.lib.watch_later.iter().any(|c| c.id == clip.id);
+            let (ic, tip) = if later { (icon::CHECK, "Remove from Watch later") } else { (icon::CLOCK, "Save to Watch later") };
+            if icon_btn(ui, ic, later.then_some(TEXT), 36.0).on_hover_text(tip).clicked() {
+                *act = Some(Do::Later(clip.clone()));
+            }
+            let liked = self.lib.liked.iter().any(|c| c.id == clip.id);
+            let disliked = self.lib.disliked.contains(&clip.id);
+            match thumbs(ui, page.map_or("", |p| &p.likes), liked, disliked) {
+                Some(true) => *act = Some(Do::Like(clip.clone())),
+                Some(false) => *act = Some(Do::Dislike(clip.clone())),
+                None => {}
             }
         });
         ui.add_space(16.0);
@@ -996,8 +930,7 @@ impl App {
         let mut toggle = false;
         egui::Frame::new().fill(white(12)).corner_radius(12).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let likes = if page.likes.is_empty() { String::new() } else { format!("{} likes", page.likes) };
-            ui.label(RichText::new(dotted(&[&page.views, &page.date, &likes])).font(FontId::new(13.5, semibold())).color(TEXT));
+            ui.label(RichText::new(dotted(&[&page.views, &page.date])).font(FontId::new(13.5, semibold())).color(TEXT));
             if page.description.trim().is_empty() {
                 return;
             }
@@ -1169,7 +1102,7 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                 ui.add_space(6.0);
                 let (at, length) = (w.position().min(w.duration()), w.duration());
-                if let Some(to) = seek_bar(ui, ui.available_width(), at, length) {
+                if let Some(to) = seek_bar(ui, ui.available_width(), at, length, w.chapters()) {
                     act = Some(Do::Seek(to));
                 }
                 ui.add_space(4.0);
@@ -1185,9 +1118,13 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("{}  /  {}", fmt_time(at), fmt_time(length))).size(13.0).color(TEXT));
-                    if full {
-                        ui.add_space(16.0);
-                        ui.add_sized([ui.available_width() * 0.5, 20.0], egui::Label::new(RichText::new(&w.clip.title).size(14.0).color(TEXT2)).truncate());
+                    let aside = chapter_at(w.chapters(), at).map(|c| &c.title).or(full.then_some(&w.clip.title));
+                    if let Some(words) = aside {
+                        ui.add_space(12.0);
+                        // the buttons on the right need their room
+                        let room = (ui.available_width() - 330.0).max(0.0);
+                        let at = pos2(ui.cursor().left(), ui.max_rect().center().y - 9.0);
+                        text(ui.painter(), at, words, 13.5, TEXT2, room, FontFamily::Proportional);
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let (ic, tip) = if full { (icon::ARROWS_IN, "Exit full screen  Esc") } else { (icon::ARROWS_OUT, "Full screen  F11") };
@@ -1203,15 +1140,95 @@ impl App {
                                 }
                             }
                         });
+                        self.picture_menus(ui, &w, &mut act);
                         ui.add_space(4.0);
                         self.volume(ui);
                     });
                 });
             });
         }
+        if w.error.is_none() && !self.lib.video_subtitles.is_empty() {
+            self.subtitles(ui, &mut w, area, shown * strip.height());
+        }
         self.tube.watch = Some(w);
         if let Some(what) = act {
             self.act(what);
+        }
+    }
+
+    /// The quality and the subtitles, once it's known what the video has.
+    fn picture_menus(&self, ui: &mut Ui, w: &Watch, act: &mut Option<Do>) {
+        let Some(v) = &w.picture else { return };
+        let ticked = |on: bool, name: &str| if on { format!("{name}  {}", icon::CHECK) } else { name.to_owned() };
+        let (chosen, qualities) = (self.lib.video_quality, v.qualities());
+        if !qualities.is_empty() {
+            // this video may have less than what you chose on another
+            let on = if chosen == 0 { 0 } else { qualities.iter().copied().find(|q| *q <= chosen).unwrap_or(0) };
+            let now = v.quality().map_or("Auto".into(), |q| format!("{q}p"));
+            let button = icon_btn(ui, icon::GEAR_SIX, None, 36.0).on_hover_text(format!("Quality  {now}"));
+            egui::Popup::menu(&button).show(|ui| {
+                for q in std::iter::once(0).chain(qualities.iter().copied()) {
+                    let name = if q == 0 { "Auto".into() } else { format!("{q}p") };
+                    if ui.button(ticked(q == on, &name)).clicked() {
+                        *act = Some(Do::Quality(q));
+                    }
+                }
+            });
+        }
+        if !v.captions().is_empty() {
+            let on = self.captions_of(w);
+            let button = icon_btn(ui, icon::CLOSED_CAPTIONING, on.map(|_| self.aura.accent), 36.0).on_hover_text("Subtitles");
+            egui::Popup::menu(&button).show(|ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    if ui.button(ticked(on.is_none(), "Off")).clicked() {
+                        *act = Some(Do::Subtitles(String::new()));
+                    }
+                    for c in v.captions() {
+                        if ui.button(ticked(on == Some(c), &c.name)).clicked() {
+                            *act = Some(Do::Subtitles(c.key()));
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn captions_of<'a>(&self, w: &'a Watch) -> Option<&'a Caption> {
+        let lang = &self.lib.video_subtitles;
+        w.picture.as_ref().filter(|_| !lang.is_empty()).and_then(|v| subtitles::pick(v.captions(), lang))
+    }
+
+    /// The words of this moment at the foot of the picture, `up` over the controls.
+    fn subtitles(&mut self, ui: &Ui, w: &mut Watch, area: Rect, up: f32) {
+        let Some((key, url)) = self.captions_of(w).map(|c| (c.key(), c.url.clone())) else { return };
+        if w.subtitles.as_ref().is_none_or(|(k, _)| *k != key) {
+            w.subtitles = Some((key.clone(), vec![]));
+            let id = w.clip.id.clone();
+            self.spawn("subtitles", move || Msg::Subtitles(id, key, subtitles::load(&url)));
+        }
+        let cues = w.subtitles.as_ref().map(|(_, c)| subtitles::at(c, w.position())).unwrap_or_default();
+        let font = FontId::new((area.height() * 0.042).clamp(14.0, 36.0), semibold());
+        let mut foot = area.bottom() - (area.height() * 0.05).max(12.0) - up;
+        for line in cues.iter().rev().flat_map(|c| c.text.lines().rev()) {
+            let wide = area.width() * 0.8;
+            let words = if rtl::has(line) { rtl::arranged(ui.painter(), line, &font, wide, 3) } else { line.to_owned() };
+            let mut job = egui::text::LayoutJob::single_section(words, egui::TextFormat::simple(font.clone(), TEXT));
+            (job.wrap.max_width, job.halign) = (wide, Align::Center);
+            let g = ui.painter().layout_job(job);
+            let r = Rect::from_center_size(pos2(area.center().x, foot - g.size().y / 2.0), g.size() + vec2(16.0, 4.0));
+            ui.painter().rect_filled(r, 4, black(185));
+            ui.painter().galley(pos2(area.center().x, r.top() + 2.0), g, TEXT);
+            foot = r.top() + 2.0;
+        }
+    }
+
+    pub(crate) fn subtitles_ready(&mut self, id: &str, key: &str, cues: Option<Vec<Cue>>) {
+        self.busy.remove("subtitles");
+        let Some(w) = self.tube.watch.as_mut().filter(|w| w.clip.id == id) else { return };
+        match (w.subtitles.as_mut().filter(|s| s.0 == key), cues) {
+            (Some(s), Some(cues)) => s.1 = cues,
+            (Some(_), None) => self.toast("Couldn't load the subtitles"),
+            _ => {}
         }
     }
 
@@ -1224,6 +1241,8 @@ impl App {
             return false;
         }
         let height = match area.height() * ui.ctx().pixels_per_point() {
+            // the small one in the corner stays small
+            h if self.lib.video_quality > 0 && h > 300.0 => self.lib.video_quality,
             h if h <= 540.0 => 480,
             h if h <= 800.0 => 720,
             _ => 1080,
@@ -1290,7 +1309,7 @@ impl App {
             ui.horizontal(|ui| {
                 let time = |s| egui::Label::new(RichText::new(fmt_time(s)).size(12.0).color(MUTED));
                 ui.add_sized([40.0, 16.0], time(at));
-                if let Some(to) = seek_bar(ui, ui.available_width() - 48.0, at, length) {
+                if let Some(to) = seek_bar(ui, ui.available_width() - 48.0, at, length, &[]) {
                     act = Some(Do::Seek(to));
                 }
                 ui.add_sized([40.0, 16.0], time(length));
@@ -1323,8 +1342,8 @@ mod tests {
     }
 
     #[test]
-    fn details_leave_out_what_is_missing() {
-        assert_eq!(dotted(&["1M views", "", "3 years ago"]), "1M views  ·  3 years ago");
-        assert_eq!(dotted(&["", ""]), "");
+    fn a_video_goes_on_where_it_stopped_unless_it_was_nearly_over() {
+        let at = |stopped| resume_at(&Clip { length: 600.0, stopped, ..Default::default() });
+        assert_eq!((at(300.0), at(3.0), at(590.0), at(600.0)), (300.0, 0.0, 0.0, 0.0));
     }
 }
