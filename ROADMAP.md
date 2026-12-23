@@ -104,8 +104,15 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - **Keep playing.** Similar songs follow when the queue ends, and any song can start a run of songs like it.
 - **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out, checked the same way.
 
+## Built, in the next version
+
+- **A YouTube side.** Beside the music, not in it: a home feed, search, channels and subscriptions with
+  import, comments to read, likes, Watch later, history with where you stopped, subtitles, quality and
+  chapters, on desktop and Android, synced between them.
+
 ## Next
 
+- **Live streams** on the YouTube side.
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
 - **Albums and artists views** for local libraries, now that tags are read.
 

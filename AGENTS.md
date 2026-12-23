@@ -7,7 +7,8 @@ with more context.
 ## The project
 
 Sonavelt is a native music player for Linux and Windows, in Rust: YouTube (through `yt-dlp`), internet radio
-(radio-browser.info) and local files, with synced lyrics (LRCLIB). The UI is immediate-mode
+(radio-browser.info) and local files, with synced lyrics (LRCLIB). Beside the music it has a YouTube side for watching
+videos, with pages, history and a player of its own. The UI is immediate-mode
 [egui](https://github.com/emilk/egui) 0.36 on eframe with the OpenGL (`glow`) backend. Audio is
 decoded by an `ffmpeg` child process and played through `cpal`.
 
@@ -43,6 +44,15 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/relay.rs` | Nostr for sync: the key, sealing docs (gzip, NIP-44 to our own key, hashed `d` tags, kind 30078), and fetching and publishing on the relays over websockets |
 | `src/art.rs` | Artwork workers, disk cache, textures, 4×4 color grid, eviction |
 | `src/viz.rs` | Aura and blurred-cover backgrounds, palettes, the playing equalizer, fallback covers |
+| `src/tube.rs` | The YouTube side: which side is showing (`Side`), a video's page and player, its place and its sound (an `Engine` of its own, so the queue is never touched) |
+| `src/youtube.rs` | YouTube's own website, asked signed out: search, a video's page, channels, comments, the Home topics |
+| `src/clips.rs` | The YouTube side's lists: cards, Home, search, Subscriptions, channel pages, History, Watch later and Liked videos |
+| `src/channels.rs` | New videos of the channels you subscribed to (`~/.cache/sonavelt/new-videos.json`), and importing a list of channels |
+| `src/comments.rs` | The comments under a video, to read |
+| `src/subtitles.rs` | A video's subtitles: reading them, and which belong to a moment |
+| `src/video.rs` | The picture of a video: a second ffmpeg decodes it, and the sound is the clock |
+| `src/awake.rs` | Keeps the screen on while a video plays |
+| `src/rtl.rs` | Arabic and Hebrew in reading order, which egui doesn't do |
 | `src/theme.rs` | Colors and font families. All UI colors come from here |
 | `src/logo.rs` | The logo, drawn from distance fields at any size |
 | `src/picker.rs` | The desktop's open-file dialog (XDG portal on Linux, the common dialog on Windows), for the profile picture |
@@ -76,6 +86,9 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 **YouTube**
 - Streaming uses the `visionos` client (`FAST_CLIENT`), which skips a 5-second ad wait. If you
   change yt-dlp arguments, re-run `cargo test -- --ignored stream` and check the time it prints.
+- Asked too often, YouTube refuses for a while ("confirm you're not a bot"). Ask less, share answers (`player_answer`),
+  fall back to yt-dlp, and say it plainly. Don't disguise the app or change its session to get around it.
+- Videos are never mixed into the music: no video in Home, the queue or the picks, and no song in the feed.
 - yt-dlp always runs with its working directory set to the cache folder; interrupted downloads
   leave fragment files behind otherwise.
 - Only complete downloads become cache files (`*.part` is renamed on success).
@@ -122,6 +135,8 @@ The look is deliberate. Keep it.
   Settings), and the queue panel, in one flat window; Now playing takes the whole window: the sidebar and queue are a darker tint
   with a hairline edge, the player is a full-width strip. No floating boxes around regions.
   Collection pages open with `cover_header`; song lists have no column header.
+- The YouTube side has a plain background, without the cover's colors; red (`VIDEO_RED`) only for the time bar and the mark on
+  the switch, `LINK_BLUE` for links and new videos. The button beside the wordmark shows the side you're on.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
 - Copy is plain and short: sentence case, no exclamation marks, no trailing period on labels,
   buttons and headings. Say what happens ("Pausing in 30 min"), not how great it is.

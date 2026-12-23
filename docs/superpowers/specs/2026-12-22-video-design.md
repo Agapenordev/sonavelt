@@ -31,7 +31,7 @@ Not included for now: live streams, Shorts as a feed, live chat, mobile Linux.
   side's state and pages. A video has a sound engine of its own, so the music's queue and place are never touched.
   `src/video.rs` draws the picture: a second ffmpeg decodes it, and the sound is the clock.
 - **Phone**: the same split. The picture and sound play in a player of their own.
-- Up to 1080p on PC, 720p on the phone, never more than the size it's shown at, and only while it's on screen.
+- Without a choice, never more than the size it's shown at. You can choose up to 1440p.
 
 ## Approaches
 - ffmpeg and our own drawing (picked): nothing new to ship.
