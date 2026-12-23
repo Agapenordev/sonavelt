@@ -3867,8 +3867,13 @@ impl App {
                     moved = Some((*from, i));
                 }
                 let x = Rect::from_center_size(resp.rect.right_center() - vec2(20.0, 0.0), Vec2::splat(28.0));
-                if resp.hovered() {
+                let focused = resp.has_focus();
+                if resp.hovered() || focused {
                     ui.painter().text(x.center(), egui::Align2::CENTER_CENTER, icon::X, FontId::proportional(15.0), TEXT2);
+                }
+                // the keyboard removes the focused row; the X only shows the same thing to the mouse
+                if focused && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                    remove = Some(i);
                 }
                 if resp.clicked() {
                     if resp.interact_pointer_pos().is_some_and(|p| x.contains(p)) { remove = Some(i) } else { play = Some(i) }
@@ -4940,13 +4945,16 @@ fn tab_row(ui: &mut Ui, tabs: &[(&str, Option<usize>)], selected: usize) -> Opti
         let w = g.size().x + num.as_ref().map_or(0.0, |n| n.size().x + 6.0);
         let r = Rect::from_min_size(pos2(x, row.top()), vec2(w, row.height()));
         let resp = ui.interact(r, ui.id().with(("tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let on = ui.ctx().animate_bool_with_time(resp.id, selected == i || resp.hovered(), 0.15);
+        let on = ui.ctx().animate_bool_with_time(resp.id, selected == i || resp.hovered() || resp.has_focus(), 0.15);
         let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected == i, 0.2);
         let p = ui.painter();
         let y = r.center().y - 2.0;
         p.galley(pos2(r.left(), y - g.size().y / 2.0), g.clone(), lerp(lerp(MUTED, TEXT2, 0.5), TEXT, on));
         if let Some(num) = num {
             p.galley(pos2(r.left() + g.size().x + 6.0, y - num.size().y / 2.0 + 1.0), num, MUTED);
+        }
+        if resp.has_focus() {
+            p.rect_stroke(r, 6, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
         }
         if sel > 0.01 {
             let half = r.width() / 2.0 * sel;
@@ -4962,10 +4970,13 @@ fn tab_row(ui: &mut Ui, tabs: &[(&str, Option<usize>)], selected: usize) -> Opti
 
 fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: bool, dot: Option<Color32>, accent: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
     p.rect_filled(r, 8, white((13.0 * hov + 18.0 * sel) as u8));
+    if resp.has_focus() {
+        p.rect_stroke(r, 8, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
+    }
     let col = lerp(TEXT2, TEXT, sel.max(hov));
     let ic_col = lerp(col, accent, sel);
     p.text(r.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, ic, FontId::proportional(18.0), ic_col);
@@ -4983,9 +4994,12 @@ fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: 
 /// A compact song row for the queue panel; `current` paints it as playing, in that color.
 fn queue_row(ui: &mut Ui, cache: &mut ArtCache, t: &Track, current: Option<Color32>) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click_and_drag());
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let p = ui.painter();
     p.rect_filled(r, 8, white((12.0 * hov) as u8));
+    if resp.has_focus() {
+        p.rect_stroke(r, 8, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
+    }
     let art = Rect::from_min_size(r.min + vec2(6.0, 6.0), Vec2::splat(40.0));
     art_img(p, cache, t, art, 6);
     let (title, artist) = shown(t);
@@ -5387,10 +5401,11 @@ fn install_desktop_entry() {
 
 /// A path quoted for a desktop entry's Exec line: unquoted, a space in the folder name breaks the
 /// launcher. The spec escapes `"` `$` `` ` `` and `\` inside quotes, and the file format doubles backslashes.
+/// A `%` starts a field code on the Exec line, so it is written `%%`.
 #[cfg(target_os = "linux")]
 fn desktop_exec(path: &str) -> String {
     let inner: String = path.chars().flat_map(|c| if matches!(c, '"' | '$' | '`' | '\\') { vec!['\\', c] } else { vec![c] }).collect();
-    format!("\"{}\"", inner.replace('\\', "\\\\"))
+    format!("\"{}\"", inner.replace('\\', "\\\\").replace('%', "%%"))
 }
 
 /// A solid play triangle, or pause bars, centered by eye in a round button of radius `r`: the icon
@@ -5996,7 +6011,7 @@ impl App {
                 Some(t) if t.is_radio() && self.radio_now.is_none() => (String::new(), now.title.clone()),
                 _ => (now.artist.clone(), now.title.clone()),
             };
-            d.update((self.lib.settings.discord && now.status == "Playing").then(|| discord::Song {
+            d.update(discord::shown(self.lib.settings.discord, self.private, now.status == "Playing").then(|| discord::Song {
                 title,
                 artist,
                 album: now.album.clone(),
@@ -7226,8 +7241,11 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         let p = ui.painter();
         if sel > 0.0 {
             p.rect_filled(cell, 6, TEXT.gamma_multiply(sel));
-        } else if resp.hovered() {
+        } else if resp.hovered() || resp.has_focus() {
             p.rect_filled(cell, 6, white(14));
+        }
+        if resp.has_focus() {
+            p.rect_stroke(cell, 6, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
         }
         p.text(cell.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), lerp(TEXT, INK, sel));
         if resp.clicked() {
@@ -7241,11 +7259,14 @@ fn swatch(ui: &mut Ui, label: &str, dot: Color32, selected: bool) -> bool {
     let font = FontId::proportional(14.0);
     let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x + 44.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let p = ui.painter();
     p.rect_filled(r, 8, white((18.0 + 12.0 * h) as u8));
     if selected {
         p.rect_stroke(r, 8, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(r, 8, Stroke::new(2.0, TEXT2), egui::StrokeKind::Inside);
     }
     p.circle_filled(r.left_center() + vec2(18.0, 0.0), 6.0, dot);
     p.text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, label, font, if selected { TEXT } else { TEXT2 });
@@ -7262,6 +7283,9 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
     p.rect_filled(r, 14, lerp(white(40), TEXT, t));
     let knob = pos2(r.left() + 14.0 + t * 20.0, r.center().y);
     p.circle_filled(knob, 10.0, lerp(TEXT, INK, t));
+    if resp.has_focus() {
+        p.rect_stroke(r, 14, Stroke::new(2.0, TEXT2), egui::StrokeKind::Inside);
+    }
 }
 
 #[cfg(test)]
@@ -7406,5 +7430,7 @@ mod tests {
         assert_eq!(super::desktop_exec("/home/u/My Apps/sonavelt"), r#""/home/u/My Apps/sonavelt""#);
         // `$` is escaped for the Exec line, then that backslash doubled for the file format
         assert_eq!(super::desktop_exec("/opt/a$b/sonavelt"), r#""/opt/a\\$b/sonavelt""#);
+        // a literal `%` is `%%`, or the launcher reads `%/` as a field code
+        assert_eq!(super::desktop_exec("/opt/Music 100%/sonavelt"), r#""/opt/Music 100%%/sonavelt""#);
     }
 }
