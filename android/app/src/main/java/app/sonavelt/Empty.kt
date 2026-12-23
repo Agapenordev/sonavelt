@@ -139,7 +139,7 @@ fun GoButtons(app: AppState, actions: List<Go>) {
                     Go.Search -> { app.ytQuery = ""; app.tab(View.YouTube) }
                     Go.Radio -> app.tab(View.Radio)
                     Go.Import -> app.adding = true
-                    Go.Bring -> app.bringing = true
+                    Go.Bring -> app.openBring()
                     Go.NewList -> app.namingList = ""
                 }
             }

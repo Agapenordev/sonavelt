@@ -147,15 +147,19 @@ object Videos {
     /** New videos on a topic. */
     fun topic(name: String) = found(ask("search", JSONObject().put("query", name).put("params", NEW_VIDEOS)))
 
-    /** The home page: `own` (new ones from your channels) among videos related to the `seeds`, or a little of several
-     *  topics when there are none. YouTube makes no home page for someone signed out. */
-    fun feed(seeds: List<String>, own: List<Clip>): Found {
+    /** The home page: `own` (new ones from your channels) among videos related to the `seeds`, those of channels `close`
+     *  to you first, or a little of several topics when there are none. YouTube makes no home page for someone signed out. */
+    fun feed(seeds: List<String>, own: List<Clip>, close: Map<String, Double>): Found {
         val asks: List<() -> List<Clip>> = if (seeds.isEmpty()) TOPICS.take(5).map { { topic(it).clips } } else seeds.map { { page(it).related } }
         val lists = asks.map { ask -> FutureTask { runCatching(ask) }.also { thread(block = it::run) } }.map { it.get() }
         if (lists.all { it.isFailure }) lists.first().getOrThrow()
-        // it goes on from its own videos: see `Tube.find`
-        return Found(inTurn(listOf(own) + lists.mapNotNull { it.getOrNull() }), "feed")
+        // it goes on from more of yours: see `Tube.find`
+        return Found(blend(own, lists.mapNotNull { it.getOrNull() }, close), "feed")
     }
+
+    /** How many disliked a video, by the estimate of Return YouTube Dislike: YouTube itself no longer says. */
+    fun dislikes(id: String): String? =
+        fetchBytes("https://returnyoutubedislikeapi.com/votes?videoId=$id")?.let { JSONObject(String(it)).optLong("dislikes", -1) }?.takeIf { it >= 0 }?.let(::short)
 
     fun page(id: String) = parsePage(ask("next", JSONObject().put("videoId", id)), id) ?: throw java.io.IOException("This video isn't available")
 
@@ -210,8 +214,19 @@ object Videos {
     private fun listed(answer: JSONObject) = under(answer, "lockupViewModel").mapNotNull(::fromLockup).distinctBy { it.id }
 }
 
-/** The first of each list, then the second of each, and so on; every video once. */
-fun inTurn(lists: List<List<Clip>>): List<Clip> = List(lists.maxOfOrNull { it.size } ?: 0) { i -> lists.mapNotNull { it.getOrNull(i) } }.flatten().distinctBy { it.id }
+/** One list of several: first what YouTube puts high beside your videos, beside more than one of them, or by channels you
+ *  watch, with one of your channels' new videos in every three. Every video once, and no channel twice in nine. */
+fun blend(own: List<Clip>, related: List<List<Clip>>, close: Map<String, Double>): List<Clip> {
+    val score = HashMap<String, Double>()
+    for (l in related) l.forEachIndexed { i, c -> score[c.id] = (score[c.id] ?: (0.15 * (close[c.channelId] ?: 0.0))) + 1.0 / (4 + i) }
+    val news = own.distinctBy { it.id }.toMutableList()
+    val picks = related.flatten().distinctBy { it.id }.filter { c -> news.none { it.id == c.id } }.sortedByDescending { score[it.id] }.toMutableList()
+    val out = mutableListOf<Clip>()
+    fun next(from: MutableList<Clip>) = from.firstOrNull { c -> c.channelId.isEmpty() || out.takeLast(8).none { it.channelId == c.channelId } }?.also { from.remove(it) }
+    while (true) out += (if (out.size % 3 == 0) next(news) ?: next(picks) else next(picks) ?: next(news)) ?: break
+    // all that's left is by the same few: only to fill the page
+    return out + (picks + news).take(maxOf(24 - out.size, 0))
+}
 
 /** The playlist a pasted link leads to, unless it leads to a video in one. */
 fun playlistId(link: String): String? = link.trim().takeIf { it.startsWith("http") }?.substringAfter("youtube.com/playlist?", "")?.split('&', '#')

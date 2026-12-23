@@ -288,13 +288,9 @@ impl App {
                     unfold(ui, "more-lists", &mut drawer.lists, lists.len() - FEW);
                 }
 
-                let mut import = false;
-                heading(ui, "Channels", false, |ui| {
-                    import = icon_btn(ui, icon::DOWNLOAD_SIMPLE, None, 30.0).on_hover_text("Import from YouTube").clicked();
-                });
+                heading(ui, "Channels", false, |_| {});
                 let mut all = self.by_news();
-                import |= all.is_empty() && step(ui, icon::DOWNLOAD_SIMPLE, "Import subscriptions");
-                if import {
+                if all.is_empty() && step(ui, icon::DOWNLOAD_SIMPLE, "Import subscriptions") {
                     act = Some(Do::Import);
                 }
                 let total = all.len();

@@ -78,6 +78,12 @@ class SonaveltApp : Application() {
         state = AppState(this)
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // out of sight: music goes on without the pictures
+        if (level >= TRIM_MEMORY_UI_HIDDEN) ArtCache.free()
+    }
+
     companion object {
         lateinit var state: AppState
     }

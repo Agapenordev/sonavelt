@@ -98,7 +98,7 @@ val VIDEO_TABS = listOf(View.Videos, View.Subscriptions, View.You)
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
-enum class Category { Profile, Appearance, Music, General }
+enum class Category { Profile, Appearance, Music, YouTube, General }
 
 /** How sync is going, for Settings. */
 data class SyncStatus(
@@ -303,6 +303,7 @@ class AppState(val ctx: Context) {
     var lineOpen by mutableStateOf(false)
     /** Import from YouTube is open, with what was found in the chosen file or what was wrong with it. */
     var bringing by mutableStateOf(false)
+    var bringOnly: String? = null; private set
     var brought by mutableStateOf<Brought?>(null); private set
     var bringProblem by mutableStateOf<String?>(null); private set
     var level by mutableFloatStateOf(0f)
@@ -786,6 +787,9 @@ class AppState(val ctx: Context) {
     fun stayAwake() {
         ctx.getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "sonavelt:next").apply { setReferenceCounted(false) }.acquire(20_000)
     }
+
+    /** `only` one of what a file can hold, or all of it. */
+    fun openBring(only: String? = null) { bringOnly = only; bringing = true }
 
     fun closeBring() { bringing = false; brought = null; bringProblem = null }
 

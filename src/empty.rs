@@ -146,7 +146,7 @@ impl App {
             }
             Some(Go::Radio) => self.set_view(View::Radio),
             Some(Go::Import) => self.import_modal = Some((String::new(), true)),
-            Some(Go::Bring) => self.open_import(),
+            Some(Go::Bring) => self.open_import(None),
             Some(Go::NewList) => self.name_list(None),
             None => {}
         }

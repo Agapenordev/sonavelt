@@ -46,6 +46,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.lazy.itemsIndexed
+import kotlinx.coroutines.launch
 
 /** A video's picture: whole, where a song's cover loses its bars. */
 fun still(c: Clip) = Track(c.title, c.channel, "v:${c.id}")
@@ -142,12 +144,12 @@ fun SubscriptionsPage(app: AppState) = Page { width ->
     if (tube.fresh.isEmpty() && tube.newsWaiting) ghostCards(width) else clipCards(app, tube.fresh, width)
 }
 
-/** Your channels as a list, to go through or bring in from elsewhere. */
+/** Your channels as a list. */
 @Composable
 fun ChannelsPage(app: AppState) = Page {
     val channels = app.lib.channels.toList()
     item {
-        BackRow(app, "Your channels") { T("Import", 14, TEXT2, modifier = Modifier.tap { app.bringing = true }.padding(8.dp)) }
+        BackRow(app, "Your channels") {}
         if (channels.isEmpty()) EmptyState(app, Ghost.Faces, "No channels yet", "Subscribe to channels, or bring yours from YouTube", listOf(Go.Bring))
     }
     items(channels, key = { it.id }) { ChannelRow(app, it) }
@@ -190,7 +192,6 @@ fun YouPage(app: AppState) = Page {
             if (n > 0) T("$n", 14, MUTED)
             Icon(Ic.CARET_RIGHT, 16, MUTED, Modifier.padding(start = 10.dp))
         }
-        Pill("Import from YouTube", white(22), TEXT, Ic.DOWNLOAD_SIMPLE, Modifier.padding(top = 16.dp).fillMaxWidth()) { app.bringing = true }
     }
 }
 
@@ -274,7 +275,10 @@ private val GAP = 16.dp
 
 private fun LazyListScope.clipCards(app: AppState, clips: List<Clip>, width: Dp) {
     val (cols, w) = cardColumns(width, 280.dp, GAP)
-    items(clips.chunked(cols), key = { it[0].id }) { row ->
+    val rows = clips.chunked(cols)
+    itemsIndexed(rows, key = { _, r -> r[0].id }) { i, row ->
+        // the next ones' pictures, there before you scroll to them
+        LaunchedEffect(row) { for (r in rows.drop(i + 1).take(3)) r.forEach { c -> launch { ArtCache.get(still(c), ArtCache.HI); c.avatar?.let { ArtCache.get(picture(it, c.channelId)) } } } }
         Row(Modifier.padding(bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(GAP)) { row.forEach { ClipCard(app, it, Modifier.width(w)) } }
     }
 }

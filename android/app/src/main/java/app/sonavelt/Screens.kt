@@ -614,6 +614,7 @@ private val CATEGORIES = listOf(
     Triple(Category.Profile, Ic.USER, "Your picture, name and sync"),
     Triple(Category.Appearance, Ic.PALETTE, "Background and colors"),
     Triple(Category.Music, Ic.WAVEFORM, "Sound, skipping and recommendations"),
+    Triple(Category.YouTube, Ic.YOUTUBE_LOGO, "Import what you have there, dislikes"),
     Triple(Category.General, Ic.DEVICE_MOBILE, "Your files, updates and storage"),
 )
 
@@ -711,6 +712,19 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                                 }
                             }
                         }
+                    }
+                }
+                Category.YouTube -> {
+                    Panel("Import from YouTube") {
+                        SettingRow("Everything", "All of what's below, from one file") { Pill("Import", white(26), TEXT) { app.openBring() } }
+                        val lib = app.lib
+                        for ((_, name, n) in parts(lib.channels.size, lib.videoLists.size, lib.watchLater.size, lib.liked.size, lib.watched.size)) {
+                            val what = when (name) { "Subscriptions" -> "channel"; "Playlists" -> "playlist"; else -> "video" }
+                            SettingRow(name, if (n == 0) "None yet" else "${count(n, what)} here") { Pill("Import", white(26), TEXT) { app.openBring(name) } }
+                        }
+                    }
+                    Panel("Watching") {
+                        SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com, which sees the videos you open") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
                     }
                 }
                 Category.General -> {

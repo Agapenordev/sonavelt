@@ -44,6 +44,8 @@ pub(crate) struct Windows {
 struct Import {
     link: String,
     found: Option<Brought>,
+    /// The one thing it was opened for, by its place in `parts`
+    only: Option<usize>,
     /// Which of what was found to take, in the order of `parts`
     skip: [bool; 5],
     problem: Option<String>,
@@ -291,9 +293,6 @@ impl App {
                 if pill(ui, &format!("{}  New playlist", icon::PLUS), white(26), TEXT).clicked() {
                     self.name_list(None);
                 }
-                if pill(ui, &format!("{}  Import", icon::DOWNLOAD_SIMPLE), white(26), TEXT).clicked() {
-                    self.open_import();
-                }
             });
         });
         ui.add_space(20.0);
@@ -328,7 +327,7 @@ impl App {
                     resp.context_menu(|ui| list_menu(ui, l, &mut act));
                 }
             }
-            ui.add_space(24.0);
+            ui.add_space(24.0 + self.under_mini());
         });
         if let Some(id) = open {
             self.set_view(View::VideoList(id));
@@ -386,7 +385,7 @@ impl App {
                 ui.label(RichText::new("No videos in it yet. Choose Save to playlist in a video's menu").size(15.0).color(TEXT2));
             }
             self.rows(ui, view, &clips, &mut act, &mut change);
-            ui.add_space(24.0);
+            ui.add_space(24.0 + self.under_mini());
         });
         let edited = change.is_some();
         match change {
@@ -678,8 +677,44 @@ impl App {
         }
     }
 
-    pub(crate) fn open_import(&mut self) {
-        self.tube.windows.import = Some(Import::default());
+    pub(crate) fn open_import(&mut self, only: Option<usize>) {
+        self.tube.windows.import = Some(Import { only, ..Default::default() });
+    }
+
+    /// Settings > YouTube: what can be brought along, and what's shown of a video.
+    pub(crate) fn video_settings(&mut self, ui: &mut Ui) {
+        group(ui, "Import from YouTube", |ui| {
+            let mut open = None;
+            row(ui, "Everything", "All of what's below, from one file", |ui| {
+                if ui.button("Import").clicked() {
+                    open = Some(None);
+                }
+            });
+            let (lib, have) = (&self.lib, |n: usize, what: &str| if n == 0 { "None yet".to_owned() } else { format!("{} {what} here", grouped(n)) });
+            for (i, (name, n, what)) in [
+                ("Subscriptions", lib.channels.len(), "channels"),
+                ("Playlists", lib.video_lists.len(), "playlists"),
+                ("Watch later", lib.watch_later.len(), "videos"),
+                ("Liked videos", lib.liked.len(), "videos"),
+                ("History", lib.watched.len(), "videos"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                row(ui, name, &have(n, if n == 1 { what.trim_end_matches('s') } else { what }), |ui| {
+                    if ui.push_id(name, |ui| ui.button("Import")).inner.clicked() {
+                        open = Some(Some(i));
+                    }
+                });
+            }
+            if let Some(only) = open {
+                self.open_import(only);
+            }
+        });
+        group(ui, "Watching", |ui| {
+            let words = "An estimate by returnyoutubedislike.com, which sees the videos you open";
+            row(ui, "Show dislikes", words, |ui| toggle(ui, &mut self.lib.settings.dislikes));
+        });
     }
 
     /// Bringing what you have on YouTube: from a file, or a playlist by its link.
@@ -689,6 +724,7 @@ impl App {
         let reading = self.busy.contains("import-file");
         let closed = window(ctx, "import-videos", 460.0, |ui| {
             let head = if im.found.is_some() { "Found in your file" } else { "Import from YouTube" };
+            let what = im.only.map(|i| parts(&Brought::default())[i].1);
             ui.label(RichText::new(head).font(FontId::new(22.0, semibold())).color(TEXT));
             if let Some(b) = &im.found {
                 ui.add_space(12.0);
@@ -697,6 +733,10 @@ impl App {
                     if tick_row(ui, !im.skip[i], ic, label, &grouped(n)) {
                         im.skip[i] = !im.skip[i];
                     }
+                }
+                if let Some(why) = &im.problem {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(why).size(13.0).color(HEART_RED));
                 }
                 ui.add_space(12.0);
                 let note = "What you already have stays. Names and pictures fill in over the next minutes";
@@ -728,8 +768,8 @@ impl App {
             ui.add_space(16.0);
             step(
                 ui,
-                "Everything, from a file",
-                "Subscriptions, playlists, Watch later, likes and history. Google makes the file for you. Choose the zip as it is, no need to unpack it",
+                &format!("{}, from a file", what.unwrap_or("Everything")),
+                "Google makes a file with your subscriptions, playlists, Watch later, likes and history. Choose the zip as it is, no need to unpack it",
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -746,6 +786,11 @@ impl App {
             }
             ui.add_space(10.0);
             ui.label(RichText::new("Files from FreeTube, NewPipe, LibreTube and Invidious work too").size(13.0).color(MUTED));
+            if !matches!(what, None | Some("Playlists")) {
+                ui.add_space(20.0);
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| cancel = pill(ui, "Close", white(26), TEXT).clicked());
+                return;
+            }
             line(ui);
             step(ui, "One playlist, by its link", "It has to be public or unlisted");
             ui.horizontal(|ui| {
@@ -807,7 +852,11 @@ impl App {
         self.busy.remove("import-file");
         let Some(im) = &mut self.tube.windows.import else { return };
         match r {
-            Some(Ok(b)) => (im.found, im.skip, im.problem) = (Some(b), [false; 5], None),
+            Some(Ok(b)) => {
+                im.problem = im.only.map(|i| parts(&b)[i]).filter(|p| p.2 == 0).map(|p| format!("Nothing for {} in this file", p.1));
+                im.skip = std::array::from_fn(|i| im.only.is_some_and(|only| only != i));
+                im.found = Some(b);
+            }
             Some(Err(e)) => im.problem = Some(e),
             None => {}
         }

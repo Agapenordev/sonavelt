@@ -77,6 +77,8 @@ impl Default for Tube {
 struct Watch {
     clip: Clip,
     page: Option<Result<Arc<Page>, String>>,
+    /// How many disliked it, once that's known
+    dislikes: String,
     engine: Option<audio::Engine>,
     picture: Option<video::Video>,
     /// When the picture was last on screen: it only loads while it is.
@@ -203,31 +205,37 @@ fn take_out(clips: &mut Vec<Clip>, id: &str) -> bool {
     clips.len() < before
 }
 
-/// Like with how many did, and dislike beside it. True for the first, false for the second.
-fn thumbs(ui: &mut Ui, likes: &str, liked: bool, disliked: bool) -> Option<bool> {
-    let label = ui.painter().layout_no_wrap(likes.to_owned(), FontId::new(14.0, semibold()), TEXT);
-    let words = if likes.is_empty() { 0.0 } else { label.size().x + 8.0 };
-    let (r, _) = ui.allocate_exact_size(vec2(92.0 + words, 36.0), Sense::hover());
-    let up = Rect::from_min_max(r.min, pos2(r.right() - 46.0, r.bottom()));
+/// Like and dislike, each with how many did where that's known. True for the first, false for the second.
+fn thumbs(ui: &mut Ui, likes: &str, dislikes: &str, liked: bool, disliked: bool) -> Option<bool> {
+    let words = [likes, dislikes].map(|n| ui.painter().layout_no_wrap(n.to_owned(), FontId::new(14.0, semibold()), TEXT));
+    let [l, d] = words.each_ref().map(|g| if g.is_empty() { 0.0 } else { g.size().x + 8.0 });
+    let (r, _) = ui.allocate_exact_size(vec2(92.0 + l + d, 36.0), Sense::hover());
+    let up = Rect::from_min_max(r.min, pos2(r.left() + 46.0 + l, r.bottom()));
     let down = Rect::from_min_max(pos2(up.right(), r.top()), r.max);
     let mut hit = None;
     ui.painter().rect_filled(r, 18, white(26));
-    for (part, ic, on, tip, corners) in [
-        (up, if liked { fill::THUMBS_UP } else { icon::THUMBS_UP }, liked, "Like", CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }),
-        (down, if disliked { fill::THUMBS_DOWN } else { icon::THUMBS_DOWN }, disliked, "Dislike", CornerRadius { nw: 0, sw: 0, ne: 18, se: 18 }),
-    ] {
-        let resp = ui.interact(part, ui.id().with(tip), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let marks = [
+        (up, if liked { fill::THUMBS_UP } else { icon::THUMBS_UP }, liked, "Like", 24.0, CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }),
+        (down, if disliked { fill::THUMBS_DOWN } else { icon::THUMBS_DOWN }, disliked, "Dislike", 22.0, CornerRadius { nw: 0, sw: 0, ne: 18, se: 18 }),
+    ];
+    for ((part, ic, on, name, x, corners), words) in marks.into_iter().zip(words) {
+        let resp = ui.interact(part, ui.id().with(name), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
         ui.painter().rect_filled(part, corners, white((20.0 * h) as u8));
         let font = FontId::new(19.0, if on { filled() } else { FontFamily::Proportional });
-        let x = if tip == "Like" { part.left() + 24.0 } else { part.center().x - 1.0 };
-        ui.painter().text(pos2(x, part.center().y), egui::Align2::CENTER_CENTER, ic, font, TEXT);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, tip));
-        if resp.on_hover_text(if on { "Kept on your devices only. Press again to take it back" } else { tip }).clicked() {
-            hit = Some(tip == "Like");
+        ui.painter().text(pos2(part.left() + x, part.center().y), egui::Align2::CENTER_CENTER, ic, font, TEXT);
+        let estimate = name == "Dislike" && !words.is_empty();
+        ui.painter().galley(pos2(part.left() + x + 16.0, r.center().y - words.size().y / 2.0), words, TEXT);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+        let tip = match (on, estimate) {
+            (true, _) => "Kept on your devices only. Press again to take it back",
+            (_, true) => "Dislike\nThe number is an estimate by Return YouTube Dislike",
+            _ => name,
+        };
+        if resp.on_hover_text(tip).clicked() {
+            hit = Some(name == "Like");
         }
     }
-    ui.painter().galley(pos2(up.left() + 40.0, r.center().y - label.size().y / 2.0), label, TEXT);
     ui.painter().vline(up.right(), r.shrink2(vec2(0.0, 9.0)).y_range(), Stroke::new(1.0, white(40)));
     hit
 }
@@ -346,6 +354,11 @@ impl App {
         }
     }
 
+    /// Room at a page's end, to scroll what's there out from under the video in the corner.
+    pub(crate) fn under_mini(&self) -> f32 {
+        if self.tube.lead && self.tube.watch.is_some() { 270.0 } else { 0.0 }
+    }
+
     /// The open video in the corner of every other page, still playing.
     fn mini_player(&mut self, ctx: &egui::Context) {
         if !self.tube.lead || matches!(self.view, View::Watch(_)) {
@@ -461,6 +474,7 @@ impl App {
         self.tube.watch = Some(Watch {
             clip,
             page: None,
+            dislikes: String::new(),
             engine,
             picture: None,
             seen: Instant::now(),
@@ -472,6 +486,10 @@ impl App {
             kept: Instant::now(),
             subtitles: None,
         });
+        if self.lib.settings.dislikes {
+            let id = id.clone();
+            self.spawn("dislikes", move || Msg::Dislikes(id.clone(), youtube::dislikes(&id)));
+        }
         self.spawn("video-page", move || Msg::VideoPage(id.clone(), youtube::page(&id)));
     }
 
@@ -611,7 +629,8 @@ impl App {
             self.tube.awake = Some(awake::Awake::hold());
         }
         if playing {
-            self.ctx.request_repaint();
+            // the picture asks for its own frames: this is for the times beside it
+            self.ctx.request_repaint_after(Duration::from_millis(250));
         }
         if playing && w.kept.elapsed() > Duration::from_secs(15) || w.ended && !was_over {
             self.keep_place();
@@ -724,7 +743,7 @@ impl App {
             Do::NameList(id) => self.name_list(id),
             Do::DeleteList(id) => self.delete_list(&id),
             Do::KeepLinked(id) => self.keep_linked(&id),
-            Do::Import => self.open_import(),
+            Do::Import => self.open_import(Some(0)),
             Do::Hide(c) => self.hide_video(c, false),
             Do::HideChannel(c) => self.hide_video(c, true),
             Do::Warm(c) => self.warm_up([&track(&c)]),
@@ -785,6 +804,13 @@ impl App {
             }
         }
         w.page = Some(r.map(Arc::new));
+    }
+
+    pub(crate) fn dislikes_found(&mut self, id: &str, n: Option<String>) {
+        self.busy.remove("dislikes");
+        if let Some(w) = self.tube.watch.as_mut().filter(|w| w.clip.id == id) {
+            w.dislikes = n.unwrap_or_default();
+        }
     }
 
     pub(crate) fn focus_video_search(&mut self, ctx: &egui::Context) {
@@ -963,7 +989,8 @@ impl App {
             }
             let liked = self.lib.liked.iter().any(|c| c.id == clip.id);
             let disliked = self.lib.disliked.contains(&clip.id);
-            match thumbs(ui, page.map_or("", |p| &p.likes), liked, disliked) {
+            let dislikes = self.tube.watch.as_ref().map_or("", |w| &w.dislikes);
+            match thumbs(ui, page.map_or("", |p| &p.likes), dislikes, liked, disliked) {
                 Some(true) => *act = Some(Do::Like(clip.clone())),
                 Some(false) => *act = Some(Do::Dislike(clip.clone())),
                 None => {}
@@ -1206,7 +1233,11 @@ impl App {
     /// Draw the picture as large as fits. False when there's none yet.
     fn paint_video(&mut self, ui: &Ui, w: &mut Watch, area: Rect, radius: u8) -> bool {
         w.seen = Instant::now();
-        let at = w.position();
+        // scrolled past: the frame it's on stays, and it catches up when it's back
+        if !ui.is_rect_visible(area) {
+            return true;
+        }
+        let at = w.engine.as_ref().map_or(0.0, |e| e.clock());
         // the sound gets the network first
         if w.picture.is_none() && !w.engine.as_ref().is_some_and(|e| e.elapsed_audio() > 0.2 || e.paused()) {
             return false;
@@ -1223,6 +1254,11 @@ impl App {
             self.toast("Couldn't load the picture");
         }
         v.show(ui.ctx(), at, height);
+        if w.engine.as_ref().is_some_and(|e| e.active() && !e.paused()) && !w.ended {
+            // a little early, to be there when the frame is
+            let wait = v.wait(at) / self.tube.speed - 0.006;
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(wait.clamp(0.0, 0.25)));
+        }
         let Some(tex) = &v.tex else { return false };
         let size = tex.size_vec2();
         let r = Rect::from_center_size(area.center(), size * (area.width() / size.x).min(area.height() / size.y));

@@ -3,6 +3,7 @@
 
 use crate::sources;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// A video in a list.
@@ -203,8 +204,9 @@ pub fn topic(name: &str) -> Result<Found, String> {
 }
 
 /// Videos for the home page: `own` (new ones from your channels) among those related to the `seeds`, or a little of
-/// several topics when there are none. YouTube makes no home page for someone signed out.
-pub fn feed(seeds: &[String], own: Vec<Clip>) -> Result<Found, String> {
+/// several topics when there are none. YouTube makes no home page for someone signed out. `close` says how much of a
+/// channel you watch, up to 1.
+pub fn feed(seeds: &[String], own: Vec<Clip>, close: &HashMap<String, f64>) -> Result<Found, String> {
     let ask: Vec<_> = if seeds.is_empty() {
         TOPICS.iter().take(5).map(|t| std::thread::spawn(|| topic(t).map(|f| f.clips))).collect()
     } else {
@@ -214,15 +216,39 @@ pub fn feed(seeds: &[String], own: Vec<Clip>) -> Result<Found, String> {
     if let Some(Err(e)) = lists.first().filter(|_| lists.iter().all(Result::is_err)) {
         return Err(e.clone());
     }
-    lists.insert(0, Ok(own));
-    // it goes on from its own videos: see `App::find_videos`
-    Ok(Found { clips: in_turn(lists.into_iter().flatten().collect()), more: Some("feed".into()), ..Default::default() })
+    // it goes on from more of what you watched: see `App::find_videos`
+    let related = lists.drain(..).flatten().collect();
+    Ok(Found { clips: blend(own, related, close), more: Some("feed".into()), ..Default::default() })
 }
 
-/// The first of each list, then the second of each, and so on; every video once.
-fn in_turn(lists: Vec<Vec<Clip>>) -> Vec<Clip> {
-    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-    unique((0..longest).flat_map(|i| lists.iter().filter_map(move |l| l.get(i).cloned())))
+/// One list of several: first what YouTube puts high beside your videos, beside more than one of them, or by channels you
+/// watch, with one of your channels' new videos in every three. Every video once, and no channel twice in nine.
+fn blend(own: Vec<Clip>, related: Vec<Vec<Clip>>, close: &HashMap<String, f64>) -> Vec<Clip> {
+    let mut score: HashMap<String, f64> = HashMap::new();
+    for (i, c) in related.iter().flat_map(|l| l.iter().enumerate()) {
+        *score.entry(c.id.clone()).or_insert_with(|| 0.15 * close.get(&c.channel_id).unwrap_or(&0.0)) += 1.0 / (4.0 + i as f64);
+    }
+    let own = unique(own.into_iter());
+    let mut picks = unique(related.into_iter().flatten().filter(|c| !own.iter().any(|o| o.id == c.id)));
+    picks.sort_by(|a, b| score[&b.id].total_cmp(&score[&a.id]));
+    let (mut own, mut out) = (own, Vec::<Clip>::new());
+    loop {
+        let apart = |c: &Clip| c.channel_id.is_empty() || out.iter().rev().take(8).all(|o| o.channel_id != c.channel_id);
+        let order = if out.len().is_multiple_of(3) { [&mut own, &mut picks] } else { [&mut picks, &mut own] };
+        let Some(c) = order.into_iter().find_map(|l| l.iter().position(apart).map(|i| l.remove(i))) else { break };
+        out.push(c);
+    }
+    // all that's left is by the same few: only to fill the page
+    let short = 24usize.saturating_sub(out.len());
+    out.extend(picks.into_iter().chain(own).take(short));
+    out
+}
+
+/// How many disliked a video, by the estimate of Return YouTube Dislike: YouTube itself no longer says.
+pub fn dislikes(id: &str) -> Option<String> {
+    let url = format!("https://returnyoutubedislikeapi.com/votes?videoId={id}");
+    let answer: Value = ureq::get(&url).timeout(std::time::Duration::from_secs(10)).call().ok()?.into_json().ok()?;
+    answer["dislikes"].as_u64().map(short)
 }
 
 pub fn page(id: &str) -> Result<Page, String> {
@@ -437,7 +463,7 @@ fn parse_comments(answer: &Value, id: &str) -> Comments {
     let header = under(answer, "commentsHeaderRenderer").into_iter().next().unwrap_or(&Value::Null);
     let count: String = words(&header["countText"]).chars().take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | 'K' | 'M')).collect();
     let orders = under(header, "subMenuItems").into_iter().filter_map(Value::as_array).flatten();
-    let bodies: std::collections::HashMap<&str, &Value> =
+    let bodies: HashMap<&str, &Value> =
         under(answer, "commentEntityPayload").into_iter().filter_map(|c| Some((c["properties"]["commentId"].as_str()?, c))).collect();
     let hearts: Vec<&str> = under(answer, "engagementToolbarStateEntityPayload")
         .into_iter()
@@ -847,13 +873,19 @@ mod tests {
     }
 
     #[test]
-    fn a_feed_takes_from_each_list_in_turn() {
-        let list = |ids: &[&str]| ids.iter().map(|id| Clip { id: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
-        let ids: Vec<String> = in_turn(vec![list(&["a", "b", "c"]), list(&["d"]), list(&["b", "e"])]).into_iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["a", "d", "b", "e", "c"]);
+    fn a_feed_mixes_your_channels_with_what_is_near_your_videos() {
+        let clip = |id: &str, of: &str| Clip { id: id.into(), channel_id: of.into(), ..Default::default() };
+        let ids = |v: Vec<Clip>| v.into_iter().map(|c| c.id).collect::<Vec<_>>().join(" ");
+        let near = || vec![vec![clip("a", "A"), clip("b", "B"), clip("c", "C")], vec![clip("d", "D"), clip("b", "B")]];
+        // b is beside two of your videos, and new ones come first and fourth
+        assert_eq!(ids(blend(vec![clip("n", "N"), clip("m", "M")], near(), &HashMap::new())), "n b a m d c");
+        // c's channel is one you watch a lot
+        assert_eq!(ids(blend(vec![], near(), &HashMap::from([("C".into(), 1.0)]))), "b c a d");
+        let same = (0..40).map(|i| clip(&i.to_string(), "A")).collect();
+        let mixed = blend(vec![], vec![same, vec![clip("x", "X")]], &HashMap::new());
+        assert!(mixed.len() == 24 && mixed[..2].iter().any(|c| c.id == "x"), "one channel doesn't fill the start");
     }
 
-    // Network: cargo test -- --ignored youtube_live --nocapture
     #[test]
     #[ignore]
     fn youtube_live() {
@@ -886,6 +918,8 @@ mod tests {
         assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         assert_eq!(search("practical engineering").unwrap().channels[0].id, "UCMOqf8ab-42UUQIdVoKwjlQ");
         assert!(topic("Science").unwrap().clips.len() >= 10);
-        assert!(feed(&[], vec![]).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()], vec![]).unwrap().clips.len() >= 10);
+        assert!(
+            feed(&[], vec![], &HashMap::new()).unwrap().clips.len() >= 30 && feed(&["9_QsCLYs2mY".into()], vec![], &HashMap::new()).unwrap().clips.len() >= 10
+        );
     }
 }

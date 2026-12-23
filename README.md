@@ -69,7 +69,7 @@ Sonavelt adds itself to your app launcher on first run. Keep the binary where yo
 
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
-- **Watch YouTube too.** The button beside the name switches from music to a YouTube side of its own: a home feed, channels and subscriptions, playlists of your own that play through, history that goes on where you stopped, Watch later, likes, comments to read, subtitles, chapters and up to 1440p. No Google account, and your music stays as you left it.
+- **Watch YouTube too.** The button beside the name switches from music to a YouTube side of its own: a home feed made from your subscriptions, history and likes, channels, playlists of your own that play through, history that goes on where you stopped, Watch later, likes and dislikes with their counts, comments to read, subtitles, chapters and up to 1440p. No Google account, and your music stays as you left it.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
 - **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
 - **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
@@ -95,7 +95,7 @@ Some matches may be different versions or missing.
 
 ### Bring what you have on YouTube
 
-On the YouTube side, choose **Import** (on desktop beside **Channels** or on the Playlists page, on Android under **You**).
+On the YouTube side, open **Settings > YouTube** and import everything at once, or only your subscriptions, playlists, Watch later, liked videos or history.
 Google makes the file for you at [Takeout](https://takeout.google.com/settings/takeout/custom/youtube); choose the zip as
 it is. Sonavelt shows what it found, and you pick what to take: subscriptions, playlists, Watch later, liked videos and
 history (the newest 1,000 videos). Exports from FreeTube, NewPipe (its subscriptions), LibreTube and Invidious work too, and
@@ -160,7 +160,7 @@ for SDK requirements, Gradle commands and signing.
 
 - **Desktop playback** — [FFmpeg](https://ffmpeg.org/), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://deno.com/) and [cpal](https://github.com/RustAudio/cpal)
 - **Android playback** — Media3 and [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)
-- **Music data** — [Radio Browser](https://www.radio-browser.info/) for stations, [LRCLIB](https://lrclib.net/) for lyrics, [Deezer](https://www.deezer.com/) for artist and release information, and [SponsorBlock](https://sponsor.ajay.app/) for segment markers
+- **Music data** — [Radio Browser](https://www.radio-browser.info/) for stations, [LRCLIB](https://lrclib.net/) for lyrics, [Deezer](https://www.deezer.com/) for artist and release information, [SponsorBlock](https://sponsor.ajay.app/) for segment markers, and [Return YouTube Dislike](https://returnyoutubedislike.com/) for dislike counts
 - **Type and icons** — [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), [Instrument Serif](https://github.com/Instrument/instrument-serif) and [DM Mono](https://github.com/googlefonts/dm-mono) under the SIL Open Font License, with [Phosphor](https://phosphoricons.com/) icons under MIT
 
 </details>

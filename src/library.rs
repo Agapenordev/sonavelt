@@ -405,6 +405,8 @@ pub struct Settings {
     pub suggest_every: f32,
     /// When the queue ends, go on with similar songs.
     pub keep_playing: bool,
+    /// How many disliked a video, from Return YouTube Dislike.
+    pub dislikes: bool,
 }
 
 impl Settings {
@@ -457,6 +459,7 @@ impl Default for Settings {
             shortcuts: Shortcuts::default(),
             suggest_every: 15.0,
             keep_playing: true,
+            dislikes: true,
         }
     }
 }

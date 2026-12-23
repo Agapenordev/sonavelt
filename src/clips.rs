@@ -22,6 +22,8 @@ pub(crate) struct Shelf {
     pub(crate) home: List,
     /// Videos the feed already went on from
     from: HashSet<String>,
+    /// When the feed was made. None once there's more to make it from: it's made again when you next come to it.
+    pub(crate) fed: Option<Instant>,
     pages: HashMap<String, Result<Arc<ChannelPage>, String>>,
     /// The order a channel's videos are in, by its place among `ChannelPage::orders`
     order: HashMap<String, usize>,
@@ -45,6 +47,7 @@ impl Default for Shelf {
             lists: HashMap::new(),
             home: List::Feed,
             from: HashSet::new(),
+            fed: None,
             pages: HashMap::new(),
             order: HashMap::new(),
             news: News::load(),
@@ -108,7 +111,8 @@ pub(crate) fn block(p: &egui::Painter, pos: egui::Pos2, s: &str, font: FontId, c
 /// A video's still with its length in the corner, and how far you got.
 fn still(p: &egui::Painter, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect, radius: u8) {
     art_img(p, art, &frame(c), r, radius);
-    let seen = lib.watched.iter().find(|w| w.id == c.id && w.length > 0.0).map(|w| (w.stopped / w.length).clamp(0.0, 1.0) as f32);
+    // the history's own page draws while its list is out of the library
+    let seen = lib.watched.iter().find(|w| w.id == c.id).or(Some(c)).filter(|w| w.length > 0.0).map(|w| (w.stopped / w.length).clamp(0.0, 1.0) as f32);
     let mut corner = r.max - vec2(6.0, 6.0);
     if let Some(done) = seen.filter(|d| *d > 0.0) {
         let line = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 9.0), pos2(r.right() - 8.0, r.bottom() - 6.0));
@@ -280,11 +284,19 @@ fn grid(
         for row in clips.chunks(cols) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, size.y), Sense::hover());
             if !ui.is_rect_visible(r) {
+                // the next screen's pictures are ready when you get there
+                if (0.0..ui.clip_rect().height()).contains(&(r.top() - ui.clip_rect().bottom())) {
+                    for c in row {
+                        art.soon(&frame(c));
+                        picture(&c.channel_id, &c.avatar).inspect(|who| art.soon(who));
+                    }
+                }
                 continue;
             }
             for (i, c) in row.iter().enumerate() {
                 let resp = clip_card(ui, art, lib, c, Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 0.0), size), act);
-                if resp.hovered() && act.is_none() && ui.input(|i| i.pointer.time_since_last_movement()) > 0.15 {
+                // resting on it, not passing under the pointer while the page scrolls
+                if resp.hovered() && act.is_none() && ui.input(|i| i.pointer.time_since_last_movement().min(i.time_since_last_scroll())) > 0.3 {
                     *act = Some(Do::Warm(c.clone()));
                 }
                 if resp.clicked() {
@@ -303,6 +315,47 @@ fn grid(
 
 pub(crate) fn title(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).font(FontId::new(24.0, semibold())).color(TEXT));
+}
+
+/// How much of each channel you watch, up to 1; one you subscribed to starts higher.
+fn closeness(lib: &Library) -> HashMap<String, f64> {
+    let mut close: HashMap<String, f64> = HashMap::new();
+    let watched = lib.watched.iter().take(300).chain(&lib.liked).map(|c| (&c.channel_id, 0.15));
+    for (id, much) in watched.chain(lib.channels.iter().map(|c| (&c.id, 0.4))).filter(|(id, _)| !id.is_empty()) {
+        let of = close.entry(id.clone()).or_default();
+        *of = (*of + much).min(1.0);
+    }
+    close
+}
+
+/// The videos to look around for the feed, those in `from` left out: the one you watched last, others from lately and from
+/// long ago, one you liked and new ones of your channels, a different few each time.
+fn seeds(lib: &Library, new: &[Clip], from: &HashSet<String>, seed: u64) -> Vec<String> {
+    let (lately, before) = lib.watched.split_at(lib.watched.len().min(15));
+    // what's kept to watch later is what you're after too
+    let kept: Vec<Clip> = lib.liked.iter().chain(&lib.watch_later).take(100).cloned().collect();
+    let mut lists = [lately, before, &kept, new].map(|l| {
+        let mut ids: Vec<&String> = l.iter().map(|c| &c.id).filter(|id| !from.contains(*id) && !lib.disliked.contains(id)).collect();
+        let last = lately.first().map(|c| &c.id).filter(|last| ids.first() == Some(last));
+        shuffle(&mut ids, seed);
+        // it goes first, and what's taken comes off the end
+        ids.retain(|id| Some(*id) != last);
+        ids.extend(last);
+        ids
+    });
+    let mut out: Vec<String> = vec![];
+    while out.len() < 5 {
+        let before = out.len();
+        for i in [0, 0, 1, 2, 3] {
+            if let Some(id) = lists[i].pop().filter(|id| out.len() < 5 && !out.contains(id)) {
+                out.push(id.clone());
+            }
+        }
+        if out.len() == before && lists.iter().all(Vec::is_empty) {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether a video may be offered to you.
@@ -324,29 +377,32 @@ impl App {
         let shelf = &mut self.tube.shelf;
         let mut seeds: Vec<String> = vec![];
         let mut own = vec![];
+        let mut close = HashMap::new();
         if *list == List::Feed {
-            if more {
-                // on from what's there: some of its own videos, each once
-                let there = &shelf.lists[list].found.clips;
-                seeds = there.iter().filter(|c| !shelf.from.contains(&c.id)).step_by(4).take(5).map(|c| c.id.clone()).collect();
-            } else {
+            if !more {
                 shelf.from.clear();
-                // a different few each time, so asking again brings something else
-                let mut lately: Vec<String> = self.lib.watched.iter().take(20).chain(self.lib.liked.iter().take(10)).map(|c| c.id.clone()).collect();
-                lately.retain(|id| !self.lib.disliked.contains(id));
-                shuffle(&mut lately, seed());
-                lately.sort_by_key(|id| self.lib.watched.first().is_none_or(|c| c.id != *id));
-                let mut once = HashSet::new();
-                seeds = lately.into_iter().filter(|id| once.insert(id.clone())).take(5).collect();
-                own = shelf.new.iter().filter(|c| !self.lib.watched.iter().any(|w| w.id == c.id)).take(12).cloned().collect();
+                // before your channels were asked for their videos, it's only good for now
+                shelf.fed = shelf.news.complete(&self.lib.channels).then(Instant::now);
             }
+            // the first page is made before `news_tick` got to them
+            if shelf.new.is_empty() {
+                shelf.new = shelf.news.list(&self.lib.channels);
+            }
+            let there = &shelf.lists[list].found.clips;
+            seeds = self::seeds(&self.lib, &shelf.new, &shelf.from, seed());
+            if more && seeds.is_empty() {
+                // all of yours were used: on from some of its own
+                seeds = there.iter().filter(|c| !shelf.from.contains(&c.id)).step_by(4).take(5).map(|c| c.id.clone()).collect();
+            }
+            let known: HashSet<&String> = there.iter().chain(&self.lib.watched).map(|c| &c.id).collect();
+            own = shelf.new.iter().filter(|c| wanted(&self.lib, c) && !known.contains(&c.id)).take(12).cloned().collect();
+            close = closeness(&self.lib);
             shelf.from.extend(seeds.iter().cloned());
         }
         let (list, page) = (list.clone(), if let List::Channel(id, _) = list { shelf.pages.get(id).and_then(|p| p.as_ref().ok()).cloned() } else { None });
         self.spawn("videos", move || {
             let r = match (&list, next.filter(|_| more)) {
-                (List::Feed, Some(_)) => youtube::feed(&seeds, vec![]),
-                (List::Feed, None) => youtube::feed(&seeds, own),
+                (List::Feed, _) => youtube::feed(&seeds, own, &close),
                 (List::Channel(..), Some(next)) => page.ok_or_else(String::new).and_then(|p| youtube::channel_more(&next, &p.channel)),
                 (List::Channel(id, n), None) => match page {
                     Some(p) if *n > 0 => p.orders.get(*n).ok_or_else(String::new).and_then(|o| youtube::channel_more(&o.1, &p.channel)),
@@ -454,6 +510,20 @@ impl App {
         shelf.news.add(found, unix_now());
         shelf.news.save();
         shelf.new = shelf.news.list(&self.lib.channels);
+        // made without them; a feed that has them stays while you look through it
+        if shelf.fed.is_none() {
+            self.feed_again();
+        }
+    }
+
+    /// Make the feed anew when what it's made from has changed a lot, or it's from a while ago. Only on the way to it or
+    /// at its start: not while you look through it.
+    pub(crate) fn feed_again(&mut self) {
+        let shelf = &self.tube.shelf;
+        let old = shelf.fed.is_none_or(|at| at.elapsed() > Duration::from_secs(1800));
+        if old && self.view == View::Videos && shelf.home == List::Feed && shelf.news.complete(&self.lib.channels) {
+            self.fresh_feed();
+        }
     }
 
     // ---------- what you keep ----------
@@ -472,7 +542,7 @@ impl App {
     pub(crate) fn channels_changed(&mut self) {
         self.lib.save();
         self.tube.shelf.new = self.tube.shelf.news.list(&self.lib.channels);
-        self.tube.shelf.ask_at = Instant::now();
+        (self.tube.shelf.ask_at, self.tube.shelf.fed) = (Instant::now(), None);
     }
 
     pub(crate) fn hide_video(&mut self, c: Clip, whole_channel: bool) {
@@ -589,12 +659,6 @@ impl App {
                 ui.add_space(4.0);
                 ui.spinner();
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(12.0);
-                if pill(ui, &format!("{}  Import", icon::DOWNLOAD_SIMPLE), white(26), TEXT).clicked() {
-                    self.open_import();
-                }
-            });
         });
         ui.add_space(12.0);
         let shelf = &self.tube.shelf;
@@ -642,7 +706,11 @@ fn channel_head(ui: &mut Ui, art: &mut ArtCache, lib: &Library, page: &ChannelPa
         ui.add_space(20.0);
     }
     let (r, _) = ui.allocate_exact_size(vec2(w, 104.0), Sense::hover());
-    face(ui.painter(), art, &c.id, &c.name, &c.avatar, Rect::from_min_size(r.min, Vec2::splat(104.0)));
+    let round = Rect::from_min_size(r.min, Vec2::splat(104.0));
+    match picture(&c.id, &c.avatar).and_then(|who| art.get_hi(&who)) {
+        Some(a) => draw_art(ui.painter(), a, round, 52),
+        None => face(ui.painter(), art, &c.id, &c.name, &c.avatar, round),
+    }
     let (x, w) = (r.left() + 128.0, w - 128.0 - 150.0);
     let p = ui.painter();
     text(p, pos2(x, r.top() + 4.0), &c.name, 28.0, TEXT, w, semibold());
@@ -660,6 +728,21 @@ mod tests {
     fn details_leave_out_what_is_missing() {
         assert_eq!(dotted(&["1M views", "", "3 years ago"]), "1M views  ·  3 years ago");
         assert_eq!(dotted(&["", ""]), "");
+    }
+
+    #[test]
+    fn the_feed_starts_from_your_history_likes_and_channels() {
+        let clip = |id: String| Clip { id, ..Default::default() };
+        let mut lib = Library { watched: (0..40).map(|i| clip(format!("w{i}"))).collect(), liked: vec![clip("l".into())], ..Default::default() };
+        let new = [clip("n".into())];
+        let first = seeds(&lib, &new, &HashSet::new(), 7);
+        assert!(first.len() == 5 && first[0] == "w0" && first.contains(&"l".into()) && first.contains(&"n".into()), "{first:?}");
+        let next = seeds(&lib, &new, &first.iter().cloned().collect(), 7);
+        assert!(next.len() == 5 && next.iter().all(|id| !first.contains(id)), "{next:?}");
+        // with nothing watched yet your channels do
+        (lib.watched, lib.liked) = (vec![], vec![]);
+        assert_eq!(seeds(&lib, &new, &HashSet::new(), 7), ["n"]);
+        assert!(seeds(&lib, &[], &HashSet::new(), 7).is_empty());
     }
 
     #[test]

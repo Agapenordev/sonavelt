@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Frames kept ready. They're big (8 MB at 1080p), and ffmpeg holds a few more itself.
-const AHEAD: usize = 5;
+const AHEAD: usize = 3;
 /// Seconds the sound may get ahead before it's a jump, not a slow start to catch up from.
 const JUMP: f64 = 10.0;
 /// Decoders started for one video before giving up on its picture.
@@ -84,6 +84,11 @@ impl Decoder {
         frames.drain(..due).next_back().map(|(_, f)| f)
     }
 
+    /// When the next frame is due.
+    fn next(&self) -> Option<f64> {
+        self.shared.frames.lock().unwrap().front().map(|f| f.0)
+    }
+
     /// It ended without a single frame.
     fn refused(&self) -> bool {
         self.shared.broken.load(Relaxed) && f64::from_bits(self.shared.decoded.load(Relaxed)) <= self.from
@@ -111,6 +116,9 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     if *PIECES {
         cmd.args(["-request_size", "4000000"]);
     }
+    // left to itself it takes every core, and a third more memory and work for speed that isn't needed: this decodes
+    // 1440p at 60 frames a second four times over
+    cmd.args(["-threads", "3", "-filter_threads", "1"]);
     // raw frames carry no times: a steady rate makes frame n belong to second n / fps
     let filter = format!("fps={}:start_time=0,scale={}:{}:out_color_matrix=bt709:out_range=tv", f.fps, f.width, f.height);
     cmd.args(["-ss", &format!("{from:.3}"), "-i", &f.url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
@@ -219,6 +227,14 @@ impl Video {
         }
     }
 
+    /// Seconds from `at` until there's something new to show.
+    pub fn wait(&self, at: f64) -> f64 {
+        match self.now.next() {
+            Some(next) if self.next.is_none() => next - at,
+            _ => 0.0,
+        }
+    }
+
     /// Bring the picture to where the sound is.
     pub fn show(&mut self, ctx: &Context, at: f64, height: u32) {
         if self.now.jumped(at) {
@@ -245,6 +261,8 @@ impl Video {
         }
         if let Some(f) = frame {
             match &mut self.tex {
+                // into the texture there is, rather than a new one for every frame
+                Some(t) if t.size() == f.size => t.set_partial([0, 0], f, TextureOptions::LINEAR),
                 Some(t) => t.set(f, TextureOptions::LINEAR),
                 None => self.tex = Some(ctx.load_texture("video", f, TextureOptions::LINEAR)),
             }

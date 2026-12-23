@@ -72,6 +72,7 @@ const NEEDED_TOOLS: [(&str, &str); 3] =
     [("ffmpeg", "Decodes every song and station"), ("yt-dlp", "Finds and streams YouTube songs"), ("deno", "Lets yt-dlp open YouTube's player")];
 
 fn main() -> eframe::Result {
+    give_memory_back();
     library::migrate_from_rustwave();
     #[cfg(target_os = "linux")]
     install_desktop_entry();
@@ -108,6 +109,24 @@ fn main() -> eframe::Result {
         a.save_position();
     }
     Ok(())
+}
+
+/// glibc keeps what a thread frees for that thread, and large blocks after a few of them: a dozen picture loaders and a
+/// video held on to over 100 MB. This way pictures and frames go back to the system once they're done with.
+fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(what: i32, value: i32) -> i32;
+        }
+        // SAFETY: called before any other thread is started, with values the manual allows
+        unsafe {
+            mallopt(M_ARENA_MAX, 2);
+            mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+        }
+    }
 }
 
 /// The eframe app for one window's lifetime; the `App` outlives it so playback survives closing.
@@ -196,6 +215,7 @@ enum Msg {
     /// Videos for a list, and whether they go after the ones already shown.
     Videos(tube::List, bool, Result<youtube::Found, String>),
     VideoPage(String, Result<youtube::Page, String>),
+    Dislikes(String, Option<String>),
     Channel(String, Result<youtube::ChannelPage, String>),
     /// New videos by channel, and channels with their name and picture.
     News(Vec<(String, Vec<youtube::Clip>)>),
@@ -261,14 +281,16 @@ enum Category {
     Profile,
     Appearance,
     Music,
+    YouTube,
     General,
     Shortcuts,
 }
 
-const CATEGORIES: [(Category, &str, &str); 5] = [
+const CATEGORIES: [(Category, &str, &str); 6] = [
     (Category::Profile, icon::USER, "Profile and sync"),
     (Category::Appearance, icon::PALETTE, "Appearance"),
     (Category::Music, icon::WAVEFORM, "Music"),
+    (Category::YouTube, icon::YOUTUBE_LOGO, "YouTube"),
     (Category::General, icon::SLIDERS_HORIZONTAL, "General"),
     (Category::Shortcuts, icon::KEYBOARD, "Shortcuts"),
 ];
@@ -1286,6 +1308,7 @@ impl App {
                 }
             }
             View::VideoSearch(q) => self.tube.query = q,
+            View::Videos => self.feed_again(),
             View::Songs => self.songs = self.new_songs(),
             View::Album(name) => {
                 self.songs = self.album_songs(&name);
@@ -2056,6 +2079,7 @@ impl App {
                 }
                 Msg::Videos(q, more, r) => self.videos_found(q, more, r),
                 Msg::VideoPage(id, r) => self.video_page_ready(&id, r),
+                Msg::Dislikes(id, n) => self.dislikes_found(&id, n),
                 Msg::Channel(id, r) => self.channel_found(id, r),
                 Msg::News(found) => self.news_found(found),
                 Msg::Channels(found) => self.named_channels(found),
@@ -2156,8 +2180,10 @@ impl App {
         self.tray_tick();
         self.poll_radio_now();
         self.mpris_tick();
-        // the aura drifts continuously; when idle it only needs a few frames a second
-        if playing || self.buffering {
+        // the aura drifts continuously; when idle it only needs a few frames a second, and the YouTube side has none
+        if self.tube.side == tube::Side::YouTube && self.view != View::Settings {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if playing || self.buffering {
             ctx.request_repaint();
         } else {
             let ms = if self.lib.settings.motion { 66 } else { 500 };
@@ -5628,7 +5654,7 @@ fn style(ctx: &egui::Context) {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
     }
     for (name, bytes, index) in theme::system_fonts() {
-        fonts.font_data.insert(name.clone(), egui::FontData { index: *index, ..egui::FontData::from_owned(bytes.clone()) }.into());
+        fonts.font_data.insert(name.clone(), egui::FontData { index: *index, ..egui::FontData::from_static(bytes) }.into());
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.clone());
     }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -5642,7 +5668,11 @@ fn style(ctx: &egui::Context) {
     fonts.families.get_mut(&semibold()).unwrap().insert(1, "phosphor".into());
     ctx.set_fonts(fonts);
 
-    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.options_mut(|o| {
+        o.theme_preference = egui::ThemePreference::Dark;
+        // a notch of the wheel moves about as far as in a browser
+        o.input_options.line_scroll_speed = 80.0;
+    });
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = MENU;
@@ -6562,6 +6592,7 @@ impl App {
                                     }
                                 });
                             }
+                            Category::YouTube => self.video_settings(ui),
                             Category::General => {
                                 group(ui, "Files", |ui| {
                                     let mut rescan = false;
@@ -6815,7 +6846,7 @@ impl App {
                                 ui.add_space(12.0);
                             }),
                         }
-                        ui.add_space(16.0);
+                        ui.add_space(16.0 + self.under_mini());
                     });
                 });
             });

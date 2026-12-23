@@ -34,6 +34,8 @@ pub(crate) struct Talk {
     replies: HashMap<String, Replies>,
     /// Long ones that were opened to read in full
     whole: HashSet<String>,
+    /// How tall each was when last drawn, with its replies: those out of sight only take their room
+    tall: HashMap<String, f32>,
 }
 
 impl Talk {
@@ -151,6 +153,12 @@ impl App {
         // while another order is on its way
         ui.set_opacity(if talk.loading && talk.all.more.is_none() && !talk.all.list.is_empty() { 0.5 } else { 1.0 });
         for c in &talk.all.list {
+            let (top, seen) = (ui.cursor().top(), ui.clip_rect().y_range());
+            let tall = talk.tall.get(&c.id).copied().unwrap_or(80.0);
+            if top > seen.max + 100.0 || top + tall < seen.min - 100.0 {
+                ui.add_space(tall);
+                continue;
+            }
             comment(ui, &mut self.art, c, 40.0, talk.whole.contains(&c.id), &mut pick, act);
             if let Some((label, _)) = &c.replies {
                 let of = talk.replies.get(&c.id);
@@ -181,6 +189,7 @@ impl App {
                 }
             }
             ui.add_space(10.0);
+            talk.tall.insert(c.id.clone(), ui.cursor().top() - top);
         }
         if talk.all.more.is_some() {
             let more = ui.vertical_centered(|ui| ui.spinner()).inner;

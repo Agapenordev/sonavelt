@@ -15,8 +15,11 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -44,7 +47,9 @@ object ArtCache {
         override fun sizeOf(key: String, value: Art) = value.img.width * value.img.height * 4
     }
     private val failed = ConcurrentHashMap.newKeySet<String>()
-    private val loading = ConcurrentHashMap<String, CompletableDeferred<Art?>>()
+    private val loading = ConcurrentHashMap<String, Deferred<Art?>>()
+    // a picture scrolled past is still finished: the way back shows it
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // network-bound, so more than the cores: one slow logo server can't stall the grid
     private val pool = Semaphore(12)
     /** Where each station's logo was found, by track key: the media notification shows pictures by address. */
@@ -68,15 +73,18 @@ object ArtCache {
         val k = key(t, size)
         mem.get(k)?.let { return it }
         if (k in failed) return null
-        val mine = CompletableDeferred<Art?>()
-        val running = loading.putIfAbsent(k, mine)
-        if (running != null) return running.await()
-        val art = runCatching { pool.withPermit { withContext(Dispatchers.IO) { load(k, t, size) } } }.getOrNull()
-        if (art != null) mem.put(k, art) else failed += k
-        loading.remove(k)
-        mine.complete(art)
-        return art
+        return loading.computeIfAbsent(k) {
+            scope.async {
+                val art = runCatching { pool.withPermit { load(k, t, size) } }.getOrNull()
+                if (art != null) mem.put(k, art) else failed += k
+                loading.remove(k)
+                art
+            }
+        }.await()
     }
+
+    /** Let go of the pictures in memory; they're on disk. */
+    fun free() = mem.evictAll()
 
     /** Fill the disk cache with these tracks' artwork without keeping them in memory: pages opened later find them ready. */
     suspend fun warmDisk(tracks: List<Track>) = withContext(Dispatchers.IO) {
@@ -130,8 +138,10 @@ object ArtCache {
         val tiny = Bitmap.createScaledBitmap(bmp, 12, 12, true)
         val four = Bitmap.createScaledBitmap(bmp, 4, 4, true)
         val grid = List(16) { Color(four.getPixel(it % 4, it / 4)).copy(alpha = 1f) }
+        // on the graphics side alone: half the memory, and nothing to copy there while you scroll
+        val shown = runCatching { bmp.copy(Bitmap.Config.HARDWARE, false) }.getOrNull() ?: bmp
         // a fitted logo fills its tile; a picture that small otherwise is a favicon, drawn centered
-        return Art(bmp.asImageBitmap(), !logo && maxOf(bmp.width, bmp.height) < 120, tiny.asImageBitmap(), grid, accentOf(grid))
+        return Art(shown.asImageBitmap(), !logo && maxOf(bmp.width, bmp.height) < 120, tiny.asImageBitmap(), grid, accentOf(grid))
     }
 
     /** Image bytes, and whether they are the real artwork (worth caching) rather than a stand-in. */

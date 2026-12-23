@@ -7,12 +7,14 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Mono samples kept of what was just played, for the spectrum view.
 pub const SCOPE: usize = 2048;
+
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Default)]
 struct Shared {
@@ -21,6 +23,8 @@ struct Shared {
     paused: AtomicBool,
     volume: AtomicU32,
     frames_played: AtomicU64,
+    /// When the last block was handed to the device, in microseconds since `EPOCH`, and its frames.
+    block: (AtomicU64, AtomicU32),
     reader_done: AtomicBool,
     cancelled: AtomicBool,
     duration_ms: AtomicU64,
@@ -247,6 +251,13 @@ impl Engine {
     pub fn position(&self) -> f64 {
         self.offset + self.elapsed_audio() * self.speed
     }
+    /// `position` between two blocks too: it moves a block at a time, which a picture following it would show.
+    pub fn clock(&self) -> f64 {
+        let (at, frames) = (self.shared.block.0.load(Relaxed), self.shared.block.1.load(Relaxed));
+        // the block being played counts as played already
+        let left = frames as f64 / self.rate as f64 - (EPOCH.elapsed().as_micros() as u64).saturating_sub(at) as f64 / 1e6;
+        self.position() - left.max(0.0) * self.speed
+    }
     pub fn duration(&self) -> Option<f64> {
         let ms = self.shared.duration_ms.load(Relaxed);
         (ms > 0).then(|| ms as f64 / 1000.0)
@@ -312,6 +323,8 @@ fn build<T: SizedSample + FromSample<f32>>(
                     let i = if mono { 0 } else { c };
                     l.store((sq[i] / n).sqrt().to_bits(), Relaxed);
                 }
+                sh.block.0.store(EPOCH.elapsed().as_micros() as u64, Relaxed);
+                sh.block.1.store(frames as u32, Relaxed);
                 sh.frames_played.fetch_add(frames, Relaxed);
             },
             |e| eprintln!("audio stream error: {e}"),

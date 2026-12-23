@@ -105,6 +105,8 @@ import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 
 /** YouTube sends a file asked for in one go hardly faster than it plays, and a part of it at full speed: this asks
  *  for one part after another. */
@@ -157,6 +159,26 @@ class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val pr
 /** Whether a video may be offered to you. */
 fun wanted(lib: Library, c: Clip) = c.id !in lib.feedback.hiddenVideos && c.channelId !in lib.feedback.hiddenChannels && c.id !in lib.disliked
 
+/** How much of each channel you watch, up to 1; one you subscribed to starts higher. */
+fun closeness(lib: Library): Map<String, Double> {
+    val close = HashMap<String, Double>()
+    fun add(id: String, much: Double) { if (id.isNotEmpty()) close[id] = minOf((close[id] ?: 0.0) + much, 1.0) }
+    (lib.watched.take(300) + lib.liked).forEach { add(it.channelId, 0.15) }
+    lib.channels.forEach { add(it.id, 0.4) }
+    return close
+}
+
+/** The videos to look around for the feed, those in `from` left out: the one you watched last, others from lately and from
+ *  long ago, one you liked or kept for later and new ones of your channels, a different few each time. */
+fun seeds(lib: Library, new: List<Clip>, from: Set<String>): List<String> {
+    val last = lib.watched.firstOrNull()?.id
+    val lists = listOf(lib.watched.take(15), lib.watched.drop(15), (lib.liked + lib.watchLater).take(100), new)
+        .map { l -> l.map { it.id }.filter { it !in from && it !in lib.disliked }.shuffled().sortedBy { it != last }.toMutableList() }
+    val out = LinkedHashSet<String>()
+    while (out.size < 5 && lists.any { it.isNotEmpty() }) for (i in listOf(0, 0, 1, 2, 3)) if (out.size < 5) lists[i].removeFirstOrNull()?.let(out::add)
+    return out.toList()
+}
+
 /** Where to go on with a video, in seconds: from the start when you had hardly begun or were nearly through. */
 fun resumeAt(c: Clip) = if (c.stopped < 10 || c.stopped > c.length * 0.97 || c.stopped > c.length - 15) 0.0 else c.stopped
 
@@ -173,8 +195,8 @@ class Tube(private val app: AppState) {
     val lists = mutableStateMapOf<Listing, Held>()
     private val asked = mutableStateMapOf<Listing, Unit>()
     fun asking(list: Listing) = list in asked
-    /** The video you had watched last when the feed was made. */
-    private var feedFrom: String? = null
+    /** When the feed was made, in milliseconds of uptime; 0 to make it anew when it's next opened. */
+    private var fedAt = 0L
 
     fun search(q: String) {
         val text = q.trim()
@@ -199,28 +221,31 @@ class Tube(private val app: AppState) {
         if (further && next == null || list in asked) return
         asked[list] = Unit
         if (held?.problem != null) lists.remove(list)
-        val lib = app.lib
-        val watched = lib.watched.map { it.id }
-        var seeds = emptyList<String>()
-        var own = emptyList<Clip>()
-        if (list == Listing.Feed) {
-            // on from what's there: some of its own videos, each once
-            if (further) seeds = held!!.clips.map { it.id }.filter { it !in from }.filterIndexed { i, _ -> i % 4 == 0 }.take(5)
-            else {
-                from.clear()
-                feedFrom = watched.firstOrNull()
-                // a different few each time, so asking again brings something else
-                seeds = (watched.take(20) + lib.liked.take(10).map { it.id }).distinct().filter { it !in lib.disliked }.shuffled().sortedBy { it != feedFrom }.take(5)
-                own = fresh.filter { it.id !in watched }.take(12)
-            }
-            from += seeds
-        }
         val page = (list as? Listing.Of)?.let { pages[it.channel] }
         app.main.launch {
+            var seeds = emptyList<String>()
+            var own = emptyList<Clip>()
+            var close = emptyMap<String, Double>()
+            if (list == Listing.Feed) {
+                val news = news()
+                val lib = app.lib
+                val there = if (further) held!!.clips else emptyList()
+                if (!further) {
+                    from.clear()
+                    // before your channels were asked for their videos, it's only good for now
+                    fedAt = if (news.complete(lib.channels)) SystemClock.elapsedRealtime() else 0
+                }
+                // when all of yours were used, on from some of its own
+                seeds = seeds(lib, fresh, from).ifEmpty { there.map { it.id }.filter { it !in from }.filterIndexed { i, _ -> i % 4 == 0 }.take(5) }
+                val known = (there + lib.watched).mapTo(HashSet()) { it.id }
+                own = fresh.filter { it.id !in known && wanted(lib, it) }.take(12)
+                close = closeness(lib)
+                from += seeds
+            }
             var got: ChannelPage? = null
             val r = app.io {
                 when (list) {
-                    Listing.Feed -> Videos.feed(seeds, own)
+                    Listing.Feed -> Videos.feed(seeds, own, close)
                     is Listing.Of -> when {
                         page != null && further -> Videos.channelMore(next!!, page.channel)
                         page != null && list.order > 0 -> Videos.channelMore(page.orders[list.order].second, page.channel)
@@ -249,8 +274,8 @@ class Tube(private val app: AppState) {
         for ((list, h) in lists.toMap()) if (list is Listing.Feed || list is Listing.Topic) lists[list] = Held(h.clips.filter { wanted(app.lib, it) }, h.more, h.problem, h.channels, h.scroll)
     }
 
-    /** Home was opened: its first feed, or picks that go with what you watched since the last ones. */
-    fun freshFeed() { if (lists[Listing.Feed]?.clips.isNullOrEmpty() || app.lib.watched.firstOrNull()?.id != feedFrom) find(Listing.Feed) }
+    /** Home was opened: its first feed, or another when what it's made from changed a lot or it's from a while ago. */
+    fun freshFeed() { if (lists[Listing.Feed]?.clips.isNullOrEmpty() || fedAt == 0L || SystemClock.elapsedRealtime() - fedAt > 1_800_000) find(Listing.Feed) }
 
     /** Back to the top of the feed, and a new one. */
     fun refresh() {
@@ -306,9 +331,12 @@ class Tube(private val app: AppState) {
     /** Some of your channels weren't asked yet, or are being asked. */
     val newsWaiting: Boolean get() { newsRev; return "news" in app.busy || news?.complete(app.lib.channels) != true }
 
+    /** What's known of the new videos, read once. */
+    private suspend fun news(): News = news ?: app.io { News.load(newsFile) }.getOrThrow().let { read -> news ?: read.also { news = it; shownNews() } }
+
     private fun shownNews() { fresh = news?.list(app.lib.channels).orEmpty(); newsRev++ }
 
-    fun channelsChanged() { askAt = 0; shownNews() }
+    fun channelsChanged() { askAt = 0; fedAt = 0; shownNews() }
 
     /** Ask your channels for new videos when it's time, and for the names and pictures an imported list came without. */
     private fun newsTick() {
@@ -316,14 +344,15 @@ class Tube(private val app: AppState) {
         if (now < askAt || "news" in app.busy) return
         askAt = now + 300_000
         app.task("news") {
-            val news = news ?: app.io { News.load(newsFile) }.getOrThrow().also { news = it }
-            shownNews()
+            val news = news()
             val due = news.due(app.lib.channels, unixNow())
             if (due.isEmpty()) return@task
             news.add(app.io { askNews(news, due) }.getOrDefault(emptyList()), unixNow())
             val text = news.json()
             app.io { newsFile.writeText(text) }
             shownNews()
+            // the feed on screen was made without them
+            if (fedAt == 0L && app.view == View.Videos && lists[Listing.Feed]?.scroll?.firstVisibleItemIndex == 0) freshFeed()
         }
         val bare = app.lib.channels.filter { it.avatar == null && named.add(it.id) }
         if (bare.isNotEmpty()) app.task("channel-names") { named(app.io { channelDetails(bare) }.getOrDefault(emptyList())) }
@@ -429,13 +458,14 @@ class Tube(private val app: AppState) {
         // the old one is told off before the new one is in its place, or it would leave its place there
         p.stop()
         p.clearMediaItems()
-        clip = c; page = null
+        clip = c; page = null; dislikes = ""
         shown = false; ended = false; again = 0
         aspect = 16 / 9f
         talk = Talk()
         p.playWhenReady = true
         app.lead(video = true)
         load((app.lib.watched.firstOrNull { it.id == c.id }?.let(::resumeAt) ?: 0.0).times(1000).toLong())
+        if (app.lib.settings.dislikes) app.main.launch { app.io { Videos.dislikes(c.id) }.getOrNull()?.let { if (clip?.id == c.id) dislikes = it } }
         app.task("video-page") {
             val r = app.io { Videos.page(c.id) }.getOrNull()
             if (clip?.id != c.id) return@task
@@ -445,6 +475,9 @@ class Tube(private val app: AppState) {
             if (r != null) app.watchedVideo(clip!!.let { if (it.views.isEmpty()) it.copy(views = brief(r.views)) else it })
         }
     }
+
+    /** How many disliked the open video, as far as known. */
+    var dislikes by mutableStateOf(""); private set
 
     private fun build() = ExoPlayer.Builder(app.ctx)
         .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(50_000, 50_000, 500, 1_500).build())
@@ -639,8 +672,8 @@ private fun LazyListScope.about(app: AppState, clip: Clip, talking: Boolean, tal
             }
             SubscribeBtn(app, channel)
         }
-        Row(Modifier.padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Thumbs(page?.likes.orEmpty(), lib.liked.any { it.id == clip.id }, clip.id in lib.disliked, { app.like(clip) }, { app.dislike(clip) })
+        Row(Modifier.bleed(20.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Thumbs(page?.likes.orEmpty(), tube.dislikes, lib.liked.any { it.id == clip.id }, clip.id in lib.disliked, { app.like(clip) }, { app.dislike(clip) })
             val saved = lib.watchLater.any { it.id == clip.id } || lib.videoLists.any { l -> l.clips.any { it.id == clip.id } }
             Act(if (saved) Ic.CHECK else Ic.PLUS, if (saved) "Saved" else "Save") { app.savingClip = clip }
             val ctx = LocalContext.current
@@ -670,15 +703,18 @@ private fun Act(glyph: String, label: String, onClick: () -> Unit) {
     }
 }
 
-/** Like with how many did, and dislike beside it. */
+/** Like and dislike, each with how many did. */
 @Composable
-private fun Thumbs(likes: String, liked: Boolean, disliked: Boolean, like: () -> Unit, dislike: () -> Unit) = Row(Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(white(22)), verticalAlignment = Alignment.CenterVertically) {
+private fun Thumbs(likes: String, dislikes: String, liked: Boolean, disliked: Boolean, like: () -> Unit, dislike: () -> Unit) = Row(Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(white(22)), verticalAlignment = Alignment.CenterVertically) {
     Row(Modifier.fillMaxHeight().tap(onClick = like).semantics { contentDescription = "Like" }.padding(start = 14.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (liked) FillIcon(Ic.THUMBS_UP, 17, TEXT) else Icon(Ic.THUMBS_UP, 17, TEXT)
         if (likes.isNotEmpty()) T(likes, 14, TEXT, SemiBold)
     }
     Box(Modifier.size(1.dp, 20.dp).background(white(40)))
-    Box(Modifier.fillMaxHeight().tap(onClick = dislike).semantics { contentDescription = "Dislike" }.padding(start = 12.dp, end = 14.dp), contentAlignment = Alignment.Center) { if (disliked) FillIcon(Ic.THUMBS_DOWN, 17, TEXT) else Icon(Ic.THUMBS_DOWN, 17, TEXT) }
+    Row(Modifier.fillMaxHeight().tap(onClick = dislike).semantics { contentDescription = "Dislike" }.padding(start = 12.dp, end = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (disliked) FillIcon(Ic.THUMBS_DOWN, 17, TEXT) else Icon(Ic.THUMBS_DOWN, 17, TEXT)
+        if (dislikes.isNotEmpty()) T(dislikes, 14, TEXT, SemiBold)
+    }
 }
 
 /** The description with links that work; a time in it jumps there. */

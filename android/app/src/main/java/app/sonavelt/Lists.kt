@@ -79,7 +79,6 @@ fun VideoListsPage(app: AppState) = Page { width ->
     val lists = app.lib.videoLists.toList()
     item {
         BackRow(app, "Playlists") {
-            IconBtn(Ic.DOWNLOAD_SIMPLE, TEXT, 44.dp, 20) { app.bringing = true }
             IconBtn(Ic.PLUS, TEXT, 44.dp, 20) { app.namingList = "" }
         }
         if (lists.isEmpty()) EmptyState(app, Ghost.Covers(Ic.QUEUE), "Your playlists", "Put videos together to watch one after another, or bring your playlists from YouTube", listOf(Go.NewList, Go.Bring))
@@ -340,8 +339,8 @@ fun BringSheet(app: AppState) {
     Sheet({ app.closeBring() }) {
         if (found != null) return@Sheet Found(app, found)
         T("Import from YouTube", 22, TEXT, SemiBold)
-        T("Everything, from a file", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 14.dp))
-        T("Subscriptions, playlists, Watch later, likes and history. Google makes the file for you. Choose the zip as it is, no need to unpack it", 13, TEXT2, lines = 4, modifier = Modifier.padding(top = 2.dp))
+        T("${app.bringOnly ?: "Everything"}, from a file", 15, TEXT, SemiBold, modifier = Modifier.padding(top = 14.dp))
+        T("Google makes a file with your subscriptions, playlists, Watch later, likes and history. Choose the zip as it is, no need to unpack it", 13, TEXT2, lines = 4, modifier = Modifier.padding(top = 2.dp))
         val reading = "bring-file" in app.busy
         Pill(if (reading) "Reading…" else "Choose file", if (reading) white(26) else TEXT, if (reading) TEXT2 else INK, Ic.FILE_TEXT, Modifier.padding(top = 12.dp).fillMaxWidth()) { if (!reading) file.launch(arrayOf("*/*")) }
         Pill("Get it from Google", white(26), TEXT, Ic.LINK, Modifier.padding(top = 8.dp).fillMaxWidth()) {
@@ -349,6 +348,7 @@ fun BringSheet(app: AppState) {
         }
         app.bringProblem?.let { T(it, 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp)) }
         T("Files from FreeTube, NewPipe, LibreTube and Invidious work too", 13, MUTED, lines = 2, modifier = Modifier.padding(top = 10.dp))
+        if (app.bringOnly != null && app.bringOnly != "Playlists") return@Sheet Spacer(Modifier.height(12.dp))
         Box(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(1.dp).background(HAIR))
         T("One playlist, by its link", 15, TEXT, SemiBold)
         T("It has to be public or unlisted", 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
@@ -361,16 +361,21 @@ fun BringSheet(app: AppState) {
     }
 }
 
+/** What you can bring, and how much of each there is. */
+fun parts(channels: Int, lists: Int, later: Int, liked: Int, watched: Int) = listOf(
+    Triple(Ic.MONITOR_PLAY, "Subscriptions", channels), Triple(Ic.QUEUE, "Playlists", lists), Triple(Ic.CLOCK, "Watch later", later),
+    Triple(Ic.THUMBS_UP, "Liked videos", liked), Triple(Ic.CLOCK_COUNTER_CLOCKWISE, "History", watched),
+)
+
 /** What's in the file, to choose from. */
 @Composable
 private fun Found(app: AppState, b: Brought) {
-    var skip by remember { mutableStateOf(emptySet<String>()) }
-    val parts = listOf(
-        Triple(Ic.MONITOR_PLAY, "Subscriptions", b.channels.size), Triple(Ic.QUEUE, "Playlists", b.lists.size), Triple(Ic.CLOCK, "Watch later", b.later.size),
-        Triple(Ic.THUMBS_UP, "Liked videos", b.liked.size), Triple(Ic.CLOCK_COUNTER_CLOCKWISE, "History", b.watched.size),
-    ).filter { it.third > 0 }
+    val parts = parts(b.channels.size, b.lists.size, b.later.size, b.liked.size, b.watched.size).filter { it.third > 0 }
+    val only = app.bringOnly
+    var skip by remember { mutableStateOf(if (only == null) emptySet() else parts.mapTo(HashSet()) { it.second } - only) }
     T("Found in your file", 22, TEXT, SemiBold, modifier = Modifier.padding(bottom = 8.dp))
     for ((glyph, label, n) in parts) TickRow(label !in skip, glyph, label, grouped(n)) { skip = if (label in skip) skip - label else skip + label }
+    if (only != null && parts.none { it.second == only }) T("Nothing for $only in this file", 13, HEART_RED, lines = 2, modifier = Modifier.padding(top = 8.dp))
     T("What you already have stays. Names and pictures fill in over the next minutes", 13, MUTED, lines = 2, modifier = Modifier.padding(vertical = 10.dp))
     if (b.lists.isEmpty()) T("No playlists in this file. Google leaves out those of another channel or account: get a file there too", 13, MUTED, lines = 3, modifier = Modifier.padding(bottom = 10.dp))
     val any = parts.any { it.second !in skip }

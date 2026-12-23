@@ -5,9 +5,9 @@
 
 use crate::library::{Source, Track};
 use eframe::egui::{self, Color32, Rect, TextureHandle, pos2};
-use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex};
 
 const BLUR: u32 = 32;
 
@@ -37,33 +37,53 @@ type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16], 
 const THUMB: u32 = 480;
 /// The largest cover YouTube keeps of a video.
 const HI: u32 = 1280;
-const MAX_TEXTURES: usize = 160;
+/// A channel's round face, drawn small; its page asks for the sharp one.
+const FACE: u32 = 128;
+/// Bytes of textures kept, about 120 video stills. What's on screen stays, however much that is.
+const ROOM: usize = 64 << 20;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
 const ART_DIR: &str = "art-v9";
 
+/// What's to be loaded: the last asked for first, since that's what you're looking at.
+#[derive(Default)]
+struct Jobs(Mutex<(VecDeque<Job>, bool)>, Condvar);
+
+impl Jobs {
+    /// None once the window they were for is gone.
+    fn next(&self) -> Option<Job> {
+        let mut jobs = self.1.wait_while(self.0.lock().unwrap(), |(jobs, over)| jobs.is_empty() && !*over).unwrap();
+        if jobs.1 { None } else { jobs.0.pop_back() }
+    }
+}
+
+impl Drop for ArtCache {
+    fn drop(&mut self) {
+        self.jobs.0.lock().unwrap().1 = true;
+        self.jobs.1.notify_all();
+    }
+}
+
 pub struct ArtCache {
     map: HashMap<String, Slot>,
-    jobs: Sender<Job>,
+    jobs: Arc<Jobs>,
     done: Receiver<Done>,
     frame: u64,
 }
 
 impl ArtCache {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (jobs, job_rx) = channel::<Job>();
+        let jobs = Arc::new(Jobs::default());
         let (done_tx, done) = channel::<Done>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
         for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
         for _ in 0..12 {
-            let (rx, tx, ctx) = (job_rx.clone(), done_tx.clone(), ctx.clone());
+            let (jobs, tx, ctx) = (jobs.clone(), done_tx.clone(), ctx.clone());
             std::thread::Builder::new()
                 .stack_size(512 * 1024)
                 .spawn(move || {
-                    loop {
-                        let Ok((key, track, size)) = rx.lock().unwrap().recv() else { return };
+                    while let Some((key, track, size)) = jobs.next() {
                         let done = load(&key, &track, size).filter(|img| !img.is_empty()).and_then(|img| {
                             let img = if track.is_radio() { fit_logo(&img)? } else { img };
                             // blurred before it is stretched: a bare 12×12 stretched across the window showed creases at every texel
@@ -90,7 +110,16 @@ impl ArtCache {
 
     /// Thumbnail artwork for a track, queuing a fetch the first time it's asked for.
     pub fn get(&mut self, t: &Track) -> Option<&Art> {
-        self.get_sized(t, t.key(), THUMB)
+        self.get_sized(t, t.key(), small(t))
+    }
+
+    /// Have the thumbnail ready for when it comes into view, after those that are.
+    pub fn soon(&mut self, t: &Track) {
+        if let std::collections::hash_map::Entry::Vacant(v) = self.map.entry(t.key()) {
+            self.jobs.0.lock().unwrap().0.push_front((v.key().clone(), t.clone(), small(t)));
+            self.jobs.1.notify_one();
+            v.insert(Slot::Loading);
+        }
     }
 
     /// Sharp artwork for big displays; the thumbnail stands in until it arrives.
@@ -112,7 +141,8 @@ impl ArtCache {
         let frame = self.frame;
         match self.map.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                let _ = self.jobs.send((v.key().clone(), t.clone(), size));
+                self.jobs.0.lock().unwrap().0.push_back((v.key().clone(), t.clone(), size));
+                self.jobs.1.notify_one();
                 v.insert(Slot::Loading);
                 None
             }
@@ -128,15 +158,10 @@ impl ArtCache {
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        let ready = self.map.values().filter(|s| matches!(s, Slot::Ready(..))).count();
-        if ready > MAX_TEXTURES {
-            // forget the least recently drawn; they reload from the disk cache if seen again
-            let mut used: Vec<(u64, String)> =
-                self.map.iter().filter_map(|(k, s)| if let Slot::Ready(_, u) = s { Some((*u, k.clone())) } else { None }).collect();
-            used.sort();
-            for (_, k) in used.into_iter().take(ready - MAX_TEXTURES * 3 / 4) {
-                self.map.remove(&k);
-            }
+        let ready = self.map.iter().filter_map(|(k, s)| if let Slot::Ready(a, used) = s { Some((*used, a.tex.byte_size(), k)) } else { None });
+        // forget the least recently drawn; they reload from the disk cache if seen again
+        for k in excess(ready.collect(), ROOM, self.frame.saturating_sub(2)) {
+            self.map.remove(&k);
         }
         let now = ctx.input(|i| i.time);
         // a few uploads per frame: a page full of new covers fills in over a few frames instead of freezing one
@@ -164,6 +189,26 @@ impl ArtCache {
             }
         }
     }
+}
+
+fn small(t: &Track) -> u32 {
+    if matches!(&t.source, Source::YouTube(id) if id.starts_with("channel:")) { FACE } else { THUMB }
+}
+
+/// Which to forget once `all` (when each was drawn, its bytes, its name) outgrow `room`: the oldest, a quarter more than
+/// needed so it isn't every frame's work, and none drawn since `on_screen`.
+fn excess(mut all: Vec<(u64, usize, &String)>, room: usize, on_screen: u64) -> Vec<String> {
+    let mut bytes: usize = all.iter().map(|a| a.1).sum();
+    if bytes <= room {
+        return vec![];
+    }
+    all.sort();
+    let old = all.into_iter().take_while(|(used, size, _)| {
+        let go = bytes > room * 3 / 4 && *used < on_screen;
+        bytes = bytes.saturating_sub(*size);
+        go
+    });
+    old.map(|a| a.2.clone()).collect()
 }
 
 /// Fill the disk cache with these tracks' artwork, a few at a time, without making textures:
@@ -346,7 +391,8 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
     if let Some(img) = std::fs::read(&file).ok().and_then(|b| image::load_from_memory(&b).ok()) {
-        let img = img.to_rgba8();
+        // kept larger by an earlier version
+        let img = if img.width().max(img.height()) > size { img.thumbnail(size, size) } else { img }.to_rgba8();
         // a station logo cached before it had to fill its tile (a tiny icon): look again, once
         if !t.is_radio() || fit_logo(&img).is_some() {
             if let Ok(url) = std::fs::read_to_string(&url_file) {
@@ -973,6 +1019,15 @@ mod tests {
         // a dark square album cover keeps its edges
         let img = image::RgbImage::from_pixel(500, 500, image::Rgb([2, 2, 2]));
         assert_eq!(crop_letterbox(image::DynamicImage::ImageRgb8(img)).height(), 500);
+    }
+
+    #[test]
+    fn the_oldest_pictures_go_once_there_are_too_many() {
+        let names: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let all = |used: [u64; 6]| names.iter().zip(used).map(|(n, u)| (u, 10, n)).collect::<Vec<_>>();
+        assert!(excess(all([1, 2, 3, 4, 5, 6]), 60, 9).is_empty());
+        assert_eq!(excess(all([1, 2, 3, 4, 5, 6]), 50, 9), ["0", "1", "2"]);
+        assert!(excess(all([9; 6]), 20, 9).is_empty(), "all on screen");
     }
 
     #[test]

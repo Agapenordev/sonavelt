@@ -61,6 +61,8 @@ data class Settings(
     val speed: Float = 1f,
     /** When the queue ends, go on with similar songs. */
     val keepPlaying: Boolean = true,
+    /** Ask Return YouTube Dislike how many disliked a video. */
+    val dislikes: Boolean = true,
 )
 
 /** Your name and picture (a small square JPEG in base64), the same on every device you sync. */

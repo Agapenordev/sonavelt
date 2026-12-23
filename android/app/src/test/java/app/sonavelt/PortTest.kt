@@ -513,10 +513,35 @@ class PortTest {
         assertEquals(listOf(true, true, true, false, null), listOf(View.Videos, View.Watched, View.Watch(Clip("a")), View.Home, View.Settings).map { it.videos })
     }
 
-    @Test fun aFeedTakesFromEachListInTurn() {
-        fun list(vararg ids: String) = ids.map { Clip(it) }
-        assertEquals(listOf("a", "d", "b", "e", "c"), inTurn(listOf(list("a", "b", "c"), list("d"), list("b", "e"))).map { it.id })
-        assertEquals(emptyList<Clip>(), inTurn(emptyList()))
+    @Test fun aFeedMixesYourChannelsWithWhatIsNearYourVideos() {
+        fun clip(id: String, by: String = id) = Clip(id, channelId = by)
+        val own = listOf(clip("new1", "mine"), clip("new2", "mine"))
+        val related = listOf(listOf(clip("a"), clip("b"), clip("both"), clip("new1", "mine")), listOf(clip("c"), clip("both"), clip("far", "watched")))
+        val got = blend(own, related, mapOf("watched" to 1.0)).map { it.id }
+        // yours first, then what's beside two of your videos, then what's by a channel you watch; the second of one channel last
+        assertEquals(listOf("new1", "both", "far"), got.take(3))
+        assertEquals("new2", got.last())
+        assertEquals(got.distinct(), got)
+        assertEquals(emptyList<Clip>(), blend(emptyList(), emptyList(), emptyMap()))
+    }
+
+    @Test fun theFeedStartsFromYourHistoryLikesAndChannels() {
+        val lib = Library().apply {
+            repeat(30) { watched.add(Clip("w$it", channelId = "often")) }
+            liked.add(Clip("liked", channelId = "once"))
+            disliked.add("w1")
+            channels.add(Channel("sub"))
+        }
+        val got = seeds(lib, listOf(Clip("new")), emptySet())
+        assertEquals("w0", got.first())
+        assertEquals(5, got.size)
+        assertTrue("liked" in got && "new" in got && "w1" !in got)
+        assertTrue(got.any { it.drop(1).toIntOrNull().let { n -> n != null && n >= 15 } })
+        // each only once, until none are left
+        assertTrue(seeds(lib, emptyList(), got.toSet()).none { it in got })
+        assertEquals(emptyList<String>(), seeds(Library(), emptyList(), emptySet()))
+        val close = closeness(lib)
+        assertTrue(close["often"]!! > close["sub"]!! && close["sub"]!! > close["once"]!!)
     }
 
     @Test fun watchedVideosAreKept() {
