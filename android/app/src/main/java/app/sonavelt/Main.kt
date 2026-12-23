@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -121,6 +125,11 @@ fun Root(app: AppState) {
                         LaunchedEffect(Unit) { a.animateTo(1f, tween(if (first) 340 else 260, easing = EaseOut)) }
                         val dir = app.pageDir
                         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationX = dir * (1 - a.value) * 24.dp.toPx() }) { Screen(app, view) }
+                    }
+                    // what scrolls up there leaves the clock readable
+                    if (view != View.NowPlaying && view !is View.Watch) {
+                        val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                        Box(Modifier.fillMaxWidth().height(top + 12.dp).background(Brush.verticalGradient(0f to black(210), 0.6f to black(170), 1f to black(0))))
                     }
                 }
                 // a video on its own page has its controls there
