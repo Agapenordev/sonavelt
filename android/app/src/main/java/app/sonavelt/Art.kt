@@ -15,6 +15,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -70,11 +71,19 @@ object ArtCache {
         if (k in failed) return null
         val mine = CompletableDeferred<Art?>()
         val running = loading.putIfAbsent(k, mine)
-        if (running != null) return running.await()
-        val art = runCatching { pool.withPermit { withContext(Dispatchers.IO) { load(k, t, size) } } }.getOrNull()
-        if (art != null) mem.put(k, art) else failed += k
-        loading.remove(k)
-        mine.complete(art)
+        // a load that was cancelled (its row scrolled away) leaves nothing behind: this one tries again
+        if (running != null) return running.await() ?: if (k in failed) null else get(t, size)
+        var art: Art? = null
+        try {
+            art = pool.withPermit { withContext(Dispatchers.IO) { load(k, t, size) } }
+            if (art != null) mem.put(k, art) else failed += k
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            failed += k
+        } finally {
+            loading.remove(k)
+            mine.complete(art)
+        }
         return art
     }
 

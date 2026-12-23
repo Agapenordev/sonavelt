@@ -6,8 +6,10 @@
 use crate::library::{Source, Track};
 use eframe::egui::{self, Color32, Rect, TextureHandle, pos2};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BLUR: u32 = 32;
 
@@ -27,7 +29,8 @@ pub struct Art {
 enum Slot {
     Loading,
     Ready(Art, u64),
-    Failed,
+    /// When it failed: a network blip must not leave a stand-in on screen for the whole session.
+    Failed(Instant),
 }
 
 type Job = (String, Track, u32);
@@ -40,6 +43,13 @@ const HI: u32 = 1280;
 const MAX_TEXTURES: usize = 160;
 /// Bump to invalidate every cached image (older versions cached wrong fallback logos).
 const ART_DIR: &str = "art-v9";
+/// The disk cache is trimmed to this at startup, dropping the files written longest ago.
+const DISK_MAX_BYTES: u64 = 256 << 20;
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+fn art_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR)
+}
 
 pub struct ArtCache {
     map: HashMap<String, Slot>,
@@ -55,6 +65,11 @@ impl ArtCache {
         let job_rx = Arc::new(Mutex::new(job_rx));
         for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
             let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
+        }
+        // only with a real cache folder: without one the path is relative, and pruning deletes files
+        if dirs::cache_dir().is_some() {
+            let dir = art_dir();
+            std::thread::spawn(move || prune(&dir, DISK_MAX_BYTES));
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
         for _ in 0..12 {
@@ -105,7 +120,7 @@ impl ArtCache {
     /// The artwork couldn't be had: time for a drawn stand-in. Queues a fetch the first time.
     pub fn failed(&mut self, t: &Track) -> bool {
         self.get(t);
-        matches!(self.map.get(&t.key()), Some(Slot::Failed))
+        matches!(self.map.get(&t.key()), Some(Slot::Failed(_)))
     }
 
     fn get_sized(&mut self, t: &Track, key: String, size: u32) -> Option<&Art> {
@@ -116,13 +131,20 @@ impl ArtCache {
                 v.insert(Slot::Loading);
                 None
             }
-            std::collections::hash_map::Entry::Occupied(o) => match o.into_mut() {
-                Slot::Ready(a, used) => {
-                    *used = frame;
-                    Some(a)
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if matches!(o.get(), Slot::Failed(at) if retry_due(*at, Instant::now())) {
+                    let _ = self.jobs.send((o.key().clone(), t.clone(), size));
+                    *o.get_mut() = Slot::Loading;
+                    return None;
                 }
-                _ => None,
-            },
+                match o.into_mut() {
+                    Slot::Ready(a, used) => {
+                        *used = frame;
+                        Some(a)
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -156,7 +178,7 @@ impl ArtCache {
                     );
                     Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, since: now, accent: accent_of(&grid), grid }, self.frame)
                 }
-                None => Slot::Failed,
+                None => Slot::Failed(Instant::now()),
             };
             self.map.insert(key, slot);
             if n == 5 {
@@ -338,10 +360,45 @@ fn square_on(img: &image::RgbaImage, tile: image::Rgba<u8>, margin: f32) -> imag
     out
 }
 
+/// Whether a cover that failed at `since` should be asked for again by `now`.
+fn retry_due(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= RETRY_AFTER
+}
+
+/// The files to delete, oldest first, so that what is left fits in `max` bytes.
+fn over_budget(mut files: Vec<(SystemTime, u64, PathBuf)>, max: u64) -> Vec<PathBuf> {
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort_by_key(|f| f.0);
+    let mut doomed = Vec::new();
+    for (_, len, path) in files {
+        if total <= max {
+            break;
+        }
+        total -= len;
+        doomed.push(path);
+    }
+    doomed
+}
+
+/// Keeps the art folder under `max` bytes. Files are not touched when read, so "oldest" means written longest ago.
+fn prune(dir: &Path, max: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let files: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len(), e.path()))
+        })
+        .collect();
+    for path in over_budget(files, max) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Disk cache first, then the network; the decoded, resized image is cached.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR);
+    let dir = art_dir();
     let file = dir.join(format!("{hash:016x}.png"));
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
@@ -734,6 +791,22 @@ pub fn cover_uv(aspect: f32, target: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_files_go_first_until_the_cache_fits() {
+        let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+        let files = vec![(at(30), 100, PathBuf::from("new")), (at(10), 100, PathBuf::from("old")), (at(20), 100, PathBuf::from("mid"))];
+        assert_eq!(over_budget(files.clone(), 250), vec![PathBuf::from("old")]);
+        assert_eq!(over_budget(files.clone(), 100), vec![PathBuf::from("old"), PathBuf::from("mid")]);
+        assert!(over_budget(files, 300).is_empty());
+    }
+
+    #[test]
+    fn a_failed_cover_is_asked_for_again_after_a_while() {
+        let failed = Instant::now();
+        assert!(!retry_due(failed, failed + RETRY_AFTER - Duration::from_secs(1)));
+        assert!(retry_due(failed, failed + RETRY_AFTER));
+    }
 
     #[test]
     fn a_logo_on_white_comes_off_it() {
