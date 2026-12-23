@@ -1132,7 +1132,7 @@ pub fn curated_radios() -> Vec<Track> {
         (
             "BBC Radio 1",
             "UK · pop & dance",
-            "http://as-hls-ww-live.akamaized.net/pool_904/live/ww/bbc_radio_one/bbc_radio_one.isml/bbc_radio_one-audio%3d96000.norewind.m3u8",
+            "https://as-hls-ww-live.akamaized.net/pool_01505109/live/ww/bbc_radio_one/bbc_radio_one.isml/bbc_radio_one-audio%3d96000.norewind.m3u8",
             "https://cdn-radiotime-logos.tunein.com/s24939q.png",
         ),
     ]

@@ -1,0 +1,10 @@
+Sonavelt for Android
+
+Sonavelt for Android is free software under the GNU General Public License, version 3. The full
+text is in the LICENSE file beside this one.
+
+Third-party software
+
+NewPipeExtractor 0.27.1, by the TeamNewPipe project, reads YouTube for this app.
+https://github.com/TeamNewPipe/NewPipeExtractor
+NewPipeExtractor is licensed under the GNU General Public License, version 3, which is why this app is too.

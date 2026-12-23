@@ -27,7 +27,8 @@ object Updater {
             if (!newer(version, VERSION)) return null
             val assets = j.optJSONArray("assets") ?: return null
             val url = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.optString("name") == ASSET }?.optString("browser_download_url")
-            return url?.let { Release(version, it, notes(j.optString("body"))) }
+            // the update must come over https: the cleartext rules no longer stop a plain http address
+            return url?.takeIf { it.startsWith("https://") }?.let { Release(version, it, notes(j.optString("body"))) }
         } finally { c.disconnect() }
     }
 

@@ -749,7 +749,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             }
                         }
                         SettingRow("What's new", "") { Pill("Show", white(26), TEXT) { app.openNotices() } }
-                        SettingRow("YouTube downloads", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB") {
+                        SettingRow("Replay cache", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB") {
                             Pill("Clear", white(26), TEXT) { app.clearCache() }
                         }
                         SettingRow("Tour", "") { Pill("Start", white(26), TEXT) { app.startTour() } }

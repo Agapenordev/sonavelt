@@ -1290,7 +1290,7 @@ class AppState(val ctx: Context) {
     fun clearCache() = main.launch {
         io { playback.clearCache() }
         cacheBytes = 0
-        toast("Cleared YouTube downloads")
+        toast("Cleared the replay cache")
     }
 
     fun savePlaylistOf(title: String, tracks: List<Track>) {
