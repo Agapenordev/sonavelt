@@ -97,7 +97,7 @@ object ArtCache {
             return art(bmp, t.isRadio)
         }
         val (bytes, keep) = fetch(t, size) ?: return null
-        val bmp = shaped(bytes, size, t.isRadio) ?: return null
+        val bmp = shaped(bytes, size, t.isRadio, bars = !t.isPicture) ?: return null
         // a stand-in (a site icon because the real logo didn't load) is not cached: retry next launch
         if (keep) runCatching {
             dir.mkdirs()
@@ -109,10 +109,10 @@ object ArtCache {
         return art(bmp, t.isRadio)
     }
 
-    /** Decoded, letterbox cut off and scaled down; a station logo fitted to its tile (null if it won't make one). */
-    private fun shaped(bytes: ByteArray, size: Int, logo: Boolean): Bitmap? {
+    /** Decoded, letterbox cut off (a channel's dark banner has none) and scaled down; a station logo fitted to its tile (null if it won't make one). */
+    private fun shaped(bytes: ByteArray, size: Int, logo: Boolean, bars: Boolean = true): Bitmap? {
         var bmp = decode(bytes, size) ?: return null
-        bmp = cropLetterbox(bmp)
+        if (bars) bmp = cropLetterbox(bmp)
         val longest = maxOf(bmp.width, bmp.height)
         if (longest > size) bmp = Bitmap.createScaledBitmap(bmp, bmp.width * size / longest, bmp.height * size / longest, true)
         return if (logo) fitLogo(Px.of(bmp))?.bitmap() else bmp

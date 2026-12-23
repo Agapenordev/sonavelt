@@ -197,13 +197,13 @@ object YouTube {
      *  when it has none to give (a video for some countries only, or a new refusal): the extractor may know a way. */
     private fun quickUrl(id: String): String? = visionOs(id, ::bestAudio)
 
-    /** Where a video's pictures are, best first, and its sound. */
-    class Addresses(val pictures: List<String>, val sound: String)
+    /** Where a video's pictures are, best first, and its sound, and what it has subtitles in. */
+    class Addresses(val pictures: List<Picture>, val sound: String, val captions: List<Caption> = emptyList())
 
     fun video(id: String): Addresses {
-        runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, 720).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound) } } } }.getOrNull()?.let { return it }
+        runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, QUALITY_MOST).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound, parseCaptions(a)) } } } }.getOrNull()?.let { return it }
         val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
-        val pictures = info.videoOnlyStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.height <= 720 }.sortedByDescending { it.height }.map { it.content }
+        val pictures = info.videoOnlyStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.height <= QUALITY_MOST }.sortedByDescending { it.height }.map { Picture(it.content, it.height) }
         if (pictures.isEmpty()) throw java.io.IOException("No picture for this video")
         return Addresses(pictures, audioOf(info))
     }
@@ -278,15 +278,34 @@ fun bestAudio(player: JSONObject): String? {
         .maxByOrNull { it.optInt("averageBitrate", it.optInt("bitrate")) }?.getString("url")
 }
 
+/** One picture of a video, as tall as "720p" says. */
+data class Picture(val url: String, val height: Int)
+
+/** The most a phone's screen shows. */
+const val QUALITY_MOST = 1440
+
+/** The one to show for the quality you chose (0: up to 720p, kind to your data): the best that's no more, else the least there is. */
+fun pictureFor(all: List<Picture>, quality: Int): Picture? = all.firstOrNull { it.height <= if (quality == 0) 720 else quality } ?: all.lastOrNull()
+
+/** What a video has subtitles in. */
+fun parseCaptions(player: JSONObject): List<Caption> {
+    val all = player.optJSONObject("captions")?.optJSONObject("playerCaptionsTracklistRenderer")?.optJSONArray("captionTracks") ?: return emptyList()
+    return (0 until all.length()).mapNotNull(all::optJSONObject).mapNotNull { t ->
+        val name = t.optJSONObject("name")?.let { n -> n.optString("simpleText").ifEmpty { n.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty() } }.orEmpty()
+        val url = t.optString("baseUrl").takeIf { it.startsWith("https://www.youtube.com/") }
+        if (url == null || !t.has("languageCode")) null else Caption(t.getString("languageCode"), name, t.optString("kind") == "asr", url)
+    }
+}
+
 /** The pictures in a player answer that fit `height`, best first: the largest, VP9 (smaller) before H.264. HDR is left out. */
-fun bestVideo(player: JSONObject, height: Int): List<String> {
+fun bestVideo(player: JSONObject, height: Int): List<Picture> {
     val all = player.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return emptyList()
     fun side(f: JSONObject) = minOf(f.optInt("width"), f.optInt("height")) // upright videos count by their width
     fun vp9(f: JSONObject) = f.optString("mimeType").let { "\"vp9\"" in it || "\"vp09.00" in it }
     val formats = (0 until all.length()).map { all.getJSONObject(it) }
         .filter { it.optString("mimeType").startsWith("video/") && it.has("url") && side(it) > 0 && (vp9(it) || "\"avc1" in it.optString("mimeType")) }
     val fit = formats.filter { side(it) <= height }.ifEmpty { listOfNotNull(formats.minByOrNull(::side)) }
-    return fit.sortedWith(compareByDescending<JSONObject> { side(it) }.thenByDescending { vp9(it) }).map { it.getString("url") }
+    return fit.sortedWith(compareByDescending<JSONObject> { side(it) }.thenByDescending { vp9(it) }).map { Picture(it.getString("url"), side(it)) }
 }
 
 // ---------- radio ----------

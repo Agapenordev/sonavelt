@@ -13,6 +13,8 @@ import kotlin.math.roundToLong
 
 /** How many songs Recently played keeps, and as many of your files. */
 const val RECENT = 50
+/** How many videos the history keeps. */
+const val WATCHED = 200
 
 /** `src` is the track's key and its source in one: "y:<video id>", "r:<stream url>" or "l:<content uri>". */
 @Serializable
@@ -70,6 +72,9 @@ data class Feedback(
     val hidden: MutableList<String> = mutableListOf(),
     val hiddenArtists: MutableList<String> = mutableListOf(),
     val hiddenGenres: MutableList<String> = mutableListOf(),
+    val hiddenVideos: MutableList<String> = mutableListOf(),
+    /** Channels whose videos aren't recommended, by id. */
+    val hiddenChannels: MutableList<String> = mutableListOf(),
     /** Times a song was skipped in its first 30 seconds. */
     val skips: MutableMap<String, Int> = mutableMapOf(),
     /** Times a pick was shown on Home. Picks you keep passing over fade, like on YouTube. */
@@ -99,6 +104,16 @@ class Library(
     val videoSearches: MutableList<String> = mutableListOf(),
     /** Videos you watched, newest first. */
     val watched: MutableList<Clip> = mutableListOf(),
+    /** Videos saved for later and ones you liked, newest first. */
+    val watchLater: MutableList<Clip> = mutableListOf(),
+    val liked: MutableList<Clip> = mutableListOf(),
+    val disliked: MutableList<String> = mutableListOf(),
+    /** Channels you subscribed to, newest first. */
+    val channels: MutableList<Channel> = mutableListOf(),
+    /** The subtitles you turned on ("en", or "en:auto" for those YouTube heard), empty when they're off. */
+    var videoSubtitles: String = "",
+    /** The picture quality you chose (720 for 720p); 0 for the usual. */
+    var videoQuality: Int = 0,
     /** Set for a new library; the first-run tour clears it. */
     var tourPending: Boolean = false,
     /** The version whose "What's new" was opened; a newer build shows its notes as unread. */
@@ -206,7 +221,7 @@ class Library(
             val lib = if (!file.exists()) Library()
             else runCatching {
                 val saved = json.parseToJsonElement(file.readText()).jsonObject
-                json.decodeFromJsonElement<Library>(saved).apply { dropped = setOf("pinned", "profile") - saved.keys }
+                json.decodeFromJsonElement<Library>(saved).apply { dropped = setOf("pinned", "profile", "channels") - saved.keys }
             }.getOrElse { Library().apply { loadFailed = true } }
             lib.playlists = TreeMap(lib.playlists) // sorted by name, like the desktop's BTreeMap
             return lib

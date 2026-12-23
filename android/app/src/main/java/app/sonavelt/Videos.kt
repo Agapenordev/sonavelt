@@ -8,6 +8,7 @@ import java.net.URLDecoder
 import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /** What the home page offers to look into, in the words YouTube is searched with. */
 val TOPICS = listOf("Gaming", "News", "Documentary", "Science", "Technology", "Comedy", "Sports", "Cooking", "Nature", "Travel", "Cars", "Podcast")
@@ -24,10 +25,66 @@ data class Clip(
     val views: String = "",
     val age: String = "",
     val length: Double = 0.0,
+    /** When it came out, in seconds since 1970; 0 when only `age` says */
+    val published: Long = 0,
+    /** Where you stopped watching, in seconds */
+    val stopped: Double = 0.0,
+) {
+    /** How old it is at `now`, in words. */
+    fun aged(now: Long) = if (published == 0L) age else ago(maxOf(now - published, 0))
+}
+
+/** Seconds as YouTube says them: "3 hours ago". */
+private fun ago(secs: Long): String {
+    val (n, unit) = when {
+        secs < 60 -> return "just now"
+        secs < 3600 -> secs / 60 to "minute"
+        secs < 86400 -> secs / 3600 to "hour"
+        secs < 604_800 -> secs / 86400 to "day"
+        secs < 2_592_000 -> secs / 604_800 to "week"
+        secs < 31_536_000 -> secs / 2_592_000 to "month"
+        else -> secs / 31_536_000 to "year"
+    }
+    return "$n $unit${if (n == 1L) "" else "s"} ago"
+}
+
+@Serializable
+data class Channel(
+    val id: String,
+    val name: String = "",
+    val avatar: String? = null,
+    /** As YouTube words them: "@name", "4.86M subscribers" */
+    @Transient val handle: String = "",
+    @Transient val subscribers: String = "",
 )
 
-/** Videos found, and what to ask for the ones after them. */
-class Found(val clips: List<Clip> = emptyList(), val more: String? = null)
+/** Videos found, what to ask for the ones after them, and the channels a search found. */
+class Found(val clips: List<Clip> = emptyList(), val more: String? = null, val channels: List<Channel> = emptyList())
+
+/** A channel's page, with its newest videos. `orders`: the ones its videos come in, and what to ask for each. */
+class ChannelPage(val channel: Channel, val banner: String?, val about: String, val count: String, val orders: List<Pair<String, String>>, val found: Found)
+
+data class Comment(
+    val id: String,
+    val author: String = "",
+    val channelId: String = "",
+    val avatar: String? = null,
+    val text: String = "",
+    val age: String = "",
+    val likes: String = "",
+    /** "3 replies", and what to ask for them */
+    val replies: Pair<String, String>? = null,
+    val pinned: Boolean = false,
+    /** By the video's own channel */
+    val creator: Boolean = false,
+    /** The channel gave it a heart */
+    val heart: Boolean = false,
+)
+
+/** `count` is empty when YouTube doesn't say; `orders`: Top and Newest, and what to ask for each. */
+class Comments(val count: String = "", val list: List<Comment> = emptyList(), val more: String? = null, val orders: List<Pair<String, String>> = emptyList())
+
+data class Chapter(val title: String, val start: Double)
 
 sealed interface Link {
     /** Seconds into this video */
@@ -50,6 +107,9 @@ class VideoPage(
     /** Links in the description, by the characters they cover */
     val links: List<Pair<IntRange, Link>>,
     val related: List<Clip>,
+    val chapters: List<Chapter> = emptyList(),
+    /** What to ask for the comments; null when they're turned off */
+    val comments: String? = null,
 )
 
 object Videos {
@@ -57,12 +117,20 @@ object Videos {
     private const val VIDEOS_ONLY = "EgIQAQ=="
     /** The same, from the last month. */
     private const val NEW_VIDEOS = "EgQIBBAB"
+    /** A channel's videos, newest first. */
+    private const val VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
 
     private fun ask(endpoint: String, body: JSONObject): JSONObject = try {
         YouTube.innertube(endpoint, JSONObject().put("clientName", "WEB").put("clientVersion", "2.20261201.00.00").put("hl", "en"), body)
     } catch (e: java.io.IOException) { throw java.io.IOException("Couldn't reach YouTube", e) }
 
-    fun search(query: String) = found(ask("search", JSONObject().put("query", query).put("params", VIDEOS_ONLY)))
+    fun search(query: String): Found {
+        // a search for everything names the channels meant, but soon runs out of videos
+        val everything = FutureTask { runCatching { found(ask("search", JSONObject().put("query", query))).channels }.getOrDefault(emptyList()) }
+        thread(block = everything::run)
+        val f = found(ask("search", JSONObject().put("query", query).put("params", VIDEOS_ONLY)))
+        return Found(f.clips, f.more, everything.get())
+    }
 
     /** The results after the ones that came with `more`. */
     fun searchMore(more: String) = found(ask("search", JSONObject().put("continuation", more)))
@@ -70,16 +138,43 @@ object Videos {
     /** New videos on a topic. */
     fun topic(name: String) = found(ask("search", JSONObject().put("query", name).put("params", NEW_VIDEOS)))
 
-    /** The home page: videos related to the ones you watched last, or a little of several topics before you watched any.
-     *  YouTube makes no home page for someone signed out. */
-    fun feed(watched: List<String>): Found {
-        val asks: List<() -> List<Clip>> = if (watched.isEmpty()) TOPICS.take(5).map { { topic(it).clips } } else watched.take(5).map { { page(it).related } }
+    /** The home page: `own` (new ones from your channels) among videos related to the `seeds`, or a little of several
+     *  topics when there are none. YouTube makes no home page for someone signed out. */
+    fun feed(seeds: List<String>, own: List<Clip>): Found {
+        val asks: List<() -> List<Clip>> = if (seeds.isEmpty()) TOPICS.take(5).map { { topic(it).clips } } else seeds.map { { page(it).related } }
         val lists = asks.map { ask -> FutureTask { runCatching(ask) }.also { thread(block = it::run) } }.map { it.get() }
         if (lists.all { it.isFailure }) lists.first().getOrThrow()
-        return Found(inTurn(lists.mapNotNull { it.getOrNull() }).filter { it.id !in watched })
+        // it goes on from its own videos: see `Tube.find`
+        return Found(inTurn(listOf(own) + lists.mapNotNull { it.getOrNull() }), "feed")
     }
 
     fun page(id: String) = parsePage(ask("next", JSONObject().put("videoId", id)), id) ?: throw java.io.IOException("This video isn't available")
+
+    fun channel(id: String) = parseChannel(ask("browse", JSONObject().put("browseId", id).put("params", VIDEOS_TAB)), id) ?: throw java.io.IOException("This channel isn't available")
+
+    /** A channel's videos in another order, or the ones after those already there. */
+    fun channelMore(token: String, of: Channel) = uploads(ask("browse", JSONObject().put("continuation", token)), of)
+
+    fun comments(token: String) = parseComments(ask("next", JSONObject().put("continuation", token)))
+
+    /** A channel's newest long videos with the times they came out, from the feed YouTube keeps for readers. Without lengths. */
+    fun newest(channelId: String): List<Clip> {
+        val c = open("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${channelId.removePrefix("UC")}", 12_000)
+        try {
+            return when (c.responseCode) {
+                200 -> parseFeed(c.inputStream.bufferedReader().readText())
+                404 -> emptyList() // no long videos at all
+                else -> throw java.io.IOException("Couldn't reach YouTube")
+            }
+        } finally { c.disconnect() }
+    }
+
+    /** The lengths of up to 50 videos: YouTube makes a playlist of any videos you name, and a playlist says how long each is. */
+    fun lengths(ids: List<String>): Map<String, Double> {
+        val c = open("https://www.youtube.com/watch_videos?video_ids=${ids.joinToString(",")}", 12_000).apply { instanceFollowRedirects = false }
+        val list = try { c.getHeaderField("Location") } finally { c.disconnect() }?.split('?', '&')?.firstOrNull { it.startsWith("list=") }?.removePrefix("list=") ?: return emptyMap()
+        return under(ask("browse", JSONObject().put("browseId", "VL$list")), "lockupViewModel").mapNotNull(::fromLockup).associate { it.id to it.length }
+    }
 }
 
 /** The first of each list, then the second of each, and so on; every video once. */
@@ -122,14 +217,127 @@ fun seconds(s: String): Double? =
     s.split(':').fold(0.0 as Double?) { sum, part -> part.trim().toUIntOrNull()?.let { n -> sum?.let { it * 60 + n.toDouble() } } }?.takeIf { it > 0 }
 
 private fun largest(sources: Any?): String? =
-    (items(sources).maxByOrNull { (it["width"] as? Number)?.toInt() ?: 0 }["url"] as? String)?.takeIf { it.startsWith("https://") }
+    (items(sources).maxByOrNull { (it["width"] as? Number)?.toInt() ?: 0 }["url"] as? String)?.let { if (it.startsWith("//")) "https:$it" else it }?.takeIf { it.startsWith("https://") }
+
+/** Whose a video is; the first of them when several channels made it together. */
+fun maker(v: Any?): Channel {
+    val first = under(v, "listItemViewModel").firstOrNull() ?: return Channel(channelId(v), words(v["title"]), largest(v["thumbnail"]["thumbnails"]), subscribers = words(v["subscriberCountText"]))
+    // "@name • 12M subscribers", with marks for the direction of the text around each
+    val subtitle = words(first["subtitle"]).filter { it !in "\u200E\u200F\u2066\u2067\u2068\u2069" }
+    return Channel(channelId(v), words(first["title"]), largest(first["leadingAccessory"]["avatarViewModel"]["image"]["sources"]), subscribers = subtitle.split('•').map { it.trim() }.firstOrNull { " subscriber" in it }.orEmpty())
+}
 
 private fun channelId(v: Any?) = under(v, "browseId").firstNotNullOfOrNull { (it as? String)?.takeIf { id -> id.startsWith("UC") } }.orEmpty()
 
 fun found(answer: JSONObject) = Found(
     under(answer, "videoRenderer").mapNotNull(::fromSearch).distinctBy { it.id },
-    under(answer, "continuationItemRenderer").firstNotNullOfOrNull { it["continuationEndpoint"]["continuationCommand"]["token"] as? String },
+    next(answer),
+    under(answer, "channelRenderer").mapNotNull(::fromChannel),
 )
+
+/** What to ask for the rest of a list. */
+private fun next(v: Any?): String? = under(v, "continuationItemRenderer").firstNotNullOfOrNull { it["continuationEndpoint"]["continuationCommand"]["token"] as? String }
+
+fun isChannel(id: String) = id.length == 24 && id.startsWith("UC") && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+
+private fun fromChannel(v: Any?): Channel? {
+    val a = words(v["subscriberCountText"])
+    val b = words(v["videoCountText"])
+    // YouTube puts the handle where the subscribers belong, and those where the videos do
+    val (handle, subscribers) = if (a.startsWith("@")) a to b else "" to a
+    return Channel((v["channelId"] as? String)?.takeIf(::isChannel) ?: return null, words(v["title"]), largest(v["thumbnail"]["thumbnails"]), handle, subscribers)
+}
+
+/** A list on a channel's own page, which doesn't say whose the videos are. */
+private fun uploads(answer: Any?, of: Channel) = Found(
+    under(answer, "lockupViewModel").mapNotNull(::fromLockup).distinctBy { it.id }.map { it.copy(channel = of.name, channelId = of.id, avatar = of.avatar) }, next(answer),
+)
+
+fun parseChannel(answer: JSONObject, id: String): ChannelPage? {
+    val all: Any? = answer
+    val meta = all["metadata"]["channelMetadataRenderer"]
+    val header = all["header"]["pageHeaderRenderer"]
+    val name = meta["title"] as? String ?: return null
+    val parts = under(header, "metadataParts").flatMap(::items).map { words(it["text"]) }
+    val channel = Channel(id, plainText(name), largest(meta["avatar"]["thumbnails"]), parts.firstOrNull { it.startsWith("@") }.orEmpty(), parts.firstOrNull { " subscriber" in it }.orEmpty())
+    val tab = under(answer, "richGridRenderer").firstOrNull()
+    return ChannelPage(
+        channel,
+        banner = largest(under(header, "imageBannerViewModel").firstOrNull()["image"]["sources"]),
+        about = (meta["description"] as? String).orEmpty().trim(),
+        count = parts.firstOrNull { " video" in it && !it.startsWith("@") }.orEmpty(),
+        orders = under(tab["header"], "chipViewModel").mapNotNull { c -> (under(c, "token").firstOrNull() as? String)?.let { ((c["text"] as? String).orEmpty()) to it } },
+        found = uploads(tab, channel),
+    )
+}
+
+fun parseComments(answer: JSONObject): Comments {
+    val header = under(answer, "commentsHeaderRenderer").firstOrNull()
+    val bodies = under(answer, "commentEntityPayload").associateBy { it["properties"]["commentId"] as? String }
+    val hearts = under(answer, "engagementToolbarStateEntityPayload").filter { it["heartState"] == "TOOLBAR_HEART_STATE_HEARTED" }.mapNotNull { it["key"] as? String }.toSet()
+    // the replies to a comment come without the thread around them
+    val threads = under(answer, "commentThreadRenderer").ifEmpty { under(answer, "commentViewModel") }
+    val list = threads.mapNotNull { t ->
+        val view = under(t, "commentViewModel").firstOrNull { it["commentId"] is String } ?: t
+        val body = bodies[view["commentId"] as? String ?: return@mapNotNull null] ?: return@mapNotNull null
+        val author = body["author"]
+        val replies = t["replies"]["commentRepliesRenderer"]
+        Comment(
+            id = body["properties"]["commentId"] as String,
+            author = (author["displayName"] as? String).orEmpty(),
+            channelId = (author["channelId"] as? String).orEmpty(),
+            avatar = (author["avatarThumbnailUrl"] as? String)?.takeIf { it.startsWith("https://") },
+            text = plainText((body["properties"]["content"]["content"] as? String).orEmpty()),
+            age = (body["properties"]["publishedTime"] as? String).orEmpty(),
+            likes = (body["toolbar"]["likeCountNotliked"] as? String).orEmpty().trim(),
+            replies = next(replies)?.let { words(replies["viewReplies"]["buttonRenderer"]["text"]) to it },
+            pinned = view["pinnedText"] is String,
+            creator = author["isCreator"] == true,
+            heart = view["toolbarStateKey"] as? String in hearts,
+        )
+    }
+    // the threads carry the way to their replies: only what stands after them leads on
+    val more = under(answer, "continuationItems").mapNotNull { items(it).lastOrNull()["continuationItemRenderer"] }.firstNotNullOfOrNull {
+        (it["continuationEndpoint"] ?: it["button"]["buttonRenderer"]["command"])["continuationCommand"]["token"] as? String
+    }
+    return Comments(
+        words(header["countText"]).takeWhile { it in '0'..'9' || it in ",.KM" }, list, more,
+        under(header, "subMenuItems").flatMap(::items).mapNotNull { o -> (o["serviceEndpoint"]["continuationCommand"]["token"] as? String)?.let { (o["title"] as? String).orEmpty() to it } },
+    )
+}
+
+/** Undo the escapes of XML. */
+fun entities(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+
+/** The videos in a channel's feed. */
+fun parseFeed(xml: String): List<Clip> = xml.split("<entry>").drop(1).mapNotNull { entry ->
+    fun tag(name: String) = entry.substringAfter("<$name>", "").substringBefore("</").trim()
+    val views = entry.substringAfter("<media:statistics views=\"", "").substringBefore('"').toLongOrNull()
+    Clip(
+        id = tag("yt:videoId").takeIf(::isId) ?: return@mapNotNull null,
+        title = plainText(entities(tag("title"))),
+        channel = plainText(entities(tag("name"))),
+        channelId = tag("yt:channelId").takeIf(::isChannel) ?: return@mapNotNull null,
+        views = views?.let { "${short(it)} view${if (it == 1L) "" else "s"}" }.orEmpty(),
+        published = runCatching { java.time.OffsetDateTime.parse(tag("published")).toEpochSecond() }.getOrNull() ?: return@mapNotNull null,
+    )
+}
+
+/** 1234567 as "1.2M". */
+fun short(n: Long): String {
+    fun tenth(unit: Long) = "${n / unit}" + (n / (unit / 10) % 10).let { if (it == 0L) "" else ".$it" }
+    return when {
+        n < 1000 -> "$n"
+        n < 10_000 -> tenth(1000) + "K"
+        n < 1_000_000 -> "${n / 1000}K"
+        n < 10_000_000 -> tenth(1_000_000) + "M"
+        n < 1_000_000_000 -> "${n / 1_000_000}M"
+        else -> tenth(1_000_000_000) + "B"
+    }
+}
+
+/** "1,848,951,425 views" as lists word it: "1.8B views". */
+fun brief(views: String): String = views.substringBefore(' ').replace(",", "").toLongOrNull()?.let { "${short(it)} ${views.substringAfter(' ')}" } ?: views
 
 /** A search result. Live streams and premieres have no length, and are left out: they can't be played yet. */
 private fun fromSearch(v: Any?): Clip? = Clip(
@@ -165,22 +373,28 @@ fun fromLockup(v: Any?): Clip? {
 fun parsePage(answer: JSONObject, id: String): VideoPage? {
     val main = under(answer, "videoPrimaryInfoRenderer").firstOrNull() ?: return null
     val side = under(answer, "videoSecondaryInfoRenderer").firstOrNull() ?: return null
-    val owner = side["owner"]["videoOwnerRenderer"]
+    val owner = maker(side["owner"]["videoOwnerRenderer"])
     val likes = under(main, "likeButtonViewModel").flatMap { under(it, "title") }.firstNotNullOfOrNull { it as? String }.orEmpty()
     val (description, links) = described(side["attributedDescription"], id)
+    // the ones the channel wrote before those YouTube made up
+    val chapters = under(answer, "markersMap").flatMap(::items).sortedBy { it["key"] != "DESCRIPTION_CHAPTERS" }.map { l ->
+        items(l["value"]["chapters"]).mapNotNull { c -> c["chapterRenderer"].let { r -> (r["timeRangeStartMillis"] as? Number)?.let { Chapter(words(r["title"]), it.toDouble() / 1000) } } }
+    }.firstOrNull { it.size > 1 }.orEmpty()
     return VideoPage(
         title = words(main["title"]),
         views = words(main["viewCount"]["videoViewCountRenderer"]["viewCount"]),
         date = words(main["dateText"]),
         // "Like" stands there when the count is hidden
         likes = likes.takeIf { it.isNotEmpty() && it[0] in '0'..'9' }.orEmpty(),
-        channel = words(owner["title"]),
-        channelId = channelId(owner),
-        avatar = largest(owner["thumbnail"]["thumbnails"]),
-        subscribers = words(owner["subscriberCountText"]),
+        channel = owner.name,
+        channelId = owner.id,
+        avatar = owner.avatar,
+        subscribers = owner.subscribers,
         description = description,
         links = links,
         related = under((answer as Any?)["contents"]["twoColumnWatchNextResults"]["secondaryResults"], "lockupViewModel").mapNotNull(::fromLockup).filter { it.id != id }.distinctBy { it.id },
+        chapters = chapters,
+        comments = next(under(answer, "itemSectionRenderer").firstOrNull { it["sectionIdentifier"] == "comment-item-section" }),
     )
 }
 

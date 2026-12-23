@@ -7,23 +7,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.SystemClock
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,16 +35,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -49,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -56,8 +58,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -66,12 +66,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -98,6 +100,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -143,10 +146,21 @@ sealed interface Listing {
     data object Feed : Listing
     data class Topic(val name: String) : Listing
     data class Search(val words: String) : Listing
+    /** A channel's videos, in the order at this place among `ChannelPage.orders` */
+    data class Of(val channel: String, val order: Int) : Listing
 }
 
 /** What a list holds so far, or why it holds nothing, and how far down it you were. */
-class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val problem: String? = null, val scroll: LazyListState = LazyListState())
+class Held(val clips: List<Clip> = emptyList(), val more: String? = null, val problem: String? = null, val channels: List<Channel> = emptyList(), val scroll: LazyListState = LazyListState())
+
+/** Whether a video may be offered to you. */
+fun wanted(lib: Library, c: Clip) = c.id !in lib.feedback.hiddenVideos && c.channelId !in lib.feedback.hiddenChannels && c.id !in lib.disliked
+
+/** Where to go on with a video, in seconds: from the start when you had hardly begun or were nearly through. */
+fun resumeAt(c: Clip) = if (c.stopped < 10 || c.stopped > c.length * 0.97 || c.stopped > c.length - 15) 0.0 else c.stopped
+
+/** The chapter a moment is in. */
+fun chapterAt(all: List<Chapter>, at: Double) = all.lastOrNull { it.start <= at }
 
 @OptIn(UnstableApi::class)
 class Tube(private val app: AppState) {
@@ -170,32 +184,67 @@ class Tube(private val app: AppState) {
         find(Listing.Search(text))
     }
 
+    /** Channel pages by id, and the order each one's videos are in. */
+    val pages = mutableStateMapOf<String, ChannelPage>()
+    val orders = mutableStateMapOf<String, Int>()
+    /** Videos the feed already went on from. */
+    private val from = HashSet<String>()
+
     /** Ask for a list, or for more of it. What's there stays until the answer comes. */
     fun find(list: Listing, further: Boolean = false) {
-        val next = lists[list]?.more
+        val held = lists[list]
+        val next = held?.more
         if (further && next == null || list in asked) return
         asked[list] = Unit
-        if (lists[list]?.problem != null) lists.remove(list)
-        val watched = app.lib.watched.take(5).map { it.id }
-        if (list == Listing.Feed) feedFrom = watched.firstOrNull()
+        if (held?.problem != null) lists.remove(list)
+        val lib = app.lib
+        val watched = lib.watched.map { it.id }
+        var seeds = emptyList<String>()
+        var own = emptyList<Clip>()
+        if (list == Listing.Feed) {
+            // on from what's there: some of its own videos, each once
+            if (further) seeds = held!!.clips.map { it.id }.filter { it !in from }.filterIndexed { i, _ -> i % 4 == 0 }.take(5)
+            else {
+                from.clear()
+                feedFrom = watched.firstOrNull()
+                // a different few each time, so asking again brings something else
+                seeds = (watched.take(20) + lib.liked.take(10).map { it.id }).distinct().filter { it !in lib.disliked }.shuffled().sortedBy { it != feedFrom }.take(5)
+                own = fresh.filter { it.id !in watched }.take(12)
+            }
+            from += seeds
+        }
+        val page = (list as? Listing.Of)?.let { pages[it.channel] }
         app.main.launch {
+            var got: ChannelPage? = null
             val r = app.io {
-                if (further) Videos.searchMore(next!!) else when (list) {
-                    Listing.Feed -> Videos.feed(watched)
-                    is Listing.Topic -> Videos.topic(list.name)
-                    is Listing.Search -> Videos.search(list.words)
+                when (list) {
+                    Listing.Feed -> Videos.feed(seeds, own)
+                    is Listing.Of -> when {
+                        page != null && further -> Videos.channelMore(next!!, page.channel)
+                        page != null && list.order > 0 -> Videos.channelMore(page.orders[list.order].second, page.channel)
+                        else -> Videos.channel(list.channel).also { got = it }.found
+                    }
+                    else -> if (further) Videos.searchMore(next!!) else if (list is Listing.Topic) Videos.topic(list.name) else Videos.search((list as Listing.Search).words)
                 }
             }
             asked.remove(list)
+            got?.let { pages[it.channel.id] = it; named(listOf(it.channel)) }
             val had = lists[list]
             val f = r.getOrNull()
+            val clips = f?.clips.orEmpty().filter { c -> list !is Listing.Feed && list !is Listing.Topic || wanted(app.lib, c) }
+                .filter { c -> list != Listing.Feed || app.lib.watched.none { it.id == c.id } }
             lists[list] = when {
-                // when it fails, what's there stays, and the end of the list isn't asked for again
-                further && had != null -> Held((had.clips + f?.clips.orEmpty()).distinctBy { it.id }, f?.more, scroll = had.scroll)
+                // when it fails or brings nothing new, what's there stays, and the end of the list isn't asked for again
+                further && had != null -> (had.clips + clips).distinctBy { it.id }.let { all -> Held(all, f?.more?.takeIf { all.size > had.clips.size }, channels = had.channels, scroll = had.scroll) }
                 f == null -> if (had?.clips.isNullOrEmpty()) Held(problem = r.exceptionOrNull()?.message ?: "Couldn't reach YouTube") else had
-                else -> Held(f.clips, f.more, if (f.clips.isEmpty()) "No videos found" else null)
+                else -> Held(clips, f.more, if (clips.isEmpty()) "No videos found" else null, f.channels)
             }
         }
+    }
+
+    /** What you hid goes from the picks on screen too. */
+    fun leaveOutHidden() {
+        for ((list, h) in lists.toMap()) if (list is Listing.Feed || list is Listing.Topic) lists[list] = Held(h.clips.filter { wanted(app.lib, it) }, h.more, h.problem, h.channels, h.scroll)
     }
 
     /** Home was opened: its first feed, or picks that go with what you watched since the last ones. */
@@ -205,6 +254,71 @@ class Tube(private val app: AppState) {
     fun refresh() {
         lists[Listing.Feed]?.scroll?.requestScrollToItem(0)
         find(Listing.Feed)
+    }
+
+    // ---------- your channels ----------
+
+    private val newsFile = File(app.ctx.cacheDir, "new-videos.json")
+    private var news by mutableStateOf<News?>(null)
+    /** Bumped when what's known of the new videos changes. */
+    private var newsRev by mutableIntStateOf(0)
+    /** Your channels' newest videos, as the Subscriptions page shows them. */
+    var fresh by mutableStateOf(emptyList<Clip>()); private set
+    /** When to ask your channels again, in milliseconds of uptime. */
+    private var askAt = 0L
+    /** Channels whose name and picture were asked for. */
+    private val named = HashSet<String>()
+
+    fun unseen(id: String): Boolean { newsRev; return news?.unseen(id) == true }
+    /** Some of your channels weren't asked yet, or are being asked. */
+    val newsWaiting: Boolean get() { newsRev; return "news" in app.busy || news?.complete(app.lib.channels) != true }
+
+    private fun shownNews() { fresh = news?.list(app.lib.channels).orEmpty(); newsRev++ }
+
+    fun channelsChanged() { askAt = 0; shownNews() }
+
+    /** Ask your channels for new videos when it's time, and for the names and pictures an imported list came without. */
+    private fun newsTick() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < askAt || "news" in app.busy) return
+        askAt = now + 300_000
+        app.task("news") {
+            val news = news ?: app.io { News.load(newsFile) }.getOrThrow().also { news = it }
+            shownNews()
+            val due = news.due(app.lib.channels, unixNow())
+            if (due.isEmpty()) return@task
+            val known = news.lengths()
+            news.add(app.io { askNews(due, known) }.getOrDefault(emptyList()), unixNow())
+            val text = news.json()
+            app.io { newsFile.writeText(text) }
+            shownNews()
+        }
+        val bare = app.lib.channels.filter { it.avatar == null && named.add(it.id) }
+        if (bare.isNotEmpty()) app.task("channel-names") { named(app.io { channelDetails(bare) }.getOrDefault(emptyList())) }
+    }
+
+    /** Your channels' names and pictures as they are now. */
+    private fun named(found: List<Channel>) {
+        val own = app.lib.channels
+        var changed = false
+        for (c in found) {
+            val i = own.indexOfFirst { it.id == c.id && (it.name != c.name || it.avatar != c.avatar) }
+            if (i >= 0) { own[i] = c; changed = true }
+        }
+        if (changed) { app.changed(); shownNews() }
+    }
+
+    /** A channel's page was opened. */
+    fun channel(id: String) {
+        val list = Listing.Of(id, orders[id] ?: 0)
+        if (lists[list]?.clips.isNullOrEmpty()) find(list)
+        if (news?.saw(id, unixNow()) == true) newsRev++
+    }
+
+    /** Each second. */
+    fun tick(open: Boolean) {
+        if (playing && ++sinceKept >= 15) keepPlace()
+        if (open && app.onVideos) newsTick()
     }
 
     // ---------- watching ----------
@@ -227,7 +341,17 @@ class Tube(private val app: AppState) {
 
     var player: ExoPlayer? = null; private set
     private var lookup: Job? = null
-    private var found: YouTube.Addresses? = null
+    private var found by mutableStateOf<YouTube.Addresses?>(null)
+    /** The picture that's loaded, of those there are. */
+    var picture by mutableStateOf<Picture?>(null); private set
+    val qualities get() = found?.pictures.orEmpty().map { it.height }.distinct()
+    val captions get() = found?.captions.orEmpty()
+    /** The subtitles that are on, and their words once loaded. */
+    var caption by mutableStateOf<Caption?>(null); private set
+    var cues by mutableStateOf(emptyList<Cue>()); private set
+    var talk by mutableStateOf(Talk()); private set
+    /** Seconds since where the video is was kept. */
+    private var sinceKept = 0
     /** How often in a row an address was refused and looked up again. */
     private var again = 0
 
@@ -246,22 +370,25 @@ class Tube(private val app: AppState) {
     /** Start a video, unless it's the one that's open. */
     fun play(c: Clip) {
         if (clip?.id == c.id) return
+        keepPlace()
         val p = player ?: build().also { player = it }
+        // the old one is told off before the new one is in its place, or it would leave its place there
+        p.stop()
+        p.clearMediaItems()
         clip = c; page = null
         shown = false; ended = false; again = 0
         aspect = 16 / 9f
-        p.stop()
-        p.clearMediaItems()
+        talk = Talk()
         p.playWhenReady = true
         app.lead(video = true)
-        load(0)
+        load((app.lib.watched.firstOrNull { it.id == c.id }?.let(::resumeAt) ?: 0.0).times(1000).toLong())
         app.task("video-page") {
             val r = app.io { Videos.page(c.id) }.getOrNull()
             if (clip?.id != c.id) return@task
             page = r
             // opened from a link: what it is comes with its page
             if (r != null && c.title.isEmpty()) { clip = c.copy(title = r.title, channel = r.channel, channelId = r.channelId, avatar = r.avatar); if (found != null) player?.replaceMediaItem(0, item()) }
-            if (r != null) app.watchedVideo(clip!!)
+            if (r != null) app.watchedVideo(clip!!.let { if (it.views.isEmpty()) it.copy(views = brief(r.views)) else it })
         }
     }
 
@@ -272,19 +399,57 @@ class Tube(private val app: AppState) {
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .build().also { it.addListener(Listener()); it.setPlaybackSpeed(speed) }
 
+    /** Keep where the open video is, to go on from there next time. True when that's another place than before. */
+    fun keepPlace(): Boolean {
+        sinceKept = 0
+        val p = player ?: return false
+        // nothing loaded yet: it isn't anywhere
+        if (p.mediaItemCount == 0 || p.duration <= 0) return false
+        return app.stoppedAt(clip?.id ?: return false, if (ended) duration() else position(), duration())
+    }
+
+    fun comments(part: Part) {
+        val (t, first) = talk to (page?.comments ?: return)
+        val token = t.ask(part, first) ?: return
+        app.main.launch { t.answer(part, app.io { Videos.comments(token) }) }
+    }
+
+    /** Subtitles in this language, or none; remembered for the next videos. */
+    fun subtitles(c: Caption?) {
+        app.lib.videoSubtitles = c?.key.orEmpty()
+        app.changed()
+        loadCaption(c)
+    }
+
+    private fun loadCaption(c: Caption?) {
+        if (c == caption && cues.isNotEmpty()) return
+        caption = c; cues = emptyList()
+        if (c != null) app.main.launch {
+            app.io { loadSubtitles(c) }.onSuccess { if (caption == c) cues = it }.onFailure { if (caption == c) { caption = null; app.toast("Couldn't load the subtitles") } }
+        }
+    }
+
+    /** The picture quality for this video and the next ones; 0 leaves it to Sonavelt. */
+    fun quality(height: Int) {
+        app.lib.videoQuality = height
+        app.changed()
+        if (found?.pictures?.let { pictureFor(it, height) } != picture) player?.let { prepare(it.currentPosition) }
+    }
+
     private fun load(at: Long, wait: Long = 0) {
         val id = clip?.id ?: return
         lookup?.cancel()
         error = null; found = null
+        picture = null; caption = null; cues = emptyList()
         loading = true
         lookup = app.main.launch {
             delay(wait)
-            app.io { YouTube.video(id) }.onSuccess { found = it; prepare(at) }.onFailure { loading = false; error = whyNot(it) }
+            app.io { YouTube.video(id) }.onSuccess { found = it; prepare(at); loadCaption(pickCaption(it.captions, app.lib.videoSubtitles)) }.onFailure { loading = false; error = whyNot(it) }
         }
     }
 
     private fun item() = clip!!.let { c ->
-        MediaItem.Builder().setMediaId("yt:${c.id}").setUri(found!!.pictures.first()).setMediaMetadata(
+        MediaItem.Builder().setMediaId("yt:${c.id}").setUri(picture!!.url).setMediaMetadata(
             MediaMetadata.Builder().setTitle(c.title).setArtist(c.channel).setArtworkUri(Uri.parse(coverUrls(c.id).first())).setIsPlayable(true).setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build(),
         ).build()
     }
@@ -292,12 +457,14 @@ class Tube(private val app: AppState) {
     /** The picture and the sound come as two files, played as one. */
     private fun prepare(at: Long) {
         val f = found ?: return
+        val shows = pictureFor(f.pictures, app.lib.videoQuality) ?: return
+        picture = shows
         fun source(url: String, item: MediaItem): ProgressiveMediaSource {
             val http = DefaultHttpDataSource.Factory().setUserAgent(null).setDefaultRequestProperties(mapOf("User-Agent" to BROWSER_UA) + YouTube.headersFor(url))
             return ProgressiveMediaSource.Factory { Parts(http.createDataSource()) }.createMediaSource(item)
         }
         player?.run {
-            setMediaSource(MergingMediaSource(source(f.pictures.first(), item()), source(f.sound, MediaItem.fromUri(f.sound))), at)
+            setMediaSource(MergingMediaSource(source(shows.url, item()), source(f.sound, MediaItem.fromUri(f.sound))), at)
             prepare()
         }
     }
@@ -323,6 +490,7 @@ class Tube(private val app: AppState) {
     }
 
     fun close() {
+        if (keepPlace()) app.syncSoon()
         lookup?.cancel()
         full = false
         clip = null; page = null; error = null; found = null
@@ -335,10 +503,11 @@ class Tube(private val app: AppState) {
     }
 
     private inner class Listener : Player.Listener {
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (playWhenReady) app.lead(video = true) }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (playWhenReady) app.lead(video = true) else if (keepPlace()) app.syncSoon() }
         override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; if (isPlaying) again = 0 }
         override fun onPlaybackStateChanged(state: Int) {
             ended = state == Player.STATE_ENDED
+            if (ended && keepPlace()) app.syncSoon()
             if (state != Player.STATE_IDLE) loading = state == Player.STATE_BUFFERING
         }
         override fun onVideoSizeChanged(size: VideoSize) { if (size.height > 0) aspect = size.width * size.pixelWidthHeightRatio / size.height }
@@ -346,154 +515,15 @@ class Tube(private val app: AppState) {
 
         override fun onPlayerError(e: PlaybackException) {
             val at = player?.currentPosition ?: 0
-            val rest = found?.pictures.orEmpty().drop(1)
+            val rest = found?.pictures.orEmpty() - setOfNotNull(picture)
             when {
                 // an address refused, which YouTube does at times for a moment, or run out after some hours
                 e.errorCode in 2000..2999 && again < 2 -> load(at, wait = 1_000L * again++)
                 // a format this phone can't show: the next best
-                e.errorCode !in 2000..2999 && rest.isNotEmpty() -> { found = YouTube.Addresses(rest, found!!.sound); prepare(at) }
+                e.errorCode !in 2000..2999 && rest.isNotEmpty() -> { found = YouTube.Addresses(rest, found!!.sound, found!!.captions); prepare(at) }
                 else -> { loading = false; error = "Couldn't load the video" }
             }
         }
-    }
-}
-
-private fun still(c: Clip) = Track(c.title, c.channel, "y:${c.id}")
-private fun dotted(vararg parts: String) = parts.filter { it.isNotEmpty() }.joinToString(" · ")
-
-// ---------- Home, search and history ----------
-
-@Composable
-fun VideosPage(app: AppState) {
-    val tube = app.tube
-    val list = tube.topic?.let(Listing::Topic) ?: Listing.Feed
-    val chips = rememberLazyListState(maxOf(TOPICS.indexOf(tube.topic), 0))
-    key(list, tube.lists[list]?.scroll) {
-        Page(tube.lists[list]?.scroll ?: rememberLazyListState()) { width ->
-            item {
-                TopRow(app)
-                LazyRow(Modifier.bleed(20.dp).padding(bottom = 20.dp), chips, PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf(null) + TOPICS) { t -> Chip(t ?: "All", t == tube.topic) { tube.topic = t; t?.let(Listing::Topic)?.takeIf { it !in tube.lists }?.let { tube.find(it) } } }
-                }
-            }
-            clipGrid(tube, list, width)
-        }
-    }
-}
-
-@Composable
-fun VideoSearchPage(app: AppState) {
-    val tube = app.tube
-    val focus = LocalFocusManager.current
-    val field = remember { FocusRequester() }
-    val list = Listing.Search(tube.query.trim())
-    fun go(q: String) { focus.clearFocus(); tube.search(q) }
-    // opened to type something, unless it's to go through what was found
-    LaunchedEffect(Unit) { if (list !in tube.lists) field.requestFocus() }
-    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    Column(Modifier.fillMaxSize().padding(top = top + 12.dp)) {
-        Row(Modifier.padding(start = 8.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconBtn(Ic.CARET_LEFT, TEXT, 44.dp, 20) { app.back() }
-            Input(tube.query, "Search videos or paste a link", { tube.query = it }, Modifier.weight(1f).padding(start = 4.dp).focusRequester(field)) { go(tube.query) }
-        }
-        val scroll = tube.lists[list]?.scroll
-        key(scroll) {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val width = maxWidth - 40.dp
-                LazyColumn(Modifier.fillMaxSize(), scroll ?: rememberLazyListState(), PaddingValues(20.dp)) {
-                    if (list in tube.lists || tube.asking(list)) clipGrid(tube, list, width)
-                    else recentSearches(app.lib.videoSearches.toList(), app::forgetVideoSearches) { go(it) }
-                }
-            }
-        }
-    }
-}
-
-/** The videos you watched, newest first. */
-@Composable
-fun WatchedPage(app: AppState) {
-    val watched = app.lib.watched.toList()
-    Page {
-        item {
-            TopRow(app)
-            Row(Modifier.padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                T("History", 28, TEXT, SemiBold, modifier = Modifier.weight(1f))
-                if (watched.isNotEmpty()) T("Clear", 14, TEXT2, modifier = Modifier.tap { app.forgetWatched(null) }.padding(8.dp))
-            }
-            if (watched.isEmpty()) Empty("Videos you watch are listed here, on this phone only")
-        }
-        items(watched, key = { it.id }) { c ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { ClipRow(c) { app.tube.open(c) } }
-                IconBtn(Ic.X, size = 36.dp, iconSize = 15) { app.forgetWatched(c.id) }
-            }
-        }
-    }
-}
-
-/** A list's videos, which goes on as you scroll. */
-private fun LazyListScope.clipGrid(tube: Tube, list: Listing, width: Dp) {
-    val held = tube.lists[list]
-    val gap = 16.dp
-    val (cols, w) = cardColumns(width, 280.dp, gap)
-    when {
-        held == null -> items(3) {
-            Row(Modifier.padding(bottom = 24.dp).breathe(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                repeat(cols) {
-                    Column(Modifier.width(w)) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(16 / 9f).clip(RoundedCornerShape(12.dp)).background(white(18)))
-                        Line(Modifier.padding(start = 48.dp, top = 14.dp).fillMaxWidth(0.8f).height(11.dp))
-                        Line(Modifier.padding(start = 48.dp, top = 8.dp).fillMaxWidth(0.5f).height(9.dp))
-                    }
-                }
-            }
-        }
-        held.problem != null -> item {
-            Empty(held.problem)
-            Pill("Try again", white(26), TEXT) { tube.find(list) }
-        }
-        else -> {
-            items(held.clips.chunked(cols), key = { it[0].id }) { row ->
-                Row(Modifier.padding(bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(gap)) { row.forEach { ClipCard(it, Modifier.width(w)) { tube.open(it) } } }
-            }
-            // on screen a little before the end is reached
-            if (held.more != null) item(key = "more${held.clips.size}") {
-                LaunchedEffect(Unit) { tube.find(list, further = true) }
-                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { Spinner() }
-            }
-        }
-    }
-}
-
-/** A video's still with its length in the corner. */
-@Composable
-private fun Still(c: Clip, radius: Int, modifier: Modifier, size: Int = ArtCache.CARD) = Box(modifier.aspectRatio(16 / 9f)) {
-    ArtImage(still(c), radius, Modifier.fillMaxSize(), size)
-    if (c.length > 0) Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).clip(RoundedCornerShape(5.dp)).background(black(200)).padding(horizontal = 6.dp, vertical = 2.dp)) { T(fmtTime(c.length), 12, TEXT, SemiBold) }
-}
-
-@Composable
-private fun Face(id: String, picture: String?, size: Int) { if (picture != null) ArtImage(picture(picture, id), 0, Modifier.size(size.dp), circle = true) }
-
-@Composable
-private fun ClipCard(c: Clip, modifier: Modifier, onClick: () -> Unit) = Column(modifier.tap(onClick = onClick)) {
-    Still(c, 12, Modifier.fillMaxWidth(), ArtCache.HI)
-    Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Face(c.channelId, c.avatar, 36)
-        Column {
-            T(c.title, 15, TEXT, SemiBold, lines = 2)
-            T(dotted(c.channel, c.views, c.age), 13, TEXT2, lines = 2, modifier = Modifier.padding(top = 2.dp))
-        }
-    }
-}
-
-@Composable
-private fun ClipRow(c: Clip, onClick: () -> Unit) = Row(Modifier.fillMaxWidth().tap(onClick = onClick).padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    Still(c, 8, Modifier.width(150.dp))
-    Column(Modifier.weight(1f)) {
-        T(c.title, 14, TEXT, SemiBold, lines = 2)
-        T(c.channel, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
-        T(dotted(c.views, c.age), 13, MUTED)
     }
 }
 
@@ -526,31 +556,71 @@ fun WatchPage(app: AppState) {
     Column(Modifier.fillMaxSize().then(if (full) Modifier.background(Color.Black) else Modifier.statusBarsPadding())) {
         // the same player on the page and over the whole screen, so nothing stops when it grows
         Player(app, full, if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(maxOf(tube.aspect, 1f).coerceAtMost(16 / 9f))) { if (full) leaveFull() else tube.full = true }
-        if (!full) key(clip.id) { LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) { about(app, clip) } }
+        if (!full) key(clip.id) {
+            var talking by remember { mutableStateOf(false) }
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) { about(app, clip, talking) { talking = it; if (it && !tube.talk.asked) tube.comments(Part.Order(0)) } }
+        }
     }
 }
 
-/** Under the video: its title, who made it, what they say about it, and videos like it. */
-private fun LazyListScope.about(app: AppState, clip: Clip) {
-    val page = app.tube.page
+/** Under the video: its title, who made it, what to do with it, what they say about it, then videos like it or its comments. */
+private fun LazyListScope.about(app: AppState, clip: Clip, talking: Boolean, talk: (Boolean) -> Unit) {
+    val tube = app.tube
+    val page = tube.page
     item {
-        val ctx = LocalContext.current
+        val lib = app.lib
+        val channel = Channel(page?.channelId ?: clip.channelId, page?.channel ?: clip.channel, page?.avatar ?: clip.avatar)
         T(clip.title, 20, TEXT, SemiBold, lines = 4)
-        Row(Modifier.padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Face(page?.channelId ?: clip.channelId, page?.avatar ?: clip.avatar, 40)
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                T(page?.channel ?: clip.channel, 15, TEXT, SemiBold)
-                page?.subscribers?.takeIf { it.isNotEmpty() }?.let { T(it, 13, TEXT2) }
+        Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).tap { if (channel.id.isNotEmpty()) app.go(View.Channel(channel.id)) }, verticalAlignment = Alignment.CenterVertically) {
+                Face(channel, 40)
+                Column(Modifier.padding(horizontal = 12.dp)) {
+                    T(channel.name, 15, TEXT, SemiBold)
+                    page?.subscribers?.takeIf { it.isNotEmpty() }?.let { T(it, 13, TEXT2) }
+                }
             }
-            IconBtn(Ic.EXPORT) { ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "https://www.youtube.com/watch?v=${clip.id}"), null)) }
+            SubscribeBtn(app, channel)
+        }
+        Row(Modifier.padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Thumbs(page?.likes.orEmpty(), lib.liked.any { it.id == clip.id }, clip.id in lib.disliked, { app.like(clip) }, { app.dislike(clip) })
+            val saved = lib.watchLater.any { it.id == clip.id }
+            Act(if (saved) Ic.CHECK else Ic.CLOCK, if (saved) "Saved" else "Save") { app.later(clip) }
+            val ctx = LocalContext.current
+            Act(Ic.EXPORT, "Share") { shareClip(ctx, clip) }
         }
         if (page != null) Description(app, page)
         else if ("video-page" in app.busy) Loading(1)
+        if (page != null) Row(Modifier.padding(top = 20.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Chip("Related", !talking) { talk(false) }
+            Chip(tube.talk.all.count.let { if (it.isEmpty()) "Comments" else "$it comments" }, talking) { talk(true) }
+        }
     }
-    val related = page?.related.orEmpty()
-    if (related.isNotEmpty()) item { T("Related", 18, TEXT, SemiBold, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp)) }
-    items(related, key = { it.id }) { ClipRow(it) { app.tube.open(it) } }
+    if (talking) comments(app) else items(page?.related.orEmpty(), key = { it.id }) { ClipRow(app, it) }
     item { Spacer(Modifier.navigationBarsPadding()) }
+}
+
+fun shareClip(ctx: Context, c: Clip) = ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "https://www.youtube.com/watch?v=${c.id}"), null))
+
+/** One thing to do with the video. */
+@Composable
+private fun Act(glyph: String, label: String, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val h = pressed(src)
+    Row(Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(white((22 + 16 * h).toInt())).tap(src, onClick = onClick).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(glyph, 17, TEXT)
+        T(label, 14, TEXT, SemiBold)
+    }
+}
+
+/** Like with how many did, and dislike beside it. */
+@Composable
+private fun Thumbs(likes: String, liked: Boolean, disliked: Boolean, like: () -> Unit, dislike: () -> Unit) = Row(Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(white(22)), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxHeight().tap(onClick = like).semantics { contentDescription = "Like" }.padding(start = 14.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (liked) FillIcon(Ic.THUMBS_UP, 17, TEXT) else Icon(Ic.THUMBS_UP, 17, TEXT)
+        if (likes.isNotEmpty()) T(likes, 14, TEXT, SemiBold)
+    }
+    Box(Modifier.size(1.dp, 20.dp).background(white(40)))
+    Box(Modifier.fillMaxHeight().tap(onClick = dislike).semantics { contentDescription = "Dislike" }.padding(start = 12.dp, end = 14.dp), contentAlignment = Alignment.Center) { if (disliked) FillIcon(Ic.THUMBS_DOWN, 17, TEXT) else Icon(Ic.THUMBS_DOWN, 17, TEXT) }
 }
 
 /** The description with links that work; a time in it jumps there. */
@@ -595,7 +665,7 @@ private fun described(page: VideoPage, style: TextLinkStyles, act: (Link) -> Uni
 private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () -> Unit) {
     val tube = app.tube
     var controls by remember { mutableStateOf(true) }
-    var speeds by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf<Choice?>(null) }
     var touched by remember { mutableStateOf(0L) }
     LaunchedEffect(controls, tube.playing, touched) { if (controls && tube.playing) { delay(3_000); controls = false } }
     fun jump(by: Int) { tube.seek(tube.position() + by); touched++ }
@@ -609,12 +679,16 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
         if (!tube.shown) tube.clip?.let { ArtImage(still(it), 0, Modifier.aspectRatio(16 / 9f), ArtCache.HI) }
         val a by animateFloatAsState(if (controls || !tube.playing) 1f else 0f, tween(150), label = "controls")
         val wait = tube.loading && tube.error == null
+        val chapters = tube.page?.chapters.orEmpty()
+        Words(tube, full, if (full) 56.dp * a else 44.dp * a + if (chapters.isEmpty()) 0.dp else 16.dp * a)
         if (a == 0f) { if (wait) Spinner(36.dp, TEXT); return@Box }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a }.background(black(120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.back() }
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
-                IconBtn(Ic.GAUGE, if (tube.speed != 1f) ON else TEXT, 44.dp, 20) { speeds = true }
+                if (tube.captions.isNotEmpty()) IconBtn(Ic.CLOSED_CAPTIONING, if (tube.caption != null) ON else TEXT, 44.dp, 20) { choosing = Choice.Subtitles }
+                if (tube.qualities.isNotEmpty()) IconBtn(Ic.GEAR_SIX, TEXT, 44.dp, 20) { choosing = Choice.Quality }
+                IconBtn(Ic.GAUGE, if (tube.speed != 1f) ON else TEXT, 44.dp, 20) { choosing = Choice.Speed }
             }
             if (tube.error != null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 T(tube.error.orEmpty(), 15, TEXT, modifier = Modifier.padding(horizontal = 24.dp))
@@ -624,21 +698,68 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
                 Box(Modifier.size(64.dp).tap { tube.toggle() }, contentAlignment = Alignment.Center) { if (wait) Spinner(36.dp, TEXT) else FillIcon(if (tube.playing) Ic.PAUSE else Ic.PLAY, 44, TEXT) }
                 IconBtn(Ic.FAST_FORWARD, TEXT, 48.dp, 24) { jump(10) }
             }
-            Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 12.dp)) {
                 val at = rememberVideoPosition(tube)
                 val length = tube.duration()
-                T(fmtTime(at), 13, TEXT)
-                Slider(if (length > 0) (at / length).toFloat() else 0f, VIDEO_RED, Modifier.weight(1f).padding(horizontal = 12.dp)) { tube.seek(it * tube.duration()); touched++ }
-                T(fmtTime(length), 13, TEXT)
-                IconBtn(if (full) Ic.ARROWS_IN else Ic.ARROWS_OUT, TEXT, 44.dp, 20, resize)
+                chapterAt(chapters, at)?.let { T(it.title, 13, TEXT) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    T(fmtTime(at), 13, TEXT)
+                    Box(Modifier.weight(1f).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                        Slider(if (length > 0) (at / length).toFloat() else 0f, VIDEO_RED) { tube.seek(it * tube.duration()); touched++ }
+                        // a gap where each chapter starts, but not across the knob
+                        if (length > 0) Canvas(Modifier.fillMaxWidth().height(3.dp)) {
+                            val knob = size.width * (at / length).toFloat()
+                            for (c in chapters) (size.width * (c.start / length).toFloat()).let { x -> if (c.start > 0 && kotlin.math.abs(x - knob) > 6.dp.toPx()) drawRect(Color.Black, Offset(x - 1.dp.toPx(), 0f), Size(2.dp.toPx(), size.height)) }
+                        }
+                    }
+                    T(fmtTime(length), 13, TEXT)
+                    IconBtn(if (full) Ic.ARROWS_IN else Ic.ARROWS_OUT, TEXT, 44.dp, 20, resize)
+                }
             }
         }
     }
-    if (speeds) androidx.compose.ui.window.Dialog({ speeds = false }) {
-        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(MENU).padding(12.dp)) {
-            for (v in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)) MenuItem(if (v == tube.speed) Ic.CHECK else Ic.GAUGE, "$v×".replace(".0×", "×")) { tube.speed(v); speeds = false }
+    val done = { choosing = null; touched += 1 }
+    when (choosing) {
+        Choice.Speed -> Choices("Speed", listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f), tube.speed, { "$it×".replace(".0×", "×") }, tube::speed, done)
+        Choice.Quality -> {
+            // this video may have less than what you chose on another
+            val chosen = app.lib.videoQuality
+            Choices("Quality", listOf(0) + tube.qualities, if (chosen == 0) 0 else tube.picture?.height, { if (it != 0) "${it}p" else if (chosen == 0) "Auto (${tube.picture?.height}p)" else "Auto" }, tube::quality, done)
+        }
+        Choice.Subtitles -> Choices("Subtitles", listOf(null) + tube.captions, tube.caption, { it?.name ?: "Off" }, tube::subtitles, done)
+        null -> {}
+    }
+}
+
+private enum class Choice { Speed, Quality, Subtitles }
+
+/** A choice over the video; picking one closes it. */
+@Composable
+private fun <T> Choices(title: String, all: List<T>, now: T?, name: (T) -> String, pick: (T) -> Unit, done: () -> Unit) = androidx.compose.ui.window.Dialog(done) {
+    Column(Modifier.widthIn(max = 320.dp).clip(RoundedCornerShape(16.dp)).background(MENU).border(1.dp, HAIR, RoundedCornerShape(16.dp)).padding(12.dp)) {
+        T(title, 16, TEXT, SemiBold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp))
+        LazyColumn(Modifier.heightIn(max = 320.dp)) {
+            items(all) { v ->
+                Row(Modifier.fillMaxWidth().height(44.dp).tap { pick(v); done() }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    T(name(v), 15, if (v == now) TEXT else TEXT2, if (v == now) SemiBold else Sans, modifier = Modifier.weight(1f))
+                    if (v == now) Icon(Ic.CHECK, 18, TEXT)
+                }
+            }
         }
     }
+}
+
+/** What's being said, at the foot of the picture, `up` over the controls. */
+@Composable
+private fun BoxScope.Words(tube: Tube, full: Boolean, up: Dp) {
+    if (tube.cues.isEmpty()) return
+    val said by produceState(emptyList<Cue>(), tube.cues) { while (true) { value = cuesAt(tube.cues, tube.position()); delay(100) } }
+    if (said.isEmpty()) return
+    BasicText(
+        said.joinToString("\n") { it.text },
+        Modifier.align(Alignment.BottomCenter).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(start = 24.dp, end = 24.dp, bottom = up + 8.dp).clip(RoundedCornerShape(6.dp)).background(black(180)).padding(horizontal = 8.dp, vertical = 3.dp),
+        (if (full) 18 else 14).let { TextStyle(fontFamily = SemiBold, fontSize = it.sp, lineHeight = (it * 1.3f).sp, color = TEXT, textAlign = TextAlign.Center) },
+    )
 }
 
 @Composable

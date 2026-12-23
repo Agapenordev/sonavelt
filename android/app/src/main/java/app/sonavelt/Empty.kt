@@ -2,6 +2,10 @@
 // when the page opens, a line on what will be here, and the way to get it there. Port of empty.rs.
 package app.sonavelt
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,6 +28,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -46,6 +51,8 @@ enum class Go(val icon: String, val label: String) {
     Search(Ic.MAGNIFYING_GLASS, "Search for a song"),
     Radio(Ic.RADIO, "Tune in to radio"),
     Import(Ic.DOWNLOAD_SIMPLE, "Import a playlist"),
+    Channels(Ic.DOWNLOAD_SIMPLE, "Import subscriptions"),
+    Takeout(Ic.LINK, "Get the file from Google"),
 }
 
 /** How far an entrance that starts `delay` s after the page opened and lasts `dur` s has come, eased. */
@@ -130,6 +137,8 @@ private fun BasicCentered(s: String, size: Int, color: Color, font: androidx.com
 @Composable
 fun GoButtons(app: AppState, actions: List<Go>) {
     if (actions.isEmpty()) return
+    val ctx = LocalContext.current
+    val channels = rememberChannelImport(app)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         actions.forEachIndexed { i, a ->
             Pill(a.label, if (i == 0) app.accent else white(22), if (i == 0) INK else TEXT, a.icon) {
@@ -137,10 +146,19 @@ fun GoButtons(app: AppState, actions: List<Go>) {
                     Go.Search -> { app.ytQuery = ""; app.tab(View.YouTube) }
                     Go.Radio -> app.tab(View.Radio)
                     Go.Import -> app.adding = true
+                    Go.Channels -> channels()
+                    Go.Takeout -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://takeout.google.com/settings/takeout/custom/youtube"))) }
                 }
             }
         }
     }
+}
+
+/** Picks a file with your subscriptions, from Google Takeout or another app, and adds the channels in it. */
+@Composable
+fun rememberChannelImport(app: AppState): () -> Unit {
+    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) app.importSubscriptions(uri) }
+    return { file.launch(arrayOf("*/*")) }
 }
 
 /** A record half out of its sleeve: `out` 0 is in, 1 all the way out to the right. Port of viz.rs's sleeve. */

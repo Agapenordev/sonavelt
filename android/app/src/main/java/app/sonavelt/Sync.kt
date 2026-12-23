@@ -103,6 +103,42 @@ data class ListEntry(
 }
 
 @Serializable
+data class ChannelEntry(override val id: String = "", override val at: Long = 0, val name: String = "", val avatar: String? = null) : Entry<ChannelEntry> {
+    override fun withAt(at: Long) = copy(at = at)
+    override fun winsTie(o: ChannelEntry) = firstNonZero(cmpCodePoints(name, o.name), cmpOpt(avatar, o.avatar)) > 0
+}
+
+/** A video. Its views and age are left out: they are of the day it was seen. */
+@Serializable
+data class ClipEntry(
+    override val id: String = "",
+    override val at: Long = 0,
+    val title: String = "",
+    val channel: String = "",
+    @SerialName("channel_id") val channelId: String = "",
+    val avatar: String? = null,
+    /** Whole seconds, like `stopped` */
+    val length: Long = 0,
+    /** Where you stopped watching; only the history has it */
+    val stopped: Long = 0,
+) : Entry<ClipEntry> {
+    override fun withAt(at: Long) = copy(at = at)
+    override fun winsTie(o: ClipEntry) = firstNonZero(
+        stopped.compareTo(o.stopped), length.compareTo(o.length), cmpCodePoints(title, o.title), cmpCodePoints(channel, o.channel), cmpCodePoints(channelId, o.channelId), cmpOpt(avatar, o.avatar),
+    ) > 0
+}
+
+/** What you chose on YouTube's side, but for the channels */
+@Serializable
+data class VideosDoc(
+    val later: SyncSet<ClipEntry> = SyncSet(),
+    val liked: SyncSet<ClipEntry> = SyncSet(),
+    val disliked: SyncSet<PlainEntry> = SyncSet(),
+    val hidden: SyncSet<PlainEntry> = SyncSet(),
+    @SerialName("hidden_channels") val hiddenChannels: SyncSet<PlainEntry> = SyncSet(),
+)
+
+@Serializable
 data class FeedbackDoc(
     val unliked: SyncSet<TrackEntry> = SyncSet(),
     val hidden: SyncSet<PlainEntry> = SyncSet(),
@@ -162,6 +198,10 @@ data class Docs(
     var profile: ProfileDoc = ProfileDoc(),
     /** Recently played; `at` is when a song last started */
     var recent: SyncSet<TrackEntry> = SyncSet(),
+    var channels: SyncSet<ChannelEntry> = SyncSet(),
+    var videos: VideosDoc = VideosDoc(),
+    /** Videos you watched; `at` is when one was last started or went on */
+    var watched: SyncSet<ClipEntry> = SyncSet(),
 ) {
     /** One document as it goes on the wire, without tombstones older than 90 days at `now`; null for an unknown name. */
     fun docJson(name: String, now: Long): String? = when (name) {
@@ -170,6 +210,9 @@ data class Docs(
         "playlists" -> wire(InSet(pruned(index, now)))
         "profile" -> wire(profile)
         "recent" -> wire(InSet(sorted(recent)))
+        "channels" -> wire(InSet(pruned(channels, now)))
+        "videos" -> videos.let { v -> wire(VideosDoc(pruned(v.later, now), pruned(v.liked, now), pruned(v.disliked, now), pruned(v.hidden, now), pruned(v.hiddenChannels, now))) }
+        "watched" -> wire(InSet(sorted(watched)))
         else -> {
             val l = if (name.startsWith("playlist:")) lists[name.removePrefix("playlist:")] else null
             l?.let { wire(ListDoc(it.orderAt, it.order, pruned(it.set, now))) }
@@ -190,6 +233,11 @@ data class Docs(
                 "playlists" -> index = wireJson.decodeFromJsonElement<InSet<SyncSet<ListEntry>>>(doc).set.also { require(it.valid()) }
                 "profile" -> profile = wireJson.decodeFromJsonElement<ProfileDoc>(doc).also { require(it.name.at >= 0 && it.picture.at >= 0) }
                 "recent" -> recent = wireJson.decodeFromJsonElement<InSet<SyncSet<TrackEntry>>>(doc).set.also { require(it.valid()) }
+                "channels" -> channels = wireJson.decodeFromJsonElement<InSet<SyncSet<ChannelEntry>>>(doc).set.also { require(it.valid()) }
+                "videos" -> videos = wireJson.decodeFromJsonElement<VideosDoc>(doc).also { v ->
+                    require(v.later.valid() && v.liked.valid() && v.disliked.valid() && v.hidden.valid() && v.hiddenChannels.valid())
+                }
+                "watched" -> watched = wireJson.decodeFromJsonElement<InSet<SyncSet<ClipEntry>>>(doc).set.also { s -> require(s.valid() && s.items.all { it.length >= 0 && it.stopped >= 0 }) }
                 else -> {
                     val id = name.removePrefix("playlist:")
                     require(name.startsWith("playlist:") && id.isNotEmpty())
@@ -236,6 +284,12 @@ private fun plainSet(ids: List<String>): SyncSet<PlainEntry> {
     return SyncSet(ids.filter { seen.add(it) }.map { PlainEntry(it, 0) })
 }
 
+private fun clipSet(clips: List<Clip>, places: Boolean) = SyncSet(
+    clips.distinctBy { it.id }.map { ClipEntry(it.id, 0, it.title, it.channel, it.channelId, it.avatar, Math.round(it.length), if (places) Math.round(it.stopped) else 0) },
+)
+
+private fun clip(e: ClipEntry) = Clip(e.id, e.title, e.channel, e.channelId, e.avatar, length = e.length.toDouble(), stopped = e.stopped.toDouble())
+
 /** 16 random lowercase hex characters. */
 fun newPlaylistId(): String = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
 
@@ -272,7 +326,10 @@ fun view(lib: Library, snapshot: Docs): Docs {
         }
         lists[pid] = ListDoc(0, order, SyncSet(items))
     }
-    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists, ProfileDoc(Stamped(lib.profile.name), Stamped(lib.profile.picture)), trackSet(lib.recent))
+    return Docs(trackSet(lib.favorites), feedback, SyncSet(index), lists, ProfileDoc(Stamped(lib.profile.name), Stamped(lib.profile.picture)), trackSet(lib.recent),
+        SyncSet(lib.channels.distinctBy { it.id }.map { ChannelEntry(it.id, 0, it.name, it.avatar) }),
+        VideosDoc(clipSet(lib.watchLater, false), clipSet(lib.liked, false), plainSet(lib.disliked), plainSet(fb.hiddenVideos), plainSet(fb.hiddenChannels)),
+        clipSet(lib.watched, true))
 }
 
 private fun <E : Entry<E>> diffSet(view: SyncSet<E>, snap: SyncSet<E>, now: Long, changed: (E, E) -> Boolean = { _, _ -> false }, eff: (E) -> Long = { it.at }): SyncSet<E> {
@@ -306,13 +363,14 @@ private fun latest(a: Stamped, b: Stamped) = if (firstNonZero(a.at.compareTo(b.a
 private val NEWEST_FIRST = Comparator<Pair<Long, String>> { a, b -> firstNonZero(b.first.compareTo(a.first), cmpCodePoints(a.second, b.second)) }
 
 /** The newest plays and the newest removals, as many as the history keeps. */
-private fun capped(s: SyncSet<TrackEntry>) =
-    sorted(SyncSet(s.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(RECENT), s.gone.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(RECENT)))
+private fun <E : Entry<E>> capped(s: SyncSet<E>, most: Int) =
+    sorted(SyncSet(s.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(most), s.gone.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).take(most)))
 
 /** The history with times. It is a list, newest first, without times of its own: a song above one played later than
- *  it was itself was played again. A removal takes back only the plays seen here, so a later one elsewhere stays. */
-private fun diffRecent(view: SyncSet<TrackEntry>, snap: SyncSet<TrackEntry>, now: Long): SyncSet<TrackEntry> {
-    val old = snap.items.associate { it.id to it.at }
+ *  it was itself was played again, and so was one that `wentOn`. A removal takes back only the plays seen here, so a
+ *  later one elsewhere stays. */
+private fun <E : Entry<E>> diffRecent(view: SyncSet<E>, snap: SyncSet<E>, now: Long, most: Int, wentOn: (E, E) -> Boolean = { _, _ -> false }): SyncSet<E> {
+    val old = snap.items.associateBy { it.id }
     val wasGone = snap.gone.associate { it.id to it.at }
     // from before history synced: when is unknown, so by rank, under every play since and between another device's
     val first = old.isEmpty() && wasGone.isEmpty()
@@ -320,16 +378,16 @@ private fun diffRecent(view: SyncSet<TrackEntry>, snap: SyncSet<TrackEntry>, now
     val items = view.items.withIndex().reversed().map { (i, e) ->
         val was = old[e.id]
         val at = when {
-            first -> maxOf(RECENT - i, 1).toLong()
-            was != null && was >= last -> was
-            else -> maxOf(maxOf(now - i, 0), satAdd(last, 1), wasGone[e.id] ?: 0)
+            first -> maxOf(most - i, 1).toLong()
+            was != null && was.at >= last && !wentOn(e, was) -> was.at
+            else -> maxOf(maxOf(now - i, 0), satAdd(maxOf(last, was?.at ?: 0), 1), wasGone[e.id] ?: 0)
         }
         last = maxOf(last, at)
         e.withAt(at)
     }
     val here = view.items.map { it.id }.toSet()
     val gone = snap.items.map { Gone(it.id, satAdd(it.at, 1)) } + snap.gone.filter { it.id !in old }
-    return capped(SyncSet(items, gone.filter { it.id !in here }))
+    return capped(SyncSet(items, gone.filter { it.id !in here }), most)
 }
 
 /** The view with times: unchanged ids keep the snapshot's, new ones get `now`, missing ones are tombstoned at `now`. */
@@ -354,7 +412,13 @@ fun diff(view: Docs, snapshot: Docs, now: Long): Docs {
         index,
         lists,
         ProfileDoc(stamp(view.profile.name, snapshot.profile.name, now), stamp(view.profile.picture, snapshot.profile.picture, now)),
-        diffRecent(view.recent, snapshot.recent, now),
+        diffRecent(view.recent, snapshot.recent, now, RECENT),
+        diffSet(view.channels, snapshot.channels, now),
+        view.videos.let { a ->
+            val b = snapshot.videos
+            VideosDoc(diffSet(a.later, b.later, now), diffSet(a.liked, b.liked, now), diffSet(a.disliked, b.disliked, now), diffSet(a.hidden, b.hidden, now), diffSet(a.hiddenChannels, b.hiddenChannels, now))
+        },
+        diffRecent(view.watched, snapshot.watched, now, WATCHED) { a, b -> a.stopped != b.stopped },
     )
 }
 
@@ -419,7 +483,13 @@ fun merge(a: Docs, b: Docs): Docs {
         index,
         lists,
         ProfileDoc(latest(a.profile.name, b.profile.name), latest(a.profile.picture, b.profile.picture)),
-        capped(mergeSet(a.recent, b.recent)),
+        capped(mergeSet(a.recent, b.recent), RECENT),
+        mergeSet(a.channels, b.channels),
+        a.videos.let { x ->
+            val y = b.videos
+            VideosDoc(mergeSet(x.later, y.later), mergeSet(x.liked, y.liked), mergeSet(x.disliked, y.disliked), mergeSet(x.hidden, y.hidden), mergeSet(x.hiddenChannels, y.hiddenChannels))
+        },
+        capped(mergeSet(a.watched, b.watched), WATCHED),
     )
 }
 
@@ -462,6 +532,7 @@ fun apply(merged: Docs, lib: Library) {
     lib.recent.setAll(recent)
 
     lib.profile = Profile(merged.profile.name.value, merged.profile.picture.value)
+    applyVideos(merged, lib)
 
     val live = merged.index.items.map { it.id }.toSet()
     val names = lib.playlistIds.entries.associate { (n, id) -> id to n }
@@ -490,15 +561,44 @@ fun apply(merged: Docs, lib: Library) {
     lib.playlistIds = ids
 }
 
-/** Per list (liked songs, then each playlist): how many songs `local` newly removes, and how many the snapshot had. */
+private fun applyVideos(merged: Docs, lib: Library) {
+    val plain = { e: PlainEntry -> e.id }
+    val itself = { s: String -> s }
+    val never = { _: String -> false }
+    val m = merged.videos
+    val fb = lib.feedback
+    lib.channels.setAll(rebuild(lib.channels, Channel::id, merged.channels.items, { Channel(it.id, it.name, it.avatar) }, true, never))
+    lib.watchLater.setAll(rebuild(lib.watchLater, Clip::id, m.later.items, ::clip, true, never))
+    lib.liked.setAll(rebuild(lib.liked, Clip::id, m.liked.items, ::clip, true, never))
+    lib.disliked.setAll(rebuild(lib.disliked, itself, m.disliked.items, plain, true, never))
+    fb.hiddenVideos.setAll(rebuild(fb.hiddenVideos, itself, m.hidden.items, plain, true, never))
+    fb.hiddenChannels.setAll(rebuild(fb.hiddenChannels, itself, m.hiddenChannels.items, plain, true, never))
+
+    val own = lib.watched.associateBy { it.id }
+    lib.watched.setAll(merged.watched.items.sortedWith(compareBy(NEWEST_FIRST) { it.at to it.id }).map { e ->
+        val c = own[e.id]
+        when {
+            c == null -> clip(e)
+            // what this device knows of it says more; the place only when it's another
+            Math.round(c.stopped) == e.stopped -> c
+            else -> c.copy(stopped = e.stopped.toDouble(), length = if (c.length > 0) c.length else e.length.toDouble())
+        }
+    })
+}
+
+/** Per list (liked songs, liked videos, channels, then each playlist): how many `local` newly removes, and how many the snapshot had. */
 private fun losses(snapshot: Docs, local: Docs): List<Pair<Int, Int>> {
-    fun newlyGone(had: SyncSet<TrackEntry>, now: SyncSet<TrackEntry>): Int {
+    fun <E : Entry<E>> newlyGone(had: SyncSet<E>, now: SyncSet<E>): Int {
         val ids = had.items.map { it.id }.toSet()
         return now.gone.count { it.id in ids }
     }
     val live = snapshot.index.items.map { it.id }.toSet()
     val deleted = local.index.gone.map { it.id }.filter { it in live }.toSet()
-    val out = mutableListOf(newlyGone(snapshot.favorites, local.favorites) to snapshot.favorites.items.size)
+    val out = mutableListOf(
+        newlyGone(snapshot.favorites, local.favorites) to snapshot.favorites.items.size,
+        newlyGone(snapshot.videos.liked, local.videos.liked) to snapshot.videos.liked.items.size,
+        newlyGone(snapshot.channels, local.channels) to snapshot.channels.items.size,
+    )
     for ((pid, had) in snapshot.lists) {
         val lost = if (pid in deleted) had.set.items.size else local.lists[pid]?.let { newlyGone(had.set, it.set) } ?: 0
         out += lost to had.set.items.size
@@ -506,7 +606,7 @@ private fun losses(snapshot: Docs, local: Docs): List<Pair<Int, Int>> {
     return out
 }
 
-/** Songs this sync would remove from every device: from liked songs and playlists, and all of a deleted playlist. */
+/** What this sync would remove from every device: from what you liked, your channels and playlists, and all of a deleted playlist. */
 fun removals(snapshot: Docs, local: Docs) = losses(snapshot, local).sumOf { it.first }
 
 /** Whether to ask before publishing: more than 20 removals, or more than half of a list of at least 10. */
@@ -550,6 +650,10 @@ fun fingerprint(lib: Library): Long {
     tracks(fb.unliked)
     strs(fb.hidden); strs(fb.hiddenArtists); strs(fb.hiddenGenres)
     str(lib.profile.name); str(lib.profile.picture)
+    // where a video stopped is left out: it changes all along, and goes with a pause or the next sync
+    for (clips in listOf(lib.watched, lib.watchLater, lib.liked)) strs(clips.map { it.id })
+    strs(lib.channels.flatMap { listOf(it.id, it.name, it.avatar.orEmpty()) })
+    strs(lib.disliked); strs(fb.hiddenVideos); strs(fb.hiddenChannels)
     out.flush()
     return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())).long
 }
@@ -699,7 +803,10 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
     if ("profile" in held) merged.profile = was
     val full = fullDue(st, now)
     val names = listOf("favorites", "feedback", "playlists") + listOf("profile").filter { merged.profile != ProfileDoc() } +
-        listOf("recent").filter { merged.recent != SyncSet<TrackEntry>() } + merged.lists.keys.map { "playlist:$it" }
+        listOf("recent").filter { merged.recent != SyncSet<TrackEntry>() } +
+        // like the history: nothing goes out for a side of the app you don't use
+        listOf("channels").filter { merged.channels != SyncSet<ChannelEntry>() } + listOf("videos").filter { merged.videos != VideosDoc() } +
+        listOf("watched").filter { merged.watched != SyncSet<ClipEntry>() } + merged.lists.keys.map { "playlist:$it" }
     // compared as this build writes both, so field order or an unknown field on the relay doesn't count as a change
     fun stale(name: String) = full || merged.docJson(name, now) != (if (name in remote) theirs.docJson(name, now) else null)
     val publish = names.filter { it !in held && !(listsHeld && it.startsWith("playlist:")) && stale(it) }
@@ -709,10 +816,12 @@ fun cycle(lib: Library, st: SyncState, remote: Map<String, String>, now: Long, c
 }
 
 /** Takes back from the last sync what an older Sonavelt left out when it saved the library: without this the gap would
- *  read as your profile removed and your playlists unpinned, here and then on every device. */
+ *  read as your profile and videos removed and your playlists unpinned, here and then on every device. */
 fun restoreDropped(lib: Library, snapshot: Docs) {
     if ("profile" in lib.dropped) lib.profile = Profile(snapshot.profile.name.value, snapshot.profile.picture.value)
     if ("pinned" in lib.dropped) lib.pinned = snapshot.index.items.filter { it.pinned && it.name in lib.playlists }.map { it.name }.toMutableSet()
+    // nothing there yet when this is the first start since YouTube mode came
+    if ("channels" in lib.dropped && Triple(snapshot.channels, snapshot.videos, snapshot.watched) != Triple(SyncSet<ChannelEntry>(), VideosDoc(), SyncSet<ClipEntry>())) applyVideos(snapshot, lib)
 }
 
 private fun <E : Entry<E>> unremove(local: SyncSet<E>, snap: SyncSet<E>): SyncSet<E> {
@@ -732,6 +841,12 @@ fun keepRemoved(lib: Library, snapshot: Docs, now: Long) {
         local.lists.mapValuesTo(byId<ListDoc>()) { (pid, l) -> snapshot.lists[pid]?.let { l.copy(set = unremove(l.set, it.set)) } ?: l },
         local.profile,
         local.recent,
+        unremove(local.channels, snapshot.channels),
+        local.videos.let { a ->
+            val b = snapshot.videos
+            VideosDoc(unremove(a.later, b.later), unremove(a.liked, b.liked), unremove(a.disliked, b.disliked), unremove(a.hidden, b.hidden), unremove(a.hiddenChannels, b.hiddenChannels))
+        },
+        local.watched,
     )
     apply(merge(kept, snapshot), lib)
 }

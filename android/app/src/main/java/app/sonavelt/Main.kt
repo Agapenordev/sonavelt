@@ -132,6 +132,7 @@ fun Root(app: AppState) {
             }
             Toast(app)
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
+            app.clipMenu?.let { c -> BackHandler { app.clipMenu = null }; ClipSheet(app, c) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
             app.listMenu?.let { v -> BackHandler { app.listMenu = null }; PlaylistSheet(app, v) }
             if (app.notices) { BackHandler { app.notices = false }; NoticesSheet(app) }
@@ -161,7 +162,11 @@ private fun Screen(app: AppState, view: View) = when (view) {
     is View.Album -> AlbumPage(app, view.name)
     View.Videos -> VideosPage(app)
     View.VideoSearch -> VideoSearchPage(app)
-    View.Watched -> WatchedPage(app)
+    View.Subscriptions -> SubscriptionsPage(app)
+    View.Channels -> ChannelsPage(app)
+    View.You -> YouPage(app)
+    View.Watched, View.Later, View.Liked -> KeptPage(app, view)
+    is View.Channel -> ChannelPage(app, view.id)
     is View.Watch -> WatchPage(app)
 }
 
@@ -247,7 +252,7 @@ fun LiveMark(app: AppState) {
 private fun Tabs(app: AppState) {
     val root = app.stack.first()
     Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(top = 6.dp, bottom = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        val tabs = if (app.onVideos) listOf(Triple(Ic.HOUSE, "Home", "videos"), Triple(Ic.CLOCK_COUNTER_CLOCKWISE, "History", "watched"))
+        val tabs = if (app.onVideos) listOf(Triple(Ic.HOUSE, "Home", "videos"), Triple(Ic.MONITOR_PLAY, "Subscriptions", "subscriptions"), Triple(Ic.USER, "You", "you"))
         else listOf(Triple(Ic.HOUSE, "Home", "home"), Triple(Ic.MAGNIFYING_GLASS, "Search", "search"), Triple(Ic.COMPASS, "Discover", "discover"), Triple(Ic.RADIO, "Radio", "radio"), Triple(Ic.BOOKS, "Library", "library"))
         for ((v, tab) in (if (app.onVideos) VIDEO_TABS else TABS).zip(tabs)) {
             val (glyph, label, mark) = tab
@@ -415,7 +420,7 @@ private fun Notice(glyph: String, color: androidx.compose.ui.graphics.Color, tit
 /** Asks before a sync removes many songs from every device; syncs wait for the answer, so it stays until one is given. */
 @Composable
 private fun SyncAskSheet(app: AppState, n: Int) = Sheet(null) {
-    T("Remove $n songs from all your devices?", 22, TEXT, SemiBold, lines = 3)
+    T("Remove $n items from all your devices?", 22, TEXT, SemiBold, lines = 3)
     Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Remove", white(26), TEXT) { app.answerSync(remove = true) }
         Pill("Keep them", TEXT, INK) { app.answerSync(remove = false) }

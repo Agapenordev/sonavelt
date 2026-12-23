@@ -96,6 +96,24 @@
         "playlists": {"v":1,"set":{"items":[{"id":"0123456789abcdef","at":1766300001,"name":"Run","pinned":false,"cover":null}],"gone":[]}},
         "playlist:0123456789abcdef": {"v":1,"order_at":1766300005,"order":["y:2","y:1"],"set":{"items":[{"id":"y:1","at":1766300001,"title":"One","artist":"Band","duration":null,"album":null,"art":null},{"id":"y:2","at":1766300001,"title":"Two","artist":"Band","duration":null,"album":null,"art":null}],"gone":[]}}
       }
+    },
+    {
+      "name": "videos_channels_and_places",
+      "local": {
+        "channels": {"v": 1, "set": {"items": [{"id": "UCa", "at": 1766300001, "name": "One", "avatar": null}, {"id": "UCb", "at": 1766300002, "name": "Two", "avatar": null}], "gone": []}},
+        "videos": {"v": 1, "later": {"items": [{"id": "v1", "at": 1766300001, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 0}], "gone": []}, "liked": {"items": [], "gone": []}, "disliked": {"items": [{"id": "v9", "at": 1766300001}], "gone": []}, "hidden": {"items": [], "gone": []}, "hidden_channels": {"items": [], "gone": []}},
+        "watched": {"v": 1, "set": {"items": [{"id": "v1", "at": 1766300005, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 100}, {"id": "v2", "at": 1766300002, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 50}], "gone": [{"id": "v4", "at": 1766300004}]}}
+      },
+      "remote": {
+        "channels": {"v": 1, "set": {"items": [{"id": "UCa", "at": 1766300001, "name": "One", "avatar": "https://a.example/p.jpg"}], "gone": [{"id": "UCb", "at": 1766300003}]}},
+        "videos": {"v": 1, "later": {"items": [], "gone": [{"id": "v1", "at": 1766300002}]}, "liked": {"items": [{"id": "v2", "at": 1766300001, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 0}], "gone": []}, "disliked": {"items": [], "gone": []}, "hidden": {"items": [], "gone": []}, "hidden_channels": {"items": [], "gone": []}},
+        "watched": {"v": 1, "set": {"items": [{"id": "v1", "at": 1766300003, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 400}, {"id": "v2", "at": 1766300002, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 70}, {"id": "v4", "at": 1766300003, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 9}], "gone": []}}
+      },
+      "expected": {
+        "channels": {"v": 1, "set": {"items": [{"id": "UCa", "at": 1766300001, "name": "One", "avatar": "https://a.example/p.jpg"}], "gone": [{"id": "UCb", "at": 1766300003}]}},
+        "videos": {"v": 1, "later": {"items": [], "gone": [{"id": "v1", "at": 1766300002}]}, "liked": {"items": [{"id": "v2", "at": 1766300001, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 0}], "gone": []}, "disliked": {"items": [{"id": "v9", "at": 1766300001}], "gone": []}, "hidden": {"items": [], "gone": []}, "hidden_channels": {"items": [], "gone": []}},
+        "watched": {"v": 1, "set": {"items": [{"id": "v1", "at": 1766300005, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 100}, {"id": "v2", "at": 1766300002, "title": "T", "channel": "Someone", "channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "avatar": null, "length": 600, "stopped": 70}], "gone": [{"id": "v4", "at": 1766300004}]}}
+      }
     }
   ],
   "cycle": [

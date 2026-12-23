@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -452,8 +453,10 @@ class PortTest {
             f(avc, 1920, 1080, "avc1080"), f(avc, 1280, 720, "avc720"), f(vp9, 720, 1280, "upright720"),
             f("""video/webm; codecs=\"vp09.02.51\"""", 1280, 720, "hdr"), f("""audio/webm; codecs=\"opus\"""", 0, 0, "sound"),
         ).joinToString()}]}}""")
-        assertEquals(listOf("upright720", "avc720"), bestVideo(answer, 720))
+        assertEquals(listOf("upright720", "avc720"), bestVideo(answer, 720).map { it.url })
         assertEquals("the smallest there is", 1, bestVideo(answer, 144).size)
+        val all = bestVideo(answer, QUALITY_MOST)
+        assertEquals(listOf(720, 1080, 720, 720), listOf(0, 1440, 1000, 144).map { pictureFor(all, it)!!.height })
     }
 
     @Test fun linksToVideosAreRecognized() {
@@ -486,6 +489,12 @@ class PortTest {
         assertEquals(Clip("aaaaaaaaaaa", "Title", "Someone", "", null, "3.7M views", "4 years ago", 301.0), c)
     }
 
+    @Test fun aVideoBySeveralChannelsIsTheFirstOnes() {
+        fun one(id: String, name: String) = """{"listItemViewModel":{"title":{"content":"$name","commandRuns":[{"onTap":{"browseEndpoint":{"browseId":"$id"}}}]},
+            "subtitle":{"content":"\u200e\u2068@one\u2069 \u2022 \u206812M subscribers\u2069"},"leadingAccessory":{"avatarViewModel":{"image":{"sources":[{"url":"https://a.example/p.jpg"}]}}}}}"""
+        assertEquals(Channel(a24, "One", "https://a.example/p.jpg", subscribers = "12M subscribers"), maker(JSONObject("""{"navigationEndpoint":{"listItems":[${one(a24, "One")},${one(b24, "Two")}]}}""")))
+    }
+
     @Test fun descriptionLinksKeepTheirPlaceAfterAnEmoji() {
         fun watch(id: String) = """{"innertubeCommand":{"watchEndpoint":{"videoId":"$id","startTimeSeconds":62}}}"""
         val web = """{"innertubeCommand":{"urlEndpoint":{"url":"https://www.youtube.com/redirect?event=x&q=https%3A%2F%2Fexample.com%2Fa"}}}"""
@@ -513,5 +522,140 @@ class PortTest {
     @Test fun watchedVideosAreKept() {
         val lib = Library().apply { watched.add(Clip("aaaaaaaaaaa", "Title", avatar = "https://example.com/a.jpg", length = 60.0)) }
         assertEquals(lib.watched, Library.json.decodeFromString<Library>(Library.json.encodeToString(lib)).watched)
+    }
+
+    private val a24 = "UCaaaaaaaaaaaaaaaaaaaaaa"
+    private val b24 = "UCbbbbbbbbbbbbbbbbbbbbbb"
+
+    @Test fun aChannelsFeedIsRead() {
+        val c = parseFeed("""<feed><title>Videos</title><entry><id>yt:video:aaaaaaaaaaa</id><yt:videoId>aaaaaaaaaaa</yt:videoId>
+            <yt:channelId>$a24</yt:channelId><title>Salt &amp; &quot;pepper&quot;</title><author><name>Someone</name></author>
+            <published>2026-12-15T14:00:01+00:00</published><media:group><media:title>x</media:title>
+            <media:statistics views="1383287"/></media:group></entry><entry><title>broken</title></entry></feed>""").single()
+        assertEquals(Clip("aaaaaaaaaaa", "Salt & \"pepper\"", "Someone", a24, views = "1.3M views", published = 1_797_343_201), c)
+        assertEquals("2 hours ago", c.aged(1_797_343_201 + 7300))
+    }
+
+    @Test fun timesAndCountsInWords() {
+        assertEquals(listOf("just now", "1 minute ago", "1 day ago", "1 week ago", "1 year ago"), listOf(5L, 60, 86_400, 86_400 * 8, 86_400 * 400).map { Clip("a", published = 1).aged(1 + it) })
+        assertEquals(listOf("999", "1K", "1.4K", "23K", "2M", "34M"), listOf(999L, 1000, 1499, 23_456, 2_000_000, 34_567_890).map(::short))
+        assertEquals(listOf("1.8B views", "No views"), listOf("1,848,951,425 views", "No views").map(::brief))
+    }
+
+    @Test fun commentsAreReadWithTheirRepliesAndMarks() {
+        fun more(t: String) = """{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"$t"}}}}"""
+        fun body(id: String) = """{"payload":{"commentEntityPayload":{"properties":{"commentId":"$id","content":{"content":"Hi"},"publishedTime":"1 day ago"},
+            "author":{"displayName":"@me","channelId":"UCx","isCreator":true},"toolbar":{"likeCountNotliked":"12"}}}}"""
+        val c = parseComments(JSONObject("""{"items":[{"continuationItems":[{"commentsHeaderRenderer":{"countText":{"runs":[{"text":"1,946"},{"text":" Comments"}]},
+            "sortMenu":{"subMenuItems":[{"title":"Top","serviceEndpoint":{"continuationCommand":{"token":"top"}}}]}}}]},
+            {"continuationItems":[{"commentThreadRenderer":{"replies":{"commentRepliesRenderer":{"contents":[${more("replies")}],"viewReplies":{"buttonRenderer":{"text":{"runs":[{"text":"3 replies"}]}}}}},
+            "commentViewModel":{"commentViewModel":{"commentId":"a","toolbarStateKey":"ka","pinnedText":"Pinned"}}}},${more("next")}]}],
+            "mutations":[${body("a")},{"payload":{"engagementToolbarStateEntityPayload":{"key":"ka","heartState":"TOOLBAR_HEART_STATE_HEARTED"}}}]}"""))
+        assertEquals(listOf("1,946", "next", listOf("Top" to "top")), listOf(c.count, c.more, c.orders))
+        assertEquals(listOf(Comment("a", "@me", "UCx", null, "Hi", "1 day ago", "12", "3 replies" to "replies", pinned = true, creator = true, heart = true)), c.list)
+        val replies = parseComments(JSONObject("""{"continuationItems":[{"commentViewModel":{"commentId":"b"}}],"mutations":[${body("b")}]}"""))
+        assertEquals(listOf(1, null), listOf(replies.list.size, replies.more))
+    }
+
+    private fun comment(id: String) = Comment(id, replies = "1 reply" to "r$id")
+
+    @Test fun commentsGoOnAndChangeOrder() {
+        val t = Talk()
+        assertEquals("first", t.ask(Part.Order(0), "first"))
+        assertNull("already on its way", t.ask(Part.Order(0), "first"))
+        t.answer(Part.Order(0), Result.success(Comments("5", listOf(comment("a")), "m", listOf("Top" to "top", "Newest" to "new"))))
+        assertEquals("m", t.ask(Part.More, "first"))
+        t.answer(Part.More, Result.success(Comments(list = listOf(comment("a"), comment("b")))))
+        assertEquals(listOf(2, null), listOf(t.all.list.size, t.ask(Part.More, "first")))
+        assertEquals("new", t.ask(Part.Order(1), "first"))
+        t.answer(Part.Order(1), Result.success(Comments(list = listOf(comment("b")))))
+        assertEquals(listOf(1, "5", 2, 1), listOf(t.order, t.all.count, t.all.orders.size, t.all.list.size))
+    }
+
+    @Test fun repliesAreAskedForOnceAndGoOn() {
+        val t = Talk().apply { ask(Part.Order(0), "first"); answer(Part.Order(0), Result.success(Comments(list = listOf(comment("a"))))) }
+        val part = Part.Replies("a")
+        assertTrue(t.fold("a"))
+        assertEquals("ra", t.ask(part, ""))
+        assertNull(t.ask(part, ""))
+        t.answer(part, Result.success(Comments(list = listOf(comment("x")), more = "more")))
+        assertEquals("more", t.ask(part, ""))
+        assertFalse("closed, and there when opened again", t.fold("a") || t.fold("a"))
+    }
+
+    @Test fun subtitlesAreReadAndShownByTime() {
+        val cues = parseSubtitles("""<?xml version="1.0"?><transcript><text start="0.5" dur="2">Don&amp;#39;t
+ stop</text><text start="2" dur="3">two</text><text start="4" dur="1"> </text><text start="9" dur="1">last</text></transcript>""")
+        fun shown(at: Double) = cuesAt(cues, at).map { it.text }
+        for (t in listOf(0.1, 6.0, 20.0)) assertEquals(emptyList<String>(), shown(t))
+        assertEquals(listOf("Don't\nstop"), shown(1.0))
+        assertEquals(listOf("Don't\nstop", "two"), shown(2.2))
+        assertEquals(listOf("two"), shown(3.0))
+        assertEquals(listOf("last"), shown(9.0))
+        assertEquals(emptyList<Cue>(), cuesAt(emptyList(), 1.0))
+    }
+
+    @Test fun yourLanguageIsFoundAgainInTheSameKindFirst() {
+        val all = listOf(Caption("de"), Caption("en", auto = true), Caption("en-GB"))
+        assertEquals("en-GB", pickCaption(all, "en")?.lang)
+        assertEquals("en", pickCaption(all.take(2), "en-US")?.lang)
+        assertEquals("en:auto", pickCaption(all, "en:auto")?.key)
+        assertNull(pickCaption(all, "fr"))
+        assertNull(pickCaption(all, ""))
+    }
+
+    @Test fun channelsAreReadFromEveryKindOfFile() {
+        val both = listOf(Channel(a24, "One, \"two\""), Channel(b24, "Three & four"))
+        val csv = "Channel Id,Channel Url,Channel Title\n$a24,http://www.youtube.com/channel/$a24,\"One, \"\"two\"\"\"\n$b24,http://www.youtube.com/channel/$b24,Three & four\n\n"
+        assertEquals(both, readChannels(csv))
+        assertEquals(both, readChannels("""{"app_version":"0.27","subscriptions":[{"service_id":0,"url":"https://www.youtube.com/channel/$a24","name":"One, \"two\""},
+            {"service_id":1,"url":"https://soundcloud.com/x","name":"No"},{"service_id":0,"url":"https://www.youtube.com/channel/$b24","name":"Three & four"}]}"""))
+        assertEquals(both, readChannels("""{"_id":"allChannels","subscriptions":[{"id":"$a24","name":"One, \"two\""}]}
+{"subscriptions":[{"id":"$b24","name":"Three & four"},{"id":"$a24","name":"again"}]}"""))
+        assertEquals(both, readChannels("""<opml><outline text="x"><outline text="One, &quot;two&quot;" type="rss" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$a24"/>
+            <outline title="Three &amp; four" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=$b24"/></outline></opml>"""))
+        val zip = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(zip).use { z -> for ((name, text) in listOf("Takeout/comments.csv" to "Comment ID,Channel ID\nx,$a24", "Takeout/abos.csv" to csv)) { z.putNextEntry(java.util.zip.ZipEntry(name)); z.write(text.toByteArray()) } }
+        assertEquals(both, importChannels(zip.toByteArray().inputStream()))
+        assertEquals(both, importChannels(csv.byteInputStream()))
+        assertThrows(java.io.IOException::class.java) { importChannels("".byteInputStream()) }
+    }
+
+    @Test fun otherTablesOfAnExportAreNoChannels() {
+        for (s in listOf("Comment ID,Channel ID,Text\nx,$a24,hello\n$a24,2024-01-01,hello", "", "{\"a\":1}", "{broken")) assertEquals(s, emptyList<Channel>(), readChannels(s))
+    }
+
+    @Test fun newVideosComeNewestFirstAndMarkTheirChannel() {
+        val all = listOf(Channel(a24), Channel(b24))
+        fun v(id: String, published: Long) = Clip(id, published = published)
+        val n = News()
+        assertEquals(2, n.due(all, 1000).size)
+        n.add(listOf(a24 to listOf(v("1", 10), v("2", 5)), b24 to listOf(v("3", 7))), 1000)
+        assertEquals(listOf("1", "3", "2"), n.list(all).map { it.id })
+        assertTrue("what was there when you came is no news", n.due(all, 1000 + NEWS_FRESH - 1).isEmpty() && n.complete(all) && !n.unseen(a24))
+        n.add(listOf(a24 to listOf(v("4", 2000))), 2100)
+        assertTrue(n.unseen(a24) && !n.unseen(b24) && n.saw(a24, 2200) && !n.unseen(a24))
+        assertEquals("a channel you left takes its videos along", 1, n.list(all.drop(1)).size)
+        assertEquals(n.list(all), Library.json.decodeFromString<News>(n.json()).list(all))
+    }
+
+    @Test fun aVideoGoesOnWhereItStoppedUnlessItWasNearlyOver() {
+        fun at(stopped: Double, length: Double = 600.0) = resumeAt(Clip("a", length = length, stopped = stopped))
+        assertEquals(listOf(0.0, 0.0, 100.0, 0.0, 0.0), listOf(at(0.0), at(9.0), at(100.0), at(590.0), at(20.0, 30.0)))
+    }
+
+    @Test fun hiddenAndDislikedVideosAreNotOffered() {
+        val lib = Library()
+        val c = Clip("a", channelId = "c")
+        assertTrue(wanted(lib, c))
+        lib.disliked += "a"
+        assertFalse(wanted(lib, c))
+        lib.disliked.clear(); lib.feedback.hiddenChannels += "c"
+        assertFalse(wanted(lib, c))
+    }
+
+    @Test fun theChapterOfAMoment() {
+        val all = listOf(Chapter("Start", 0.0), Chapter("Middle", 60.0))
+        assertEquals(listOf("Start", "Middle", null), listOf(chapterAt(all, 59.9), chapterAt(all, 60.0), chapterAt(emptyList(), 5.0)).map { it?.title })
     }
 }

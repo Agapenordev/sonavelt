@@ -696,7 +696,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                     }
                     Panel("Recommendations") {
                         val fb = app.lib.feedback
-                        SettingRow("What you've hidden", "${count(fb.hidden.size, "song")} and ${count(fb.hiddenArtists.size, "artist")} hidden from Home, ${count(fb.unliked.size, "song")} un-hearted") {
+                        SettingRow("What you've hidden", "${count(fb.hidden.size, "song")} and ${count(fb.hiddenArtists.size, "artist")} hidden from Home, ${count(fb.unliked.size, "song")} un-hearted" + if (fb.hiddenVideos.isEmpty() && fb.hiddenChannels.isEmpty()) "" else ". On YouTube, ${count(fb.hiddenVideos.size, "video")} and ${count(fb.hiddenChannels.size, "channel")}") {
                             Pill("Reset", white(26), TEXT) { app.resetFeedback() }
                         }
                         SettingRow("Blocked genres", "Never recommended, and hidden from radio lists", below = true) {

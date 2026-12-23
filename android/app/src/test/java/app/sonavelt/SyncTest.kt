@@ -370,6 +370,46 @@ class SyncTest {
         assertEquals(relay, syncOnce(b, sb, relay, 70))
     }
 
+    @Test fun videosAndChannelsTravelWithWhereYouStopped() {
+        fun clip(id: String, stopped: Double = 0.0) = Clip(id, id, views = "5 views", length = 600.4, stopped = stopped)
+        fun channel(id: String) = Channel(id, id)
+        val a = Library(); val b = Library()
+        val sa = SyncState(); val sb = SyncState()
+        fun through(lib: Library, st: SyncState, relay: Map<String, String>, now: Long) =
+            relay + (cycle(lib, st, relay, now, false) as Cycle.Done).publish.associateWith { st.snapshot.docJson(it, now)!! }
+        assertFalse("nothing of YouTube, nothing to send", "videos" in through(a, sa, emptyMap(), 5))
+        a.channels += listOf(channel("c1"), channel("c2"))
+        a.watched += listOf(clip("v1", 100.3), clip("v2"))
+        a.watchLater += clip("v3"); a.liked += clip("v1"); a.disliked += "bad"
+        a.feedback.hiddenChannels += "c9"
+        b.channels += listOf(channel("c2"), channel("c3"))
+        var relay = through(a, sa, emptyMap(), 10)
+        relay = through(b, sb, relay, 20)
+        relay = through(a, sa, relay, 30)
+        fun ids(l: Library) = l.channels.map { it.id }.toSet()
+        assertEquals(setOf("c1", "c2", "c3"), ids(a)); assertEquals(ids(a), ids(b))
+        assertEquals(listOf(100.0, 600.0, "v2"), listOf(b.watched[0].stopped, b.watched[0].length, b.watched[1].id))
+        assertEquals("what this device knows stays", listOf("5 views", 100.3), listOf(a.watched[0].views, a.watched[0].stopped))
+        assertEquals(listOf("v3", "v1", a.disliked, a.feedback.hiddenChannels), listOf(b.watchLater[0].id, b.liked[0].id, b.disliked, b.feedback.hiddenChannels))
+        // going on with it on the other device moves the place, and the video to the top
+        b.watched[1] = b.watched[1].copy(stopped = 50.0)
+        b.watched[0] = b.watched[0].copy(stopped = 300.0)
+        b.channels.removeAll { it.id == "c1" }
+        relay = through(b, sb, relay, 40)
+        relay = through(a, sa, relay, 50)
+        assertEquals(listOf(300.0, 50.0), a.watched.map { it.stopped })
+        assertEquals(ids(b), ids(a))
+        a.watched.clear()
+        relay = through(a, sa, relay, 60)
+        relay = through(b, sb, relay, 70)
+        assertTrue(b.watched.isEmpty())
+        assertEquals("a quiet round changes nothing", relay, through(a, sa, relay, 80))
+        // a Sonavelt from before YouTube mode saved the library: what it left out isn't a removal
+        val old = Library().apply { dropped = setOf("channels") }
+        restoreDropped(old, sa.snapshot)
+        assertEquals(ids(a) to 1, ids(old) to old.watchLater.size)
+    }
+
     @Test fun fixtureMergeCases() {
         // Gradle runs unit tests in android/app; the fixture is the desktop's
         val fixture = Json.parseToJsonElement(File("../../src/sync_fixture.json").readText()).jsonObject

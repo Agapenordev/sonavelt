@@ -68,23 +68,29 @@ sealed interface View {
     data class Artist(val name: String) : View
     data class Album(val name: String) : View
     data class SettingsCat(val cat: Category) : View
-    /** YouTube mode: its home page, search, history, and a video. */
+    /** YouTube mode: its home page and search, what your channels put out, what you keep, a channel, and a video. */
     data object Videos : View
     data object VideoSearch : View
+    data object Subscriptions : View
+    data object Channels : View
+    data object You : View
     data object Watched : View
+    data object Later : View
+    data object Liked : View
+    data class Channel(val id: String) : View
     data class Watch(val clip: Clip) : View
 
     /** On the YouTube side (true) or the music side; Settings belongs to both. */
     val videos: Boolean? get() = when (this) {
         Settings, is SettingsCat -> null
-        Videos, VideoSearch, Watched, is Watch -> true
+        Videos, VideoSearch, Subscriptions, Channels, You, Watched, Later, Liked, is Channel, is Watch -> true
         else -> false
     }
 }
 
 /** The bottom tabs, in the order they sit: a page slides in from the side its tab is on. */
 val TABS = listOf(View.Home, View.YouTube, View.Discover, View.Radio, View.Library)
-val VIDEO_TABS = listOf(View.Videos, View.Watched)
+val VIDEO_TABS = listOf(View.Videos, View.Subscriptions, View.You)
 
 enum class DiscoverTab { Artists, Songs, Albums }
 
@@ -283,6 +289,8 @@ class AppState(val ctx: Context) {
     var home by mutableStateOf(Home.load(homeFile))
     var picker by mutableStateOf<String?>(null)
     var menu by mutableStateOf<TrackMenu?>(null)
+    /** The video whose menu is open */
+    var clipMenu by mutableStateOf<Clip?>(null)
     var level by mutableFloatStateOf(0f)
     val aura = Aura()
     var cacheBytes by mutableStateOf<Long?>(null)
@@ -453,6 +461,7 @@ class AppState(val ctx: Context) {
         when (val v = view) {
             is View.Watch -> tube.play(v.clip)
             View.Videos -> tube.freshFeed()
+            is View.Channel -> tube.channel(v.id)
             View.Discover -> discover(discoverTab)
             is View.Artist -> {
                 findArtistPhotos(listOf(v.name))
@@ -642,13 +651,79 @@ class AppState(val ctx: Context) {
 
     fun watchedVideo(c: Clip) {
         if (private) return
-        raw.watched.removeAll { it.id == c.id }
-        raw.watched.add(0, c)
-        while (raw.watched.size > 200) raw.watched.removeAt(raw.watched.lastIndex)
+        val old = raw.watched.firstOrNull { it.id == c.id }
+        raw.watched.remove(old)
+        raw.watched.add(0, c.copy(stopped = old?.stopped ?: 0.0))
+        while (raw.watched.size > WATCHED) raw.watched.removeAt(raw.watched.lastIndex)
         changed()
     }
-    /** One of the videos you watched, or all of them. */
-    fun forgetWatched(id: String?) { if (id == null) raw.watched.clear() else raw.watched.removeAll { it.id == id }; changed() }
+
+    /** Where a video in the history was left. True when that's news. */
+    fun stoppedAt(id: String, at: Double, length: Double): Boolean {
+        val i = raw.watched.indexOfFirst { it.id == id && kotlin.math.abs(it.stopped - at) > 1 }
+        if (i < 0) return false
+        // the player's length is a little off the one lists show
+        raw.watched[i] = raw.watched[i].let { it.copy(stopped = at, length = if (it.length > 0) it.length else length) }
+        changed()
+        return true
+    }
+
+    /** One of the videos you watched, saved or liked, or all of them. */
+    fun forgetClip(list: MutableList<Clip>, id: String?) { if (id == null) list.clear() else list.removeAll { it.id == id }; changed() }
+
+    fun like(c: Clip) {
+        raw.disliked.remove(c.id)
+        if (!raw.liked.removeAll { it.id == c.id }) raw.liked.add(0, c)
+        changed()
+    }
+
+    fun dislike(c: Clip) {
+        raw.liked.removeAll { it.id == c.id }
+        if (!raw.disliked.remove(c.id)) raw.disliked.add(0, c.id)
+        changed()
+    }
+
+    fun later(c: Clip) {
+        val had = raw.watchLater.removeAll { it.id == c.id }
+        if (!had) raw.watchLater.add(0, c)
+        toast(if (had) "Removed from Watch later" else "Saved to Watch later")
+        changed()
+    }
+
+    fun subscribed(id: String) = lib.channels.any { it.id == id }
+
+    fun subscribe(c: Channel) {
+        val had = raw.channels.removeAll { it.id == c.id }
+        if (!had) raw.channels.add(0, c)
+        toast(if (had) "Unsubscribed from ${c.name}" else "Subscribed to ${c.name}")
+        changed()
+        tube.channelsChanged()
+    }
+
+    /** Add the channels in a file with subscriptions from another app. */
+    fun importSubscriptions(uri: Uri) = task("channels-file") {
+        io { (ctx.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't open the file")).use(::importChannels) }.onSuccess { found ->
+            val new = found.filter { c -> raw.channels.none { it.id == c.id } }
+            raw.channels += new
+            toast(if (new.isEmpty()) "You're already subscribed to all of these" else "Subscribed to ${count(new.size, "channel")}")
+            changed()
+            tube.channelsChanged()
+        }.onFailure { toast(if (it is IOException) why(it) else "Couldn't open the file") }
+    }
+
+    fun hideVideo(c: Clip, wholeChannel: Boolean) {
+        val fb = raw.feedback
+        if (wholeChannel) {
+            if (c.channelId !in fb.hiddenChannels) fb.hiddenChannels.add(0, c.channelId)
+            toast("${c.channel.ifEmpty { "This channel" }} won't be recommended")
+        } else {
+            fb.hiddenVideos.add(0, c.id)
+            while (fb.hiddenVideos.size > 500) fb.hiddenVideos.removeAt(fb.hiddenVideos.lastIndex)
+            toast("Video hidden")
+        }
+        changed()
+        tube.leaveOutHidden()
+    }
 
     /** A Spotify or YouTube playlist link, saved as a playlist of the same songs. */
     fun importLink(url: String) {
@@ -1128,8 +1203,13 @@ class AppState(val ctx: Context) {
     fun closed() {
         open = false
         showPicture()
+        tube.keepPlace()
+        saveNow()
         syncClock.closed()
     }
+
+    /** Something sync carries that isn't worth a sync of its own while it changes all along: a video was paused. */
+    fun syncSoon() { if (sync != null) syncClock.edited(SystemClock.elapsedRealtime()) }
 
     /** Starts a sync when one is due, and notices changes to what sync carries. */
     private fun syncTick() {
@@ -1190,12 +1270,14 @@ class AppState(val ctx: Context) {
         val next = st.copy()
         val picture = raw.profile.picture
         val taste = SyncTaste(raw)
+        val channels = raw.channels.map { it.id }
         val publish = when (val c = cycle(raw, next, remote.docs, now, confirmed)) {
             is Cycle.Confirm -> { syncAsk = SyncAsk(st, remote, c.n); return }
             is Cycle.Done -> c.publish
         }
         changed()
         if (raw.profile.picture != picture) main.launch { showAvatar() }
+        if (raw.channels.map { it.id } != channels) tube.channelsChanged()
         if (taste.wantsNewPicks(SyncTaste(raw), syncAsked)) homeAgain = true
         syncAsked = false
         // the merge's own changes aren't edits to sync again
@@ -1347,6 +1429,7 @@ class AppState(val ctx: Context) {
             }
         }
         lastPos = position()
+        tube.tick(open)
         if (++saveClock % 15 == 0) saveNow()
         syncTick()
         if (asked != plays && lastPos >= 1 && player.isPlaying && !player.hasNextMediaItem() && keepsPlaying()) findSimilar()
