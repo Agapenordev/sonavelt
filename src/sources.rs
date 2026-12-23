@@ -31,12 +31,21 @@ pub fn tool(program: &str) -> Command {
     cmd
 }
 
+/// Most audio files one scan reads. Links are followed, so a link to a big tree (the root, a network share)
+/// would otherwise have every file's tags read.
+const MAX_SCAN: usize = 50_000;
+
 pub fn scan_folder(dir: &str) -> Vec<Track> {
+    scan_limited(dir, MAX_SCAN)
+}
+
+fn scan_limited(dir: &str, max: usize) -> Vec<Track> {
     let mut v: Vec<Track> = walkdir::WalkDir::new(shellexpand(dir))
         .follow_links(true)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|e| e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| AUDIO_EXT.contains(&x.to_lowercase().as_str())))
+        .take(max)
         .map(|e| {
             let stem = e.path().file_stem().unwrap_or_default().to_string_lossy().to_string();
             // untagged files: "Artist - Title" filenames, else the folder name as the artist
@@ -77,8 +86,14 @@ fn shellexpand(dir: &str) -> String {
 
 /// Search YouTube, or list a pasted video/playlist URL.
 pub fn youtube_search(query: &str, n: usize) -> Result<Vec<Track>, String> {
-    let target = if query.starts_with("http") { query.to_string() } else { format!("ytsearch{n}:{query}") };
+    let query = query.trim();
+    let target = if is_link(query) { query.to_string() } else { format!("ytsearch{n}:{query}") };
     yt_flat(&[&target])
+}
+
+/// A web address, not search text: "httpdocs - Song" is a search.
+fn is_link(text: &str) -> bool {
+    text.starts_with("https://") || text.starts_with("http://")
 }
 
 /// A song to find on YouTube: title, artist and length in seconds when known.
@@ -285,7 +300,8 @@ fn without_edition(title: &str) -> String {
 
 /// The songs of a release, from the YouTube Music album of that name. Kept in the cache folder.
 pub fn album_tracks(artist: &str, title: &str) -> Vec<Track> {
-    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("album-songs.json");
+    // v2: entries saved by the older, looser album match are not reused
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("album-songs-v2.json");
     let mut saved: HashMap<String, Vec<Track>> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let key = format!("{}/{}", crate::library::artist_key(artist), title.to_lowercase());
     if let Some(tracks) = saved.get(&key) {
@@ -309,13 +325,13 @@ fn youtube_album(artist: &str, title: &str) -> Vec<Track> {
     album.tracks.into_iter().map(|t| Track { album: Some(title.to_string()), ..t }).collect()
 }
 
-/// The album of exactly that name, else one whose name holds it ("Harlequin (Deluxe)"), else none:
-/// another album of theirs would play the wrong songs.
+/// The album of exactly that name, else one of that name with an edition after it ("Harlequin (Deluxe)"),
+/// else none: another album of theirs would play the wrong songs.
 fn closest_album(pages: Vec<AlbumPick>, title: &str) -> Option<AlbumPick> {
     let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let want = plain(title);
     let (exact, rest): (Vec<_>, Vec<_>) = pages.into_iter().partition(|a| plain(&a.title) == want);
-    exact.into_iter().next().or_else(|| rest.into_iter().find(|a| !want.is_empty() && plain(&a.title).contains(&want)))
+    exact.into_iter().next().or_else(|| rest.into_iter().find(|a| !want.is_empty() && plain(&without_edition(&a.title)) == want))
 }
 
 /// Each artist's best match, then each one's second, and so on, so every artist shows near the top;
@@ -344,13 +360,28 @@ fn mix_artists(mut found: Vec<(usize, usize, AlbumPick)>) -> Vec<AlbumPick> {
 /// The first `n` releases YouTube Music finds for `artist`.
 fn album_urls(artist: &str, n: usize) -> Vec<String> {
     let Ok(mut search) = youtube_command() else { return vec![] };
-    let q: String = artist.split_whitespace().collect::<Vec<_>>().join("+");
-    let Ok(out) =
-        search.args(["--flat-playlist", "-j", "--no-warnings", "-I", &format!("1:{n}")]).arg(format!("https://music.youtube.com/search?q={q}#albums")).output()
-    else {
+    let Ok(out) = search.args(["--flat-playlist", "-j", "--no-warnings", "-I", &format!("1:{n}")]).arg(album_search_url(artist)).output() else {
         return vec![];
     };
     String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["url"].as_str().map(str::to_string)).collect()
+}
+
+/// The YouTube Music search for a name. Its "&", "#" and "%" are escaped so they stay part of the query.
+fn album_search_url(text: &str) -> String {
+    format!("https://music.youtube.com/search?q={}#albums", query_value(text))
+}
+
+/// `text` as a URL query value: spaces as "+", everything outside the unreserved characters percent-encoded.
+fn query_value(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn album_page(url: &str, artist: &str) -> Option<AlbumPick> {
@@ -507,7 +538,7 @@ fn rank_related(lists: Vec<Vec<ArtistInfo>>, yours: &[(u64, String)]) -> Vec<(Ar
 
 /// A YouTube playlist's title, for saving it under the same name.
 pub fn youtube_playlist_title(url: &str) -> Option<String> {
-    let out = youtube_command().ok()?.args(["--flat-playlist", "-I", "1", "--no-warnings", "--print", "playlist_title", url]).output().ok()?;
+    let out = youtube_command().ok()?.args(["--flat-playlist", "-I", "1", "--no-warnings", "--print", "playlist_title", "--", url]).output().ok()?;
     let title = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
     (!title.is_empty() && title != "NA").then(|| crate::library::plain_text(&title))
 }
@@ -613,16 +644,25 @@ pub static PLAYER: std::sync::LazyLock<ureq::Agent> =
     std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).resolver(resolve).build());
 
 /// Remembers addresses: where a DNS server is down each lookup takes many seconds, longer than a request may.
+/// Forgotten after a few minutes, since a change of network can leave the old addresses unreachable.
 fn resolve(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    static FOUND: std::sync::Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>> = std::sync::Mutex::new(BTreeMap::new());
-    if let Some(found) = FOUND.lock().ok().and_then(|f| f.get(host).cloned()) {
+    static FOUND: std::sync::Mutex<BTreeMap<String, (std::time::Instant, Vec<std::net::SocketAddr>)>> = std::sync::Mutex::new(BTreeMap::new());
+    let now = std::time::Instant::now();
+    if let Some(found) = FOUND.lock().ok().and_then(|f| f.get(host).filter(|(at, _)| fresh(*at, now)).map(|(_, a)| a.clone())) {
         return Ok(found);
     }
     let found: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(host)?.collect();
     if let Ok(mut f) = FOUND.lock() {
-        f.insert(host.to_owned(), found.clone());
+        f.insert(host.to_owned(), (now, found.clone()));
     }
     Ok(found)
+}
+
+const ADDRESS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether an address looked up at `at` may still be used at `now`.
+fn fresh(at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(at) < ADDRESS_TTL
 }
 
 // Share a short-lived anonymous YouTube session in memory. Never read browser cookies.
@@ -1428,7 +1468,8 @@ pub fn clean_title(t: &Track) -> (String, String) {
     for c in plain(&t.title).chars() {
         match c {
             '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
+            // a closer with nothing open is part of the title (":)")
+            ')' | ']' if depth > 0 => depth -= 1,
             _ if depth == 0 => s.push(c),
             _ => {}
         }
@@ -1602,6 +1643,42 @@ mod tests {
         assert_eq!(pick(vec![a("Harlequin (Deluxe)"), a("Harlequin")], "Harlequin").as_deref(), Some("Harlequin"));
         assert_eq!(pick(vec![a("Chromatica"), a("Harlequin (Deluxe)")], "Harlequin").as_deref(), Some("Harlequin (Deluxe)"));
         assert_eq!(pick(vec![a("Chromatica")], "Harlequin"), None);
+        assert_eq!(pick(vec![a("Plus")], "Us"), None);
+        assert_eq!(pick(vec![a("Live at Wembley")], "Live"), None);
+        assert_eq!(pick(vec![a("Us (Deluxe)")], "Us").as_deref(), Some("Us (Deluxe)"));
+    }
+
+    #[test]
+    fn album_searches_keep_the_whole_name() {
+        assert_eq!(album_search_url("Simon & Garfunkel"), "https://music.youtube.com/search?q=Simon+%26+Garfunkel#albums");
+        assert_eq!(album_search_url("Sigur Rós #1"), "https://music.youtube.com/search?q=Sigur+R%C3%B3s+%231#albums");
+    }
+
+    #[test]
+    fn only_web_addresses_are_taken_as_links() {
+        assert!(is_link("https://youtu.be/x"));
+        assert!(is_link("http://example.com/a"));
+        assert!(!is_link("httpdocs - Song"));
+        assert!(!is_link("http"));
+    }
+
+    #[test]
+    fn remembered_addresses_expire() {
+        let at = std::time::Instant::now();
+        assert!(fresh(at, at + std::time::Duration::from_secs(299)));
+        assert!(!fresh(at, at + std::time::Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn scan_stops_at_its_limit() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-scan-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["A - a.mp3", "B - b.mp3", "C - c.mp3"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let found = scan_limited(dir.to_str().unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.len(), 2);
     }
 
     /// Run with `cargo test -- --ignored albums_live --nocapture`: needs the network and yt-dlp.
@@ -1730,6 +1807,10 @@ mod tests {
             ("Avicii - Wake Me Up", "Avicii", "Wake Me Up"),
         ] {
             assert_eq!(clean_title(&Track { title: title.into(), ..t.clone() }), (artist.into(), song.into()));
+        }
+        // a stray closer is text, and doesn't turn off the rest of the title
+        for (title, song) in [("Band - Hey :) Yeah", "Hey :) Yeah"), ("Band - Song :) (Official Video)", "Song :)")] {
+            assert_eq!(clean_title(&Track { title: title.into(), ..t.clone() }), ("Band".into(), song.into()));
         }
     }
 
