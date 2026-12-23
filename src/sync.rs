@@ -793,7 +793,12 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     for (i, t) in lib.recent.iter().enumerate().filter(|(_, t)| matches!(t.source, Source::Local(_))) {
         recent.insert(i.min(recent.len()), t.clone());
     }
+    // the saved place belongs to the last song played here
+    let was_first = lib.recent.first().map(Track::key);
     lib.recent = recent;
+    if lib.recent.first().map(Track::key) != was_first {
+        lib.resume = 0.0;
+    }
 
     lib.profile = Profile { name: merged.profile.name.value.clone(), picture: merged.profile.picture.value.clone() };
     apply_videos(merged, lib);
@@ -977,6 +982,36 @@ pub fn full_due(st: &SyncState, now: u64) -> bool {
     now.saturating_sub(st.last_full) > FULL_EVERY
 }
 
+/// A song this device added since its last sync that another device removed at or after the time it was stamped (this
+/// clock is behind): stamped just after that removal, so the re-add wins as it would with a clock that agrees.
+fn bump<E: Entry>(local: &mut Set<E>, snap: &Set<E>, theirs: &Set<E>) {
+    let old: HashSet<&str> = snap.items.iter().map(|e| e.id()).collect();
+    let gone: HashMap<&str, u64> = theirs.gone.iter().map(|g| (g.id.as_str(), g.at)).collect();
+    for e in local.items.iter_mut() {
+        let Some(&at) = gone.get(e.id()) else { continue };
+        if !old.contains(e.id()) && at >= e.at() {
+            e.set_at(at.saturating_add(1));
+        }
+    }
+}
+
+fn bump_readds(local: &mut Docs, snap: &Docs, theirs: &Docs) {
+    bump(&mut local.favorites, &snap.favorites, &theirs.favorites);
+    bump(&mut local.index, &snap.index, &theirs.index);
+    // history keeps its own rule (`diff_recent`): its first-sync times are ranks, not clock readings
+    let (f, s, t) = (&mut local.feedback, &snap.feedback, &theirs.feedback);
+    bump(&mut f.unliked, &s.unliked, &t.unliked);
+    bump(&mut f.hidden, &s.hidden, &t.hidden);
+    bump(&mut f.artists, &s.artists, &t.artists);
+    bump(&mut f.genres, &s.genres, &t.genres);
+    let empty: Set<TrackEntry> = Set::default();
+    for (pid, l) in local.lists.iter_mut() {
+        let old = snap.lists.get(pid).map_or(&empty, |s| &s.set);
+        let there = theirs.lists.get(pid).map_or(&empty, |t| &t.set);
+        bump(&mut l.set, old, there);
+    }
+}
+
 /// The library's changes since the last sync, merged with `remote` (json by doc name, as `relay::open` gives it)
 /// against the current library, so an edit made during the fetch survives. On `Done` the library and snapshot hold the
 /// merge, and `publish` names the docs the relays don't have as merged. A remote doc this build can't read is left out
@@ -1005,6 +1040,7 @@ pub fn cycle(lib: &mut Library, st: &mut SyncState, remote: &BTreeMap<String, St
     }
     let ids = lib.playlist_ids.clone();
     let mut local = diff(&view(lib, &st.snapshot), &st.snapshot, now);
+    bump_readds(&mut local, &st.snapshot, &theirs);
     // a device that joins takes the profile that is already there; its own only fills what that one lacks
     let (was, mine, there) = (&st.snapshot.profile, &mut local.profile, &theirs.profile);
     for (was, mine, there) in [(&was.name, &mut mine.name, &there.name), (&was.picture, &mut mine.picture, &there.picture)] {
@@ -1127,9 +1163,12 @@ fn state_path() -> std::path::PathBuf {
     dirs::config_dir().unwrap_or_default().join("sonavelt").join("sync.json")
 }
 
+/// Where an unreadable state file is kept: it holds this device's only copy of the key, so it is never written over.
+pub const UNREADABLE: &str = "sync.unreadable.json";
+
 impl SyncState {
-    /// `None` when there is no state file (sync is off) or it can't be read.
-    pub fn load() -> Option<Self> {
+    /// `Ok(None)` when sync is off. `Err` when the state file couldn't be read: it has been moved aside, and the message says so.
+    pub fn load() -> Result<Option<Self>, String> {
         Self::load_from(&state_path())
     }
 
@@ -1141,8 +1180,13 @@ impl SyncState {
         Self::forget_at(&state_path())
     }
 
-    fn load_from(p: &std::path::Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+    fn load_from(p: &std::path::Path) -> Result<Option<Self>, String> {
+        let data = match std::fs::read(p) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(set_aside(p)),
+        };
+        serde_json::from_slice(&data).map(Some).map_err(|_| set_aside(p))
     }
 
     fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
@@ -1185,6 +1229,14 @@ impl SyncState {
     }
 }
 
+/// Moves an unreadable state file out of the way and says where it went; sync stays off until the user turns it on again.
+fn set_aside(p: &std::path::Path) -> String {
+    match std::fs::rename(p, p.with_file_name(UNREADABLE)) {
+        Ok(()) => format!("Couldn't read the sync key. A copy was kept as {UNREADABLE}, and sync is off"),
+        Err(e) => format!("Couldn't read the sync key, and it couldn't be moved aside: {e}"),
+    }
+}
+
 fn pct_encode(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -1219,6 +1271,22 @@ fn pct_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What a pasted link does with the key this device already has: nothing, a first key, or a switch to another group.
+#[derive(Debug, PartialEq)]
+pub enum Join {
+    New,
+    Same,
+    Replace,
+}
+
+pub fn join_action(current: Option<&str>, nsec: &str) -> Join {
+    match current {
+        None => Join::New,
+        Some(c) if c == nsec => Join::Same,
+        Some(_) => Join::Replace,
+    }
 }
 
 /// A pairing link or a bare `nsec1...` into the key and the relays to use (the defaults when none are given).
@@ -1968,13 +2036,11 @@ mod tests {
     fn state_saves_loads_and_forgets() {
         let dir = temp_dir("state");
         let p = dir.0.join("sync.json");
-        assert_eq!(SyncState::load_from(&p), None);
+        assert_eq!(SyncState::load_from(&p), Ok(None));
         let mut s = state();
         s.last_sync = 7;
         s.save_to(&p).unwrap();
-        assert_eq!(SyncState::load_from(&p), Some(s));
-        std::fs::write(&p, "not json").unwrap();
-        assert_eq!(SyncState::load_from(&p), None);
+        assert_eq!(SyncState::load_from(&p), Ok(Some(s)));
         SyncState::forget_at(&p).unwrap();
         assert!(!p.exists());
         // already gone is not an error
@@ -1984,6 +2050,27 @@ mod tests {
         let dir = folder.0.join("sync.json");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(SyncState::forget_at(&dir).is_err());
+    }
+
+    #[test]
+    fn unreadable_state_is_kept_aside_not_overwritten() {
+        let dir = temp_dir("state-bad");
+        let p = dir.0.join("sync.json");
+        std::fs::write(&p, "not json").unwrap();
+        assert!(SyncState::load_from(&p).is_err());
+        assert!(!p.exists());
+        assert_eq!(std::fs::read_to_string(dir.0.join(UNREADABLE)).unwrap(), "not json");
+        // a new key saved after that leaves the old copy where it is
+        state().save_to(&p).unwrap();
+        assert!(matches!(SyncState::load_from(&p), Ok(Some(_))));
+        assert_eq!(std::fs::read_to_string(dir.0.join(UNREADABLE)).unwrap(), "not json");
+    }
+
+    #[test]
+    fn join_asks_only_when_it_replaces_a_key() {
+        assert_eq!(join_action(None, "a"), Join::New);
+        assert_eq!(join_action(Some("a"), "a"), Join::Same);
+        assert_eq!(join_action(Some("a"), "b"), Join::Replace);
     }
 
     #[test]
@@ -2067,6 +2154,31 @@ mod tests {
         let Cycle::Done { publish } = cycle(&mut lib, &mut st, &remote, NOW + 10, true) else { panic!("asked again") };
         assert!(lib.favorites.is_empty());
         assert_eq!(publish, ["favorites"]);
+    }
+
+    #[test]
+    fn re_add_beats_a_removal_from_a_clock_that_is_ahead() {
+        let mut lib = Library { favorites: vec![yt("x")], ..Default::default() };
+        let mut theirs = Docs::default();
+        theirs.favorites.gone.push(gone("y:x", NOW + 1000));
+        let remote = BTreeMap::from([("favorites".to_string(), theirs.doc_json("favorites", NOW).unwrap())]);
+        let mut st = SyncState { last_full: NOW, ..Default::default() };
+        assert!(matches!(cycle(&mut lib, &mut st, &remote, NOW, false), Cycle::Done { .. }));
+        assert_eq!(keys(&lib.favorites), ["y:x"]);
+        assert!(st.snapshot.favorites.items[0].at > NOW + 1000);
+    }
+
+    #[test]
+    fn saved_place_resets_when_another_device_played_last() {
+        let mut docs = Docs::default();
+        docs.recent.items = vec![t("y:b", 5)];
+        let mut lib = Library { resume: 120.0, recent: vec![yt("a")], ..Default::default() };
+        apply(&docs, &mut lib);
+        assert_eq!(keys(&lib.recent), ["y:b"]);
+        assert_eq!(lib.resume, 0.0);
+        let mut lib = Library { resume: 120.0, recent: vec![yt("b")], ..Default::default() };
+        apply(&docs, &mut lib);
+        assert_eq!(lib.resume, 120.0);
     }
 
     #[test]

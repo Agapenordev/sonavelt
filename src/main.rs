@@ -528,8 +528,12 @@ struct App {
     sync_asked: bool,
     /// The library's sync fingerprint, and when it was last checked.
     sync_print: (u64, Instant),
-    /// The relays' docs and the relays that answered, kept while asking whether to remove this many songs everywhere.
-    sync_confirm: Option<(relay::Fetched, usize)>,
+    /// Asking whether to remove this many songs everywhere; the answer is checked against a fresh fetch.
+    sync_confirm: Option<usize>,
+    /// Removing this many songs was agreed to, for the fetch that follows.
+    sync_answer: Option<usize>,
+    /// A pasted link that would replace the key this device syncs with, waiting for a yes.
+    sync_replace: Option<(String, Vec<String>)>,
     /// The docs on their way to the relays are the weekly full set.
     sync_full: bool,
     /// The pairing code is showing in Settings > Profile and sync.
@@ -565,9 +569,16 @@ impl App {
         let (tray_tx, tray_rx) = channel();
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
         let tray = tray::spawn(tray_tx, ctx.clone());
-        let mut sync = sync::SyncState::load();
-        let mut sync_status = SyncStatus { relays: sync.as_ref().map_or(0, |st| st.relays.len()), ..Default::default() };
         let mut aside_note = None;
+        let mut sync_note = None;
+        let mut sync = match sync::SyncState::load() {
+            Ok(st) => st,
+            Err(e) => {
+                sync_note = Some(e);
+                None
+            }
+        };
+        let mut sync_status = SyncStatus { relays: sync.as_ref().map_or(0, |st| st.relays.len()), ..Default::default() };
         // an empty library beside the last synced snapshot would read as every song removed
         if lib.load_failed || lib.setup_pending && sync.is_some() {
             let unreadable = lib.load_failed;
@@ -599,6 +610,8 @@ impl App {
             sync_status,
             sync_due: Instant::now() + Duration::from_secs(3),
             sync_confirm: None,
+            sync_answer: None,
+            sync_replace: None,
             sync_full: false,
             sync_pair: false,
             sync_join: String::new(),
@@ -719,7 +732,7 @@ impl App {
             session_heard: (0.0, false),
             lib,
         };
-        if let Some(note) = aside_note {
+        if let Some(note) = aside_note.or(sync_note) {
             app.toast(note);
         }
         app.scan();
@@ -1508,7 +1521,7 @@ impl App {
 
     /// Merges what the relays hold into the library, saves both, and sends the docs the relays lack to the relays that
     /// answered: one that didn't may hold a doc from a newer Sonavelt.
-    fn sync_run(&mut self, remote: relay::Fetched, confirmed: bool) {
+    fn sync_run(&mut self, remote: relay::Fetched, answer: Option<usize>) {
         let Some(st) = self.sync.as_mut().filter(|_| !self.lib.load_failed) else { return };
         let now = unix_now();
         let full = sync::full_due(st, now);
@@ -1516,9 +1529,14 @@ impl App {
         let picture = self.lib.profile.picture.clone();
         let taste = sync::Taste::of(&self.lib);
         let channels = self.lib.channels.len();
-        let publish = match sync::cycle(&mut self.lib, st, &remote.docs, now, confirmed) {
+        // a Confirm changes nothing, so the removals are counted afresh here; an answer covers only that same count
+        let mut outcome = sync::cycle(&mut self.lib, st, &remote.docs, now, false);
+        if matches!(outcome, sync::Cycle::Confirm(n) if answer == Some(n)) {
+            outcome = sync::cycle(&mut self.lib, st, &remote.docs, now, true);
+        }
+        let publish = match outcome {
             sync::Cycle::Confirm(n) => {
-                self.sync_confirm = Some((remote, n));
+                self.sync_confirm = Some(n);
                 self.ctx.request_repaint();
                 return;
             }
@@ -1577,6 +1595,8 @@ impl App {
         }
         self.sync = Some(st);
         self.sync_confirm = None;
+        self.sync_answer = None;
+        self.sync_replace = None;
         self.sync_relays = None;
         self.sync_due = Instant::now();
         Ok(())
@@ -1591,6 +1611,7 @@ impl App {
         }
         self.sync = None;
         self.sync_confirm = None;
+        self.sync_answer = None;
         self.sync_status = SyncStatus::default();
         self.sync_pair = false;
         self.sync_relays = None;
@@ -1600,7 +1621,7 @@ impl App {
 
     /// Asks before a sync removes many songs from every device; further syncs wait for the answer.
     fn sync_confirm_modal(&mut self, ctx: &egui::Context) {
-        let Some((remote, n)) = self.sync_confirm.take() else { return };
+        let Some(n) = self.sync_confirm.take() else { return };
         let mut remove = None;
         egui::Modal::new("sync_confirm".into()).show(ctx, |ui| {
             ui.set_width(400.0);
@@ -1615,15 +1636,54 @@ impl App {
                 }
             });
         });
+        // the relays may have changed while this was asked, so both answers sync again rather than reuse that fetch
         match remove {
-            Some(true) => self.sync_run(remote, true),
+            Some(true) => {
+                self.sync_answer = Some(n);
+                self.sync_start();
+            }
             Some(false) => {
                 if let Some(st) = &self.sync {
                     sync::keep_removed(&mut self.lib, &st.snapshot, unix_now());
                 }
-                self.sync_run(remote, false);
+                self.sync_start();
             }
-            None => self.sync_confirm = Some((remote, n)),
+            None => self.sync_confirm = Some(n),
+        }
+    }
+
+    /// Asks before a pasted link replaces the key this device syncs with: the library goes to the new group.
+    fn sync_replace_modal(&mut self, ctx: &egui::Context) {
+        let Some((nsec, relays)) = self.sync_replace.take() else { return };
+        let mut answer = None;
+        egui::Modal::new("sync_replace".into()).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new("Join another sync group?").font(FontId::new(20.0, semibold())).color(TEXT));
+            ui.add_space(12.0);
+            let note = "This device leaves its current group and sends its library to the new one. The old group keeps what it has";
+            ui.label(RichText::new(note).size(13.0).color(TEXT2));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Join").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => match self.sync_begin(nsec, relays) {
+                Ok(()) => {
+                    self.sync_join.clear();
+                    self.sync_join_note = None;
+                    self.sync_pair = false;
+                    self.toast("Joined your other device");
+                }
+                Err(e) => self.sync_join_note = Some(e),
+            },
+            Some(false) => {}
+            None => self.sync_replace = Some((nsec, relays)),
         }
     }
 
@@ -2049,13 +2109,15 @@ impl App {
                 Msg::SyncFetched(r) => {
                     self.busy.remove("sync");
                     self.sync_status.running = false;
+                    // an answer is for the fetch that followed it, whatever that fetch brings back
+                    let answer = self.sync_answer.take();
                     match r {
                         Ok(remote) => {
                             self.sync_status.answered = remote.answered.len();
                             if remote.answered.is_empty() {
                                 self.sync_status.error = Some("Waiting for a connection".into());
                             } else {
-                                self.sync_run(remote, false);
+                                self.sync_run(remote, answer);
                             }
                         }
                         Err(e) => self.sync_status.error = Some(e),
@@ -4286,6 +4348,7 @@ impl eframe::App for App {
         self.path_modals(&ctx);
         self.tube_windows(&ctx);
         self.sync_confirm_modal(&ctx);
+        self.sync_replace_modal(&ctx);
         self.tools_modal(&ctx);
         if self.keys_open {
             let mut open_settings = false;
@@ -6948,12 +7011,18 @@ impl App {
         if !join {
             return;
         }
-        let begun = sync::parse_pair(&self.sync_join).and_then(|(nsec, relays)| {
-            if self.sync.as_ref().is_some_and(|st| st.nsec == nsec) {
-                return Err("This device already syncs with that link".into());
-            }
-            self.sync_begin(nsec, relays)
-        });
+        let begun = match sync::parse_pair(&self.sync_join) {
+            Ok((nsec, relays)) => match sync::join_action(self.sync.as_ref().map(|st| st.nsec.as_str()), &nsec) {
+                sync::Join::Same => Err("This device already syncs with that link".into()),
+                // switching groups is a choice to confirm, not a click on Join
+                sync::Join::Replace => {
+                    self.sync_replace = Some((nsec, relays));
+                    return;
+                }
+                sync::Join::New => self.sync_begin(nsec, relays),
+            },
+            Err(e) => Err(e),
+        };
         match begun {
             Ok(()) => {
                 self.sync_join.clear();
