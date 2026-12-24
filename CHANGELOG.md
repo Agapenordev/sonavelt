@@ -4,6 +4,22 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.9.0
+
+- YouTube beside your music, on PC and phone: a home feed, search, channels, subscriptions, comments, likes and dislikes, Watch later, playlists, history, subtitles, quality and chapters, without an account. Your music and your videos never mix
+- Choose what you use: music and YouTube, only music or only YouTube, and which one opens first. Change it in Settings > General
+- The button beside the name switches between music and YouTube
+- Bring what you have on YouTube: subscriptions, playlists, liked videos and history from Google Takeout, FreeTube, NewPipe, LibreTube or Invidious, in Settings > YouTube
+- Your channels, playlists of videos, Watch later, likes and where you stopped watching sync between your devices, encrypted like the rest
+- Windows: a window without the system's title bar, media keys and the media controls of Windows
+- Albums open in under a second, show all their songs, and a heart keeps one in your library
+- Similar songs follow when the queue ends
+- A song or station whose connection drops goes on from there, and stuck downloads end by themselves
+- Your library is safer: a power cut, a second copy of the app or a file that can't be read no longer costs you what you saved
+- A private session is private on Discord too
+- Android: radio stations on older addresses play
+- Empty pages show what belongs there with small moving scenes
+
 ## 0.8.0
 
 - Sync between your PC and phone without an account: your name and picture, favorites, playlists, recently played and what you've hidden. Everything is encrypted before it leaves your device. Click your picture, turn on sync and scan the code
