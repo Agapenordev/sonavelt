@@ -21,9 +21,6 @@
   <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></symbol>
-  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
-  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M10.7 5.1A10 10 0 0 1 22 12a13 13 0 0 1-1.7 2.7M6.6 6.6A13.5 13.5 0 0 0 2 12a10 10 0 0 0 15.4 5.4M2 2l20 20M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
-  <symbol id="i-eq" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
   <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4.9a1.1 1.1 0 0 1 1.7-1l12 7.1a1.15 1.15 0 0 1 0 2l-12 7.1a1.1 1.1 0 0 1-1.7-1Z" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7.5 5v14m9-14v14" stroke-width="5" stroke-linecap="butt"/></symbol>
@@ -32,15 +29,9 @@
   <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/></symbol>
   <symbol id="i-muted" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6-6 6"/></symbol>
   <symbol id="i-forward" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
-  <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/></symbol>
-  <symbol id="i-import" viewBox="0 0 24 24"><path d="M2 12h12m-4-4 4 4-4 4M9 4h11v16H9"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5h12M3 10h10M3 15h6M18 17V8l4 2"/><ellipse cx="15" cy="17" rx="3" ry="2.5"/></symbol>
-  <symbol id="i-offline" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v10m-4-4 4 4 4-4"/></symbol>
   <symbol id="i-sync" viewBox="0 0 24 24"><path d="M4 9a8.5 8.5 0 0 1 15-2l2 2.5M21 4v5.5h-5.5M20 15a8.5 8.5 0 0 1-15 2l-2-2.5M3 20v-5.5h5.5"/></symbol>
   <symbol id="i-video" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4"/><path d="m10 9 5 3-5 3Z" fill="currentColor"/></symbol>
-  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9.5 9.5h5v5h-5ZM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"/></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" stroke-width="2.6"/></symbol>
-  <symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></symbol>
 </svg>
 <a class="skip" href="#main">Skip to content</a>
 <header class="wrap">
@@ -102,116 +93,60 @@
       <div>
         <div class="label"><svg aria-hidden="true"><use href="#i-video"/></svg>YouTube</div>
         <h2>Watch YouTube. <br><em>No account.</em></h2>
-        <p>Home follows the channels you subscribe to and what you watch. Likes, dislikes with their count, comments, chapters and subtitles are all there, and your music stays where you left it.</p>
+        <p>Subscribe, save playlists and pick up where you stopped, without signing in. Dislikes are back too.</p>
       </div>
-      <div class="scene">
-        <img src="img/video.webp" width="1240" height="775" loading="lazy" alt="Spring, a Blender open movie, playing in Sonavelt with its likes and dislikes below">
-      </div>
+      <button type="button" class="scene">
+        <video poster="img/youtube-clip.webp" src="media/youtube.mp4" width="1280" height="800" muted loop playsinline preload="none" disablepictureinpicture>Opening the Blender film Spring from Home, subscribing to its channel and finding it in the sidebar</video>
+      </button>
     </article>
-    <article class="feature" id="import">
+    <article class="feature" id="music">
       <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-import"/></svg>Import</div>
-        <h2>Bring everything <br><em>you kept.</em></h2>
-        <p>Subscriptions, playlists, Watch later, likes and history, from the file Google makes for you. Or paste a link to your channel and get its public playlists.</p>
+        <div class="label"><svg aria-hidden="true"><use href="#i-list"/></svg>Music</div>
+        <h2>All your music. <br><em>One queue.</em></h2>
+        <p>Songs from YouTube, live radio and your own files. The more you play, the better Home knows what you like.</p>
       </div>
-      <div class="scene found" role="img" aria-label="Choosing what to import: subscriptions, playlists, Watch later, liked videos and history">
-        <strong>Found</strong>
-        <ul>
-          <li><svg><use href="#i-check"/></svg>Subscriptions<span>84</span></li>
-          <li><svg><use href="#i-check"/></svg>Playlists<span>12</span></li>
-          <li><svg><use href="#i-check"/></svg>Watch later<span>36</span></li>
-          <li><svg><use href="#i-check"/></svg>Liked videos<span>210</span></li>
-          <li><svg><use href="#i-check"/></svg>History<span>1,000</span></li>
-        </ul>
-      </div>
+      <button type="button" class="scene">
+        <video poster="img/music-clip.webp" src="media/music.mp4" width="1280" height="800" muted loop playsinline preload="none" disablepictureinpicture>Playing songs from Made for you, with the app changing color to match each cover, then Daybreak with its lyrics</video>
+      </button>
     </article>
     <article class="feature" id="sync">
       <div>
         <div class="label"><svg aria-hidden="true"><use href="#i-sync"/></svg>Sync</div>
         <h2>Start here. <br><em>Continue there.</em></h2>
-        <p>Songs, playlists, channels and history, the same on your computer and phone. Stop a video on one and go on from there on the other. Scan a code to pair them. No account, and everything is encrypted before it leaves your device.</p>
+        <p>Scan a code and your phone has the same playlists, channels and history. Encrypted, and still no account.</p>
       </div>
       <div class="scene pair">
-        <img src="img/desktop.webp" width="1700" height="1000" loading="lazy" alt="Sonavelt on a computer, with your playlists in the sidebar">
-        <img src="img/android-home.webp" width="810" height="1800" loading="lazy" alt="Sonavelt on a phone, with your playlists on Home">
+        <img src="img/desktop.webp" width="1700" height="1000" loading="lazy" alt="Sonavelt on a computer, with songs picked for you">
+        <img src="img/android-home.webp" width="810" height="1800" loading="lazy" alt="The same songs in Sonavelt on a phone">
       </div>
-    </article>
-    <article class="feature" id="rust">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-chip"/></svg>Native</div>
-        <h2>Built in Rust. <br><em>No browser inside.</em></h2>
-        <p>Many desktop apps are a web page with a whole browser packed around it. Sonavelt is one native program, under 30 MB, drawn straight by your graphics card. On Android it’s native too, in Kotlin. All of it is open source.</p>
-      </div>
-      <div class="scene inside" role="img" aria-label="A web page in a window needs a browser engine, a web page and the app. Sonavelt is only the app, in Rust.">
-        <div><i>App</i><i>Web page</i><i>Browser engine</i><span>A web page in a window</span></div>
-        <div><i><svg><use href="#i-brand"/></svg>Rust</i><span>Sonavelt</span></div>
-      </div>
-    </article>
-    <article class="feature" id="lyrics">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-lyrics"/></svg>Lyrics</div>
-        <h2>Every word, <br><em>right on time.</em></h2>
-        <p>Synced lyrics follow the song you’re playing. Slowed, sped up or with a long intro, Sonavelt compares the upload with the original by its sound and lines the words up.</p>
-      </div>
-      <div class="scene words" role="img" aria-label="Lyrics lighting up line by line">
-        <p>The night is letting go</p><p>A little gold along the sea</p><p>Stay until the sky is ours</p><p>And let the morning carry me</p>
-      </div>
-    </article>
-    <article class="feature" id="discover">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-compass"/></svg>Discover</div>
-        <h2>Meet your next <br><em>favorite song.</em></h2>
-        <p>Discover skips the songs you’ve already played or saved. The more you listen, the better it knows what to put on next.</p>
-      </div>
-      <button type="button" class="scene">
-        <video poster="img/discover.webp" src="media/discover.mp4" width="1024" height="640" muted loop playsinline preload="none" disablepictureinpicture>Finding a new song in Discover and adding it to favorites</video>
-      </button>
-    </article>
-    <article class="feature" id="spotify">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-import"/></svg>Spotify import</div>
-        <h2>Keep the mix. <br><em>Switch players.</em></h2>
-        <p>Paste a public Spotify playlist or album link. Sonavelt looks up the songs on YouTube and builds a playlist from the matches.</p>
-      </div>
-      <button type="button" class="scene">
-        <video poster="img/spotify.webp" src="media/spotify.mp4" width="1024" height="640" muted loop playsinline preload="none" disablepictureinpicture>A Spotify link turns into a playlist of matched songs</video>
-      </button>
-    </article>
-    <article class="feature" id="playlists">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-list"/></svg>Playlists</div>
-        <h2>Make a mix <br><em>that’s yours.</em></h2>
-        <p>Pair a live cut from YouTube with an old favorite on your drive. Pull in songs from your history or try a suggestion from Sonavelt.</p>
-      </div>
-      <button type="button" class="scene">
-        <video poster="img/playlists.webp" src="media/playlists.mp4" width="1024" height="640" muted loop playsinline preload="none" disablepictureinpicture>Adding Blue Tide to the Golden hour playlist</video>
-      </button>
-    </article>
-    <article class="feature" id="offline">
-      <div>
-        <div class="label"><svg aria-hidden="true"><use href="#i-offline"/></svg>Offline</div>
-        <h2>Hit play <br><em>in airplane mode.</em></h2>
-        <p>Save a song or an entire playlist on desktop before you leave. A check mark tells you what’s ready to play without Wi-Fi.</p>
-      </div>
-      <button type="button" class="scene">
-        <video poster="img/offline.webp" src="media/offline.mp4" width="1024" height="640" muted loop playsinline preload="none" disablepictureinpicture>An offline check mark and playback of a saved song</video>
-      </button>
     </article>
   </section>
-  <section class="wrap extras" aria-label="More ways to listen">
+  <section class="wrap extras" aria-label="More in Sonavelt">
+    <article>
+      <div class="import" aria-hidden="true"><i><svg><use href="#i-video"/></svg></i><i><svg><use href="#i-list"/></svg></i><i><svg><use href="#i-history"/></svg></i><svg><use href="#i-forward"/></svg><svg class="mark"><use href="#i-brand"/></svg></div>
+      <h3>Bring your playlists</h3><p>Import your subscriptions, playlists and history from YouTube, or paste a Spotify link.</p>
+    </article>
+    <article>
+      <div class="words" aria-hidden="true"><p>The night is letting go</p><p>A little gold along the sea</p><p>Stay until the sky is ours</p></div>
+      <h3>Sing along</h3><p>Lyrics follow every line, even when the song is slowed or sped up.</p>
+    </article>
+    <article>
+      <div class="cog" aria-hidden="true"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" stroke-width="12" stroke-dasharray="13.6 13.63"/><circle cx="60" cy="60" r="43" stroke-width="9"/></svg><svg class="mark"><use href="#i-brand"/></svg></div>
+      <h3>Built in Rust</h3><p>One small native program, with no web browser hiding inside. It’s open source too.</p>
+    </article>
     <article>
       <div class="dial" aria-hidden="true"><span>FIP</span><span>Radio Meuh</span><span>Groove Salad</span></div>
-      <h3>What was that song?</h3><p>Heard on radio keeps the track names your stations share. Find yesterday’s discovery and give it a heart.</p>
+      <h3>What was that song?</h3><p>Sonavelt remembers what your radio stations played, so you can find it again.</p>
     </article>
     <article>
       <div class="record" aria-hidden="true">
         <div class="sleeve"><i></i><img src="img/daybreak.webp" width="120" height="120" loading="lazy" alt=""></div>
       </div>
-      <h3>Bring your collection</h3><p>Point Sonavelt at your music folder. Your MP3s, FLACs, and other files arrive with their tags and cover art.</p>
+      <h3>Play your own files</h3><p>Choose your music folder. MP3, FLAC and the rest keep their covers.</p>
     </article>
     <article>
       <div class="equalizer" aria-hidden="true"></div>
-      <h3>Dial in the sound</h3><p>Lift the bass, bring vocals forward, or tune all five bands yourself. Set a crossfade to ease one track into the next.</p>
+      <h3>Dial in the sound</h3><p>More bass, clearer vocals, or set all five bands yourself.</p>
     </article>
   </section>
   <section id="android">
@@ -219,7 +154,7 @@
       <div>
         <div class="label"><svg aria-hidden="true"><use href="#i-phone"/></svg>Android</div>
         <h2>In your <em>pocket.</em></h2>
-        <p>Both sides, made for a phone: YouTube with your channels and playlists, and your music with playback from your lock screen or headphones. Turn on sync and it all comes along.</p>
+        <p>YouTube and your music, made for a phone. Control playback from the lock screen or your headphones.</p>
       </div>
       <div class="phones">
         <img src="img/android-home.webp" width="810" height="1800" loading="lazy" alt="Android Home with playlists and personalized recommendations">
@@ -229,7 +164,6 @@
     </div>
   </section>
   <section id="download" class="wrap">
-    <div class="label" id="release" hidden></div>
     <h2>Get <em>Sonavelt</em></h2>
       <div class="platforms">
         <div class="plat" data-os="windows">
@@ -325,7 +259,7 @@ scoop install sonavelt/sonavelt</code></pre>
     <div>
       <details><summary>Is it free?</summary><p>Yes. No paid tier, ads, or account. The desktop app uses the MIT license and the Android app uses GPLv3.</p></details>
       <details><summary>Do I need a Google account?</summary><p>No. Sonavelt asks YouTube signed out. Your subscriptions, playlists, likes and history are kept on your device, and YouTube isn’t told about them. You can read comments, but writing one takes YouTube itself.</p></details>
-      <details><summary>How do I bring my YouTube subscriptions and playlists?</summary><p>Open Settings, then YouTube, and choose Import. Google makes the file for you at <a href="https://takeout.google.com/settings/takeout/custom/youtube">Takeout</a>; choose the zip as it is. It’s read on your device and sent nowhere. If a playlist isn’t in it, paste its link, or your channel’s link for all its public ones. Files from FreeTube, NewPipe, LibreTube and Invidious work too.</p></details>
+      <details><summary>How do I bring my YouTube subscriptions and playlists?</summary><p>Download your YouTube data from <a href="https://takeout.google.com/settings/takeout/custom/youtube">Google Takeout</a>, then choose the zip in Settings, YouTube, Import. It’s read on your device and sent nowhere. You can also paste a link to a playlist or your channel. Files from FreeTube, NewPipe, LibreTube and Invidious work too.</p></details>
       <details><summary>Do videos and music mix?</summary><p>No. The button beside the name switches sides, and each has its own Home, history and playlists.</p></details>
       <details><summary>Can I bring my Spotify playlists?</summary><p>On desktop, choose the plus beside Your library, then Import. On Android, choose the plus in Library. Paste a public Spotify playlist or album link. Sonavelt reads up to 100 tracks and looks for them on YouTube. Some versions may differ or be missing. You can also import a Spotify CSV export.</p></details>
       <details><summary>What can I play offline?</summary><p>Your local files work offline. On desktop, use the download button to save individual YouTube tracks or a whole playlist. Clearing the playback cache leaves those downloads in place. Live radio needs a connection.</p></details>
@@ -344,7 +278,7 @@ scoop install sonavelt/sonavelt</code></pre>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/PRIVACY.md">Privacy</a>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/LICENSE">MIT license</a>
       <a href="https://github.com/Agapenordev/sonavelt/blob/main/android/LICENSE">Android: GPLv3</a>
-      <small>Video shown: <a href="https://studio.blender.org/films/spring/">Spring</a> by Blender Studio, CC BY 4.0. Photos on the YouTube side: NASA. Not affiliated with YouTube or Google.</small>
+      <a href="https://github.com/Agapenordev/sonavelt/blob/main/site/CREDITS.md">Credits</a>
 </footer>
 </body>
 </html>

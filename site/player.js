@@ -154,8 +154,6 @@ for (const platform of $$(".plat")) {
 }
 fetch("https://api.github.com/repos/Agapenordev/sonavelt/releases/latest").then(r => r.ok ? r.json() : null).then(rel => {
   if (!rel) return;
-  $("#release").textContent = rel.tag_name;
-  $("#release").hidden = false;
   for (const el of $$("[data-size]")) {
     const asset = rel.assets.find(a => a.name === el.dataset.size);
     if (asset) el.textContent = Math.max(1, Math.round(asset.size / 1048576)) + " MB";
