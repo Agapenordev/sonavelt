@@ -4,6 +4,15 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.9.1
+
+- Videos play smoothly with an older ffmpeg, such as the one in Ubuntu 26.04
+- The albums in your music folder have a place of their own on the Albums page, also when the files have no album tag
+- Reset your music library in Settings > General. Your files, your settings and your YouTube side stay
+- Updates are signed: from this version on, Sonavelt installs only what carries its own signature
+- yt-dlp is installed only when its checksums carry yt-dlp's signature
+- Radio is safer on PC and phone: stations and their logos are opened only from addresses on the web
+
 ## 0.9.0
 
 - YouTube beside your music, on PC and phone: a home feed, search, channels, subscriptions, comments, likes and dislikes, Watch later, playlists, history, subtitles, quality and chapters, without an account. Your music and your videos never mix
