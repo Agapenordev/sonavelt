@@ -165,41 +165,82 @@ jobs:
         with:
           packages: platforms;android-37.1 build-tools;36.0.0
 
-      # a dry run has no keystore: the build falls back to the debug key, and no secret reaches the job
-      - name: Test and build (dry run)
-        if: inputs.dry_run
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      # the code of every plugin and library runs here, so no secret does: sign-android puts the release key on it
+      - name: Test and build
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
 
-      - name: Test and build
-        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+      - name: Keep build as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-build
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+  sign-android:
+    # on a computer of its own that never ran the build: whoever has this key can update every installed copy
+    needs: [release, android]
+    if: (needs.release.outputs.exists == 'false' || inputs.dry_run) && (inputs.dry_run || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment: ${{ !inputs.dry_run && 'release' || '' }}
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-build
+
+      # a dry run gets no secret: it signs with a key made for the occasion
+      - name: Make a key (dry run)
+        if: inputs.dry_run
         run: |
-          # updates only install over an app signed with this same key
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          export SONAVELT_KEYSTORE="$RUNNER_TEMP/release.jks"
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass dry-run -alias sonavelt \
+            -keyalg RSA -keysize 2048 -validity 1 -dname CN=Dry-run
+          echo "SONAVELT_KEYSTORE_PASSWORD=dry-run" >> "$GITHUB_ENV"
+
+      - name: Get the release key
+        if: ${{ !inputs.dry_run }}
+        run: echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
         env:
           KEYSTORE_B64: ${{ secrets.SONAVELT_KEYSTORE_B64 }}
+
+      - name: Sign (dry run)
+        if: inputs.dry_run
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias sonavelt \
+            --ks-pass env:SONAVELT_KEYSTORE_PASSWORD --out sonavelt-android.apk app-release.apk
+          "$tools/apksigner" verify sonavelt-android.apk
+
+      - name: Sign
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias sonavelt \
+            --ks-pass env:SONAVELT_KEYSTORE_PASSWORD --out sonavelt-android.apk app-release.apk
+          rm "$RUNNER_TEMP/release.jks"
+          # updates only install over an app signed with this same key
+          "$tools/apksigner" verify --print-certs sonavelt-android.apk | tee certs.txt
+          grep -q "certificate SHA-256 digest: b9fe00a96df6238139a2d52b48f53959cd9530806b03e96c90bccb4390a58251" certs.txt
+        env:
           SONAVELT_KEYSTORE_PASSWORD: ${{ secrets.SONAVELT_KEYSTORE_PASSWORD }}
-          SONAVELT_KEY_ALIAS: sonavelt
 
       - name: Package
-        run: |
-          cp app/build/outputs/apk/release/app-release.apk sonavelt-android.apk
-          sha256sum sonavelt-android.apk > SHA256SUMS-android
+        run: sha256sum sonavelt-android.apk > SHA256SUMS-android
 
       - name: Keep build as artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-dist
           path: |
-            android/sonavelt-android.apk
-            android/SHA256SUMS-android
+            sonavelt-android.apk
+            SHA256SUMS-android
 
   publish:
     # one release with every platform's files: a failed build leaves no partial release, and a re-run can finish it
-    needs: [release, windows, android]
+    needs: [release, windows, sign-android]
     if: ${{ needs.release.outputs.exists == 'false' && !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
@@ -218,18 +259,35 @@ jobs:
           name: android-dist
           path: release/android
 
+      # the in-app updater installs only what is signed with the key in src/updater.rs, once there is one
+      - name: Sign the updates
+        run: |
+          public=$(sed -n 's/^const RELEASE_KEY: Option<&str> = Some("\(.*\)");$/\1/p' src/updater.rs)
+          if [ -z "$public" ]; then
+            grep -q '^const RELEASE_KEY: Option<&str> = None;$' src/updater.rs
+            echo "No release key yet"
+            exit 0
+          fi
+          (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release-key.pem")
+          packaging/sign-update.sh "${{ needs.release.outputs.version }}" "$RUNNER_TEMP/release-key.pem" "$public" release/signed \
+            release/linux/sonavelt-x86_64-linux release/linux/sonavelt-x86_64.AppImage release/windows/sonavelt-x86_64-windows.exe
+          rm "$RUNNER_TEMP/release-key.pem"
+        env:
+          RELEASE_KEY: ${{ secrets.SONAVELT_RELEASE_KEY }}
+
       - name: Publish release
         run: |
           v=${{ needs.release.outputs.version }}
           # the release text is this version's section of CHANGELOG.md: installed copies show it under Notifications
           awk -v v="$v" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
           if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          signed=(); if [ -d release/signed ]; then signed=(release/signed/SIGNED-SUMS release/signed/SIGNED-SUMS.sig); fi
           gh release create "v$v" --target "$GITHUB_SHA" --title "Sonavelt $v" "${notes[@]}" \
             release/linux/sonavelt-$v-x86_64-linux.tar.gz release/linux/sonavelt-x86_64-linux \
             release/linux/sonavelt-x86_64.AppImage release/linux/SHA256SUMS \
             release/windows/sonavelt-$v-x86_64-windows.zip release/windows/sonavelt-x86_64-windows.exe \
             release/windows/SHA256SUMS-windows \
-            release/android/sonavelt-android.apk release/android/SHA256SUMS-android
+            release/android/sonavelt-android.apk release/android/SHA256SUMS-android "${signed[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
 
