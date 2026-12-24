@@ -19,6 +19,21 @@ class PortTest {
     @Test fun m3uExport() =
         assertEquals("#EXTM3U\n#EXTINF:250,AURORA - Runaway\nhttps://www.youtube.com/watch?v=d_HlPboLRL8\n", toM3u(listOf(Track("Runaway", "AURORA", "y:d_HlPboLRL8", 249.6))))
 
+    @Test fun stationsAreOnTheWebAndOutside() {
+        fun at(url: String) = station(JSONObject().put("name", "FM").put("url_resolved", url).put("favicon", "file:///x.png").put("homepage", "https://fm.example"))
+        assertEquals("https://fm.example", at("https://fm.example/live")!!.art)
+        for (other in listOf("file:///sdcard/song.mp3", "content://x", "data:,", "")) assertNull(other, at(other))
+        fun public(ip: String) = Outside.isPublic(java.net.InetAddress.getByName(ip))
+        for (ip in listOf("127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.100.1.1", "0.0.0.0", "224.0.0.1", "::", "::1", "fe80::1",
+            "fd00::1", "ff02::1", "::ffff:192.168.1.1", "64:ff9b::10.0.0.1", "2002:c0a8:101::1")) assertFalse(ip, public(ip))
+        for (ip in listOf("1.1.1.1", "172.32.0.1", "100.128.0.1", "198.18.0.5", "2606:4700:4700::1111", "64:ff9b::1.1.1.1")) assertTrue(ip, public(ip))
+        // nothing on this computer is asked
+        val here = okhttp3.mockwebserver.MockWebServer().apply { enqueue(okhttp3.mockwebserver.MockResponse().setBody("x")); start() }
+        assertNull(Outside.bytes(here.url("/").toString()))
+        assertEquals(0, here.requestCount)
+        here.shutdown()
+    }
+
     @Test fun fancyLettersBecomeAscii() {
         assertEquals("slowed + BOLD 2", plainText("𝘴𝘭𝘰𝘸𝘦𝘥 + 𝐁𝐎𝐋𝐃 𝟐"))
         assertEquals("Y A E S S I F Y · Lofi x", plainText("ʏ ᴀ ᴇ ꜱ ꜱ ɪ ꜰ ʏ · Ｌｏｆｉ x"))

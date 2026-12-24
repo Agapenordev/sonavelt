@@ -19,9 +19,16 @@ Needs JDK 17+ and the Android SDK (platform 37.1). From this folder:
 ```
 
 The version comes from `../Cargo.toml`, so the desktop and the app ship together. Releases are
-signed with the key in the `SONAVELT_KEYSTORE*` environment variables (the Release workflow sets
-them from secrets); without them the build uses the debug key, and Android won't install that
-over a release build.
+signed by the Release workflow in a job of its own, after the build. A build of your own uses the debug
+key, or the one in the `SONAVELT_KEYSTORE*` environment variables, and Android won't install a debug
+build over a release one.
+
+Gradle takes only libraries whose SHA-256 is in `gradle/verification-metadata.xml`. After changing one,
+write the list again from an empty cache (a full one hides files from it), and look at what changed:
+
+```bash
+GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 --rerun-tasks :app:testDebugUnitTest :app:assembleRelease
+```
 
 ## License
 

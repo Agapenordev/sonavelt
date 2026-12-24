@@ -208,16 +208,16 @@ object ArtCache {
         }
         val candidates = (listOfNotNull(lautFmLogo(t.ref)) + t.art.orEmpty().split(' ').filter { it.isNotBlank() }).filter { !social(it) }
         for (c in candidates) {
-            val bytes = fetchBytes(c) ?: continue
+            val bytes = Outside.bytes(c) ?: continue
             if (isImage(bytes)) { keep(bytes, c)?.let { return it }; continue }
             for (icon in pageIcons(String(bytes), c).filter { !social(it) }) {
-                val b = fetchBytes(icon)?.takeIf(::isImage) ?: continue
+                val b = Outside.bytes(icon)?.takeIf(::isImage) ?: continue
                 keep(b, icon)?.let { return it }
             }
         }
         // the same station listed elsewhere often has the logo its own entry lacks
         for (c in listedElsewhere(t.title)) {
-            val b = fetchBytes(c)?.takeIf(::isImage) ?: continue
+            val b = Outside.bytes(c)?.takeIf(::isImage) ?: continue
             keep(b, c)?.let { return it }
         }
         small?.let { (b, url) -> return found(b, url, true) } // the station's own, just small

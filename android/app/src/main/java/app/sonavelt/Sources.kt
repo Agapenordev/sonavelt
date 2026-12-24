@@ -387,12 +387,12 @@ fun musicStation(s: JSONObject): Boolean {
 }
 
 fun station(s: JSONObject): Track? {
-    val url = s.optString("url_resolved").takeIf { it.isNotEmpty() } ?: return null
+    val url = s.optString("url_resolved").takeIf(::isWeb) ?: return null
     val name = s.optString("name").trim().takeIf { it.isNotEmpty() } ?: return null
     val tags = s.optString("tags").split(',').filter { it.isNotEmpty() }.take(3)
     val country = s.optString("countrycode")
     // logo candidates, best first: the listed logo, then the station's website to find one on
-    val art = listOf(s.optString("favicon"), s.optString("homepage")).filter { it.startsWith("http") }
+    val art = listOf(s.optString("favicon"), s.optString("homepage")).filter(::isWeb)
     return Track(name, listOf(country, tags.joinToString(", ")).filter { it.isNotEmpty() }.joinToString(" · "), "r:$url", art = art.takeIf { it.isNotEmpty() }?.joinToString(" "))
 }
 
