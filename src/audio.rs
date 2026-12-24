@@ -260,7 +260,7 @@ impl Engine {
     }
     pub fn duration(&self) -> Option<f64> {
         let ms = self.shared.duration_ms.load(Relaxed);
-        (ms > 0).then(|| ms as f64 / 1000.0)
+        (ms > 0).then_some(ms as f64 / 1000.0)
     }
     /// True once the decoder finished and every buffered sample was played.
     pub fn ended(&self) -> bool {
