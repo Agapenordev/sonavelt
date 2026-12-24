@@ -1,6 +1,7 @@
 //! Discover: everything you listen to, as songs, artists and albums.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Who sings a song, without knowing your other songs.
 pub(crate) fn song_artist(t: &Track) -> String {
@@ -85,10 +86,10 @@ fn cover_track(a: &sources::AlbumPick) -> Option<Track> {
 }
 
 /// One artist or album on a Discover grid.
-struct Group {
+pub(crate) struct Group {
     name: String,
     meta: String,
-    tracks: Vec<Track>,
+    pub(crate) tracks: Vec<Track>,
     /// A picture in place of the first song's cover: the artist's photo
     pic: Option<Track>,
 }
@@ -107,6 +108,38 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
     }
     let mut out: Vec<_> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
     out.sort_by_key(|g| std::cmp::Reverse(g.2.len()));
+    out
+}
+
+/// The one that starts with this song: two can have the same name.
+pub(crate) fn own_album<'a>(albums: &'a [Group], first: &str) -> Option<&'a Group> {
+    albums.iter().find(|a| a.tracks.first().is_some_and(|t| t.key() == first))
+}
+
+/// The albums among your files, by name.
+pub(crate) fn own_albums(files: &[sources::Filed]) -> Vec<Group> {
+    let singer = |f: &sources::Filed| library::artist_key(&song_artist(&f.track));
+    let mut albums: BTreeMap<_, Vec<&sources::Filed>> = BTreeMap::new();
+    for f in files {
+        if let Some(name) = &f.album {
+            albums.entry((name.to_lowercase(), name, f.by.as_ref().map(|b| library::artist_key(b)), &f.folder)).or_default().push(f);
+        }
+    }
+    let mut out = vec![];
+    for ((_, name, by, _), files) in albums {
+        // two artists with a first song each have a "Greatest Hits" each; on a compilation every number is there once
+        let mut places = HashMap::new();
+        let several = by.is_none() && files.iter().any(|f| f.place.1 > 0 && *places.entry(f.place).or_insert_with(|| singer(f)) != singer(f));
+        let mut parts: BTreeMap<String, Vec<&sources::Filed>> = BTreeMap::new();
+        for f in files {
+            parts.entry(if several { singer(f) } else { String::new() }).or_default().push(f);
+        }
+        for part in parts.into_values() {
+            let one = part.iter().all(|f| singer(f) == singer(part[0]));
+            let meta = part[0].by.clone().unwrap_or_else(|| if one { song_artist(&part[0].track) } else { "Various artists".into() });
+            out.push(Group { name: name.clone(), meta, tracks: part.iter().map(|f| f.track.clone()).collect(), pic: None });
+        }
+    }
     out
 }
 
@@ -151,10 +184,12 @@ impl App {
 
     /// An album's songs: from your files when you have it there, else all that are on it, not only the ones you played.
     pub(crate) fn album_songs(&self, name: &str) -> Vec<Track> {
-        let own: Vec<Track> = self.your_songs().into_iter().filter(|t| t.album.as_deref() == Some(name)).collect();
         match self.album_picks.iter().find(|a| a.title == name) {
-            Some(a) if !own.iter().any(|t| matches!(t.source, Source::Local(_))) => a.tracks.clone(),
-            _ => own,
+            Some(a) => {
+                let own = self.local_albums.iter().find(|o| o.name == name && library::artist_key(&o.meta) == library::artist_key(&a.artist));
+                own.map_or_else(|| a.tracks.clone(), |o| o.tracks.clone())
+            }
+            None => self.your_songs().into_iter().filter(|t| t.album.as_deref() == Some(name)).collect(),
         }
     }
 
@@ -207,15 +242,15 @@ impl App {
                 } else if yours.is_empty() {
                     self.empty_state(ui, empty::Ghost::Faces, "No artists", &[empty::Go::Search, empty::Go::Import]);
                 } else {
-                    open = self.group_grid(ui, &yours, true, "");
+                    open = self.group_grid(ui, &yours, true, "").map(|i| yours[i].name.clone());
                 }
                 if !ideas.is_empty() || self.busy.contains("ideas") {
                     ui.add_space(8.0);
                     home::section(ui, "Artists for you", "Like the ones you play", rise(ui, since, 1));
                     if ideas.is_empty() {
                         ghost_cards(ui, 1, true);
-                    } else if let Some(name) = self.group_grid(ui, &ideas, true, "") {
-                        open = Some(name);
+                    } else if let Some(i) = self.group_grid(ui, &ideas, true, "") {
+                        open = Some(ideas[i].name.clone());
                     }
                 }
                 ui.add_space(24.0);
@@ -310,23 +345,31 @@ impl App {
             })
             .filter(|(_, _, g): &(&str, &str, Vec<Group>)| !g.is_empty())
             .collect();
-        let meta = if self.album_picks.is_empty() { String::new() } else { count(self.album_picks.len(), "release") };
-        self.header(ui, "Albums", &meta);
+        // taken for this frame: the grid needs the rest of the app
+        let own = std::mem::take(&mut self.local_albums);
+        let all = own.len() + self.album_picks.len();
+        self.header(ui, "Albums", &if all == 0 { String::new() } else { count(all, "release") });
         let since = self.view_since;
         let open = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 let mut open = None;
-                if sections.is_empty() && self.busy.contains("albums") {
+                if !own.is_empty() {
+                    home::section(ui, "Your albums", "From your music folder", rise(ui, since, 0));
+                    let picked = self.group_grid(ui, &own, false, "");
+                    open = picked.and_then(|i| own[i].tracks.first()).map(|t| View::OwnAlbum(t.key()));
+                    ui.add_space(8.0);
+                }
+                if sections.is_empty() && (self.busy.contains("albums") || own.is_empty() && self.busy.contains("local")) {
                     ghost_heading(ui);
                     ghost_cards(ui, 2, false);
-                } else if sections.is_empty() {
+                } else if sections.is_empty() && own.is_empty() {
                     self.empty_state(ui, empty::Ghost::Vinyl, "No albums", &[empty::Go::Search]);
                 }
                 for (i, (title, sub, groups)) in sections.iter().enumerate() {
-                    home::section(ui, title, sub, rise(ui, since, i));
-                    if let Some(name) = self.group_grid(ui, groups, false, "") {
-                        open = Some(name);
+                    home::section(ui, title, sub, rise(ui, since, i + !own.is_empty() as usize));
+                    if let Some(i) = self.group_grid(ui, groups, false, "") {
+                        open = Some(View::Album(groups[i].name.clone()));
                     }
                     ui.add_space(8.0);
                 }
@@ -334,9 +377,23 @@ impl App {
                 open
             })
             .inner;
-        if let Some(name) = open {
-            self.set_view(View::Album(name));
+        self.local_albums = own;
+        if let Some(v) = open {
+            self.set_view(v);
         }
+    }
+
+    pub(crate) fn own_album_page(&mut self, ui: &mut Ui, first: &str) {
+        let Some((name, artist)) = own_album(&self.local_albums, first).map(|a| (a.name.clone(), a.meta.clone())) else { return };
+        let cover: Vec<Track> = self.songs.iter().take(1).cloned().collect();
+        let meta = format!("{artist} · {}", count(self.songs.len(), "song"));
+        self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &cover, "Album", &name, &meta);
+        ui.horizontal(|ui| {
+            self.play_buttons(ui, View::OwnAlbum(first.to_owned()));
+            filter_box(ui, &mut self.filter);
+        });
+        ui.add_space(20.0);
+        self.list(ui, View::OwnAlbum(first.to_owned()));
     }
 
     pub(crate) fn album_page(&mut self, ui: &mut Ui, name: &str) {
@@ -372,8 +429,8 @@ impl App {
         self.list(ui, View::Album(name.to_string()));
     }
 
-    /// Artists (round) or albums (square) as a grid of cards; returns the one clicked.
-    fn group_grid(&mut self, ui: &mut Ui, groups: &[Group], round: bool, empty: &str) -> Option<String> {
+    /// Artists (round) or albums (square) as a grid of cards; returns the place of the one clicked.
+    fn group_grid(&mut self, ui: &mut Ui, groups: &[Group], round: bool, empty: &str) -> Option<usize> {
         if groups.is_empty() {
             if !empty.is_empty() {
                 ui.label(RichText::new(empty).size(15.0).color(MUTED));
@@ -432,7 +489,7 @@ impl App {
                 }
                 if resp.clicked() {
                     let on_btn = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| q.distance(btn) < 22.0);
-                    if on_btn && !g.tracks.is_empty() { play = Some(i) } else { open = Some(g.name.clone()) }
+                    if on_btn && !g.tracks.is_empty() { play = Some(i) } else { open = Some(i) }
                 }
             }
         }
@@ -457,6 +514,41 @@ fn fresh(shelves: &[&[Track]], mut have: HashSet<String>) -> Vec<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn your_files_make_albums() {
+        let f = |artist: &str, album: &str, n: u32| sources::Filed {
+            track: Track {
+                title: n.to_string(),
+                artist: artist.into(),
+                source: Source::Local(format!("{artist}{album}{n}").into()),
+                duration: None,
+                art: None,
+                album: None,
+            },
+            album: Some(album.into()),
+            by: None,
+            folder: None,
+            place: (0, n),
+        };
+        let made = |files: &[sources::Filed]| own_albums(files).into_iter().map(|g| (g.name, g.meta, g.tracks.len())).collect::<Vec<_>>();
+        let is = |name: &str, meta: &str, n: usize| (name.to_owned(), meta.to_owned(), n);
+        // by name, a compilation as one, and none for a song that is on no album
+        let loose = sources::Filed { album: None, ..f("Bo", "", 1) };
+        let files = [f("Ana", "blue", 1), f("Ana", "blue", 2), f("Ana", "Air", 1), f("Bo", "Air", 2), loose];
+        assert_eq!(made(&files), [is("Air", "Various artists", 2), is("blue", "Ana", 2)]);
+        // the same name twice
+        let hits = [f("Ana", "Hits", 1), f("Bo", "Hits", 1), f("Ana feat. Bo", "Hits", 2), f("Bo", "Hits", 2)];
+        assert_eq!(made(&hits), [is("Hits", "Ana", 2), is("Hits", "Bo", 2)]);
+        // the file says whose it is
+        let by = |by: &str, f| sources::Filed { by: Some(by.into()), ..f };
+        let said = [by("DJ Cy", f("Ana", "Mix", 1)), by("DJ Cy", f("Bo", "Mix", 1)), by("Dee", f("Dee", "Mix", 0))];
+        assert_eq!(made(&said), [is("Mix", "Dee", 1), is("Mix", "DJ Cy", 2)]);
+        // folders of the same name
+        let folder = |at: &str, f| sources::Filed { folder: Some(at.into()), ..f };
+        let live = [folder("/a/Live", f("Ana", "Live", 0)), folder("/b/Live", f("Bo", "Live", 0))];
+        assert_eq!(made(&live), [is("Live", "Ana", 1), is("Live", "Bo", 1)]);
+    }
 
     #[test]
     fn new_songs_take_turns_and_skip_what_you_have() {

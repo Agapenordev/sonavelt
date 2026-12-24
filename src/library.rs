@@ -812,6 +812,30 @@ impl Library {
     }
 
     /// Gone with everything kept by its name, so a new playlist with that name starts afresh.
+    /// Starts the music over: favorites, playlists, history and what the picks learned. Files, settings, your profile
+    /// and the YouTube side stay.
+    pub fn reset_music(&mut self) {
+        let new = Self::default();
+        self.favorites = new.favorites;
+        self.downloads = new.downloads;
+        self.playlists = new.playlists;
+        self.playlist_ids = new.playlist_ids;
+        self.covers = new.covers;
+        self.pinned = new.pinned;
+        self.plays = new.plays;
+        self.recent = new.recent;
+        self.listened = new.listened;
+        self.radio_songs = new.radio_songs;
+        self.lyric_offsets = new.lyric_offsets;
+        self.resume = new.resume;
+        self.positions = new.positions;
+        self.searches = new.searches;
+        self.queue = new.queue;
+        self.qpos = new.qpos;
+        let old = std::mem::take(&mut self.feedback);
+        self.feedback = Feedback { hidden_videos: old.hidden_videos, hidden_channels: old.hidden_channels, ..Default::default() };
+    }
+
     pub fn delete_playlist(&mut self, name: &str) {
         self.playlists.remove(name);
         self.pinned.remove(name);
@@ -1547,6 +1571,22 @@ mod tests {
         assert_eq!(from_spotify_csv(csv), vec![("Hello, World".into(), "A, B".into(), Some(180.0))]);
 
         assert_eq!(serde_json::from_str::<Library>("{}").unwrap().queue, vec![]);
+    }
+
+    #[test]
+    fn starting_over_keeps_settings_and_videos() {
+        let song = from_m3u("https://youtu.be/dQw4w9WgXcQ").remove(0);
+        let mut lib = Library { favorites: vec![song.clone()], recent: vec![song.clone()], music_dir: "/mnt/sdb".into(), ..Default::default() };
+        lib.playlists.insert("Mine".into(), vec![song]);
+        lib.disliked.push("video".into());
+        lib.feedback.hidden_genres.push("trap".into());
+        lib.feedback.hidden_channels.push("channel".into());
+        lib.settings.close_to_tray = !lib.settings.close_to_tray;
+        let settings = serde_json::to_string(&lib.settings).unwrap();
+        lib.reset_music();
+        assert!(lib.favorites.is_empty() && lib.recent.is_empty() && lib.playlists.is_empty() && lib.feedback.hidden_genres.is_empty());
+        assert_eq!((lib.music_dir.as_str(), lib.disliked.len(), lib.feedback.hidden_channels.len()), ("/mnt/sdb", 1, 1));
+        assert_eq!(serde_json::to_string(&lib.settings).unwrap(), settings);
     }
 
     #[test]

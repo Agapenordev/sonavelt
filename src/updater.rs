@@ -1,6 +1,7 @@
 //! Self-update from GitHub releases: find a newer tag, download the build for this system, swap
 //! it in place of the running one, restart. Blocking calls; run them on a worker thread.
 
+use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,9 @@ fn asset() -> &'static str {
         "sonavelt-x86_64-linux"
     }
 }
+/// The key releases are signed with (Ed25519, base64), made by packaging/release-key.sh. With one here, an update without
+/// its signature isn't installed: whoever could replace a file of the release doesn't have the key.
+const RELEASE_KEY: Option<&str> = Some("ss1EfSy/4co4xNihNekJ0PuJuY58SK+HvGHseq4oYzc=");
 /// How a valid executable for this system starts.
 const MAGIC: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -90,9 +94,34 @@ pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
     if bytes.len() < 1 << 20 || !bytes.starts_with(MAGIC) {
         return Err("The download wasn't a valid Sonavelt build".into());
     }
+    if let Some(key) = RELEASE_KEY {
+        let (folder, name) = r.url.rsplit_once('/').ok_or("The new release has no address")?;
+        let get = |file: &str| {
+            let resp = download(&format!("{folder}/{file}")).call().map_err(|e| format!("Couldn't check the update: {e}"))?;
+            read_capped(resp.into_reader(), 1 << 16, None)
+        };
+        if !signed(key, &get("SIGNED-SUMS")?, &get("SIGNED-SUMS.sig")?, &r.version, name, &bytes) {
+            return Err("The update isn't signed by Sonavelt, so it wasn't installed".into());
+        }
+    }
     let tmp = exe.with_extension("new");
     write_synced(&tmp, &bytes).map_err(|e| format!("Couldn't write the update: {e}"))?;
     replace(&tmp, exe)
+}
+
+/// Whether `sums` is signed with `key`, and says that `bytes` is the file `name` of this version: an older release, or
+/// another file of the same one, is signed too.
+fn signed(key: &str, sums: &[u8], sig: &[u8], version: &str, name: &str, bytes: &[u8]) -> bool {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    let Ok(key) = BASE64.decode(key) else { return false };
+    let Ok(sums) = std::str::from_utf8(sums) else { return false };
+    let mut hash = crate::tools::Sha256::new();
+    hash.update(bytes);
+    let line = format!("{}  {name}", hash.hex());
+    let mut lines = sums.lines();
+    UnparsedPublicKey::new(&ED25519, key).verify(sums.as_bytes(), sig).is_ok()
+        && lines.next() == Some(&format!("Sonavelt {version}"))
+        && lines.any(|l| l == line)
 }
 
 /// The whole body of a download. Reaching `cap` or ending short of `expected` (its Content-Length) is an
@@ -179,7 +208,27 @@ fn newer(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{changes, newer, notes, read_capped};
+    use super::*;
+
+    #[test]
+    fn an_update_needs_its_own_signature() {
+        // made by packaging/sign-update.sh with a key thrown away since; git may have changed the line ends
+        let key = "hOQ5O5MJehR4aPx8gf+IsWCgs3BsjzJqHiw7adR2mC0=";
+        let sums = include_str!("testdata/signed-sums").replace("\r\n", "\n");
+        let sig = include_bytes!("testdata/signed-sums.sig");
+        let (linux, windows) = ("sonavelt-x86_64-linux", "sonavelt-x86_64-windows.exe");
+        let ok = |key: &str, sums: &str, sig: &[u8], version: &str, name: &str, bytes: &[u8]| signed(key, sums.as_bytes(), sig, version, name, bytes);
+        assert!(ok(key, &sums, sig, "9.9.9", linux, b"linux build"));
+        assert!(ok(key, &sums, sig, "9.9.9", windows, b"windows build"));
+        assert!(!ok(key, &sums, sig, "9.9.9", linux, b"another build"));
+        assert!(!ok(key, &sums, sig, "9.9.9", linux, b"windows build"), "another file of the release");
+        assert!(!ok(key, &sums, sig, "10.0.0", linux, b"linux build"), "an older release");
+        assert!(!ok(key, &sums.replace("9.9.9", "10.0.0"), sig, "10.0.0", linux, b"linux build"), "changed after signing");
+        assert!(!ok(key, &sums, &[], "9.9.9", linux, b"linux build"));
+        assert!(!ok(&BASE64.encode([7; 32]), &sums, sig, "9.9.9", linux, b"linux build"), "another key");
+        // the key in this build, once there is one, is one that can be used
+        assert!(RELEASE_KEY.is_none_or(|k| BASE64.decode(k).is_ok_and(|k| k.len() == 32)));
+    }
 
     #[test]
     fn a_download_must_fit_the_cap_and_reach_its_length() {

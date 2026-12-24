@@ -4,6 +4,7 @@
 //! and least-recently-seen ones are dropped, so memory stays flat however much you browse.
 
 use crate::library::{Source, Track};
+use crate::outside::OUTSIDE;
 use eframe::egui::{self, Color32, Rect, TextureHandle, pos2};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -442,6 +443,28 @@ fn square_on(img: &image::RgbaImage, tile: image::Rgba<u8>, margin: f32) -> imag
     out
 }
 
+/// Pictures wider or taller than this are made smaller as soon as they are read, one at a time.
+const LARGE: u32 = 2048;
+/// None are read beyond this: a file of a few KB can say it is any size, and reading it takes the memory for that.
+const LARGEST: u32 = 4096;
+
+/// Reads a picture someone else made, never using more memory than one of a sensible size needs.
+fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let open = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    let (w, h) = open()?.into_dimensions().ok()?;
+    if w.max(h) > LARGEST {
+        return None;
+    }
+    let _one = (w.max(h) > LARGE).then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(LARGEST), Some(LARGEST), Some(96 << 20));
+    let mut reader = open()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    Some(if w.max(h) > LARGE { img.resize(LARGE, LARGE, image::imageops::FilterType::Triangle) } else { img })
+}
+
 /// Disk cache first, then the network; the decoded, resized image is cached.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -449,7 +472,7 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     let file = dir.join(format!("{hash:016x}.png"));
     // a station logo's web address sits next to it, for Discord (see `logo_url`)
     let url_file = file.with_extension("url");
-    if let Some(img) = std::fs::read(&file).ok().and_then(|b| image::load_from_memory(&b).ok()) {
+    if let Some(img) = std::fs::read(&file).ok().and_then(|b| decode(&b)) {
         // kept larger by an earlier version
         let img = if img.width().max(img.height()) > size { img.thumbnail(size, size) } else { img }.to_rgba8();
         // a station logo cached before it had to fill its tile (a tiny icon): look again, once
@@ -469,14 +492,13 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     if tried {
         return None;
     }
-    let Some((bytes, keep)) = fetch(t, size) else {
+    let Some((img, keep)) = fetch(t, size) else {
         if t.is_radio() && !INTERRUPTED.with(|i| i.get()) {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&none_file, b"");
         }
         return None;
     };
-    let img = image::load_from_memory(&bytes).ok()?;
     let img = match &t.source {
         // a channel's dark banner or face has no bars
         Source::YouTube(id) if id.starts_with("channel:") => img,
@@ -511,17 +533,17 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
     Some(img)
 }
 
-/// Image bytes, and whether they are the real artwork (worth caching) rather than a stand-in.
-fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
-    let get = |url: &str| -> Option<Vec<u8>> {
+/// The picture, and whether it is the real artwork (worth caching) rather than a stand-in.
+fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
+    let get = |url: &str| -> Option<image::DynamicImage> {
         // some logo servers are slow but fine; give them time before falling back
         let resp = ureq::get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call().ok()?;
         let mut v = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), 8 << 20), &mut v).ok()?;
         // some servers answer 200 with an HTML error page
-        image::guess_format(&v).is_ok().then_some(v)
+        decode(&v)
     };
-    let real = |b: Vec<u8>| (b, true);
+    let real = |img| (img, true);
     // a picture that isn't a song's own, such as an artist's photo
     if !t.is_radio()
         && let Some(url) = t.art.as_deref().filter(|a| a.starts_with("https://"))
@@ -542,10 +564,21 @@ fn fetch(t: &Track, size: u32) -> Option<(Vec<u8>, bool)> {
             let out = crate::sources::tool("ffmpeg")
                 .args(["-v", "error", "-i"])
                 .arg(p)
-                .args(["-an", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
+                .args([
+                    "-an",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &format!("scale='min(iw,{LARGE})':'min(ih,{LARGE})':force_original_aspect_ratio=decrease"),
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-",
+                ])
                 .output()
                 .ok()?;
-            (!out.stdout.is_empty()).then_some((out.stdout, true))
+            decode(&out.stdout).map(real)
         }
     }
 }
@@ -587,7 +620,7 @@ fn laut_fm_logo(stream: &str) -> Option<String> {
 /// Bytes of a URL and whether they are an image (otherwise: a web page, or an error page).
 fn fetch_raw(url: &str) -> Option<(Vec<u8>, bool)> {
     // some logo servers are slow but fine; give them time before falling back
-    let resp = match ureq::get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call() {
+    let resp = match OUTSIDE.get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call() {
         Ok(resp) => resp,
         Err(ureq::Error::Transport(e)) if e.kind() == ureq::ErrorKind::Io => return interrupted(),
         Err(_) => return None,
@@ -612,8 +645,8 @@ fn interrupted<T>() -> Option<T> {
 }
 
 /// Big enough to show as a cover rather than a small icon on a tile.
-fn big(bytes: &[u8]) -> bool {
-    image::load_from_memory(bytes).is_ok_and(|i| i.width().min(i.height()) >= 96)
+fn big(img: &image::DynamicImage) -> bool {
+    img.width().min(img.height()) >= 96
 }
 
 /// Where each station's logo was found, by track key: Discord shows pictures by web address.
@@ -626,17 +659,18 @@ pub fn logo_url(t: &Track) -> Option<String> {
 
 /// A station's logo, best first: the listed logo, then one found on the station's website,
 /// then any small real icon, and only then Google's favicon for the site.
-fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
-    let found = |bytes: Vec<u8>, url: &str, keep: bool| {
+fn station_logo(t: &Track, stream: &str) -> Option<(image::DynamicImage, bool)> {
+    let found = |img: image::DynamicImage, url: &str, keep: bool| {
         LOGO_URLS.lock().unwrap().insert(t.key(), url.to_string());
-        Some((bytes, keep))
+        Some((img, keep))
     };
-    let mut small: Option<(Vec<u8>, String)> = None;
-    let mut keep = |bytes: Vec<u8>, url: &str| -> Option<(Vec<u8>, bool)> {
-        if big(&bytes) {
-            return found(bytes, url, true);
+    let mut small: Option<(image::DynamicImage, String)> = None;
+    let mut keep = |bytes: Vec<u8>, url: &str| -> Option<(image::DynamicImage, bool)> {
+        let img = decode(&bytes)?;
+        if big(&img) {
+            return found(img, url, true);
         }
-        small.get_or_insert((bytes, url.to_string()));
+        small.get_or_insert((img, url.to_string()));
         None
     };
     let candidates: Vec<String> = laut_fm_logo(stream)
@@ -675,8 +709,8 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
             return Some(logo);
         }
     }
-    if let Some((bytes, url)) = small {
-        return found(bytes, &url, true); // the station's own, just small
+    if let Some((img, url)) = small {
+        return found(img, &url, true); // the station's own, just small
     }
     let page = candidates.last().map_or(stream, |c| c.as_str());
     let host = page.split("://").nth(1)?.split(['/', ':', '?']).next()?;
@@ -699,7 +733,7 @@ fn station_logo(t: &Track, stream: &str) -> Option<(Vec<u8>, bool)> {
         return None;
     }
     let icon = format!("{GOOGLE_ICONS}{host}&sz=128");
-    fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(b, &icon, true))
+    fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(decode(&b)?, &icon, true))
 }
 
 /// Logos other directories list for a station of exactly this name: radio-browser's other entries
@@ -856,6 +890,20 @@ pub fn cover_uv(aspect: f32, target: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_of_any_size_takes_little() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(vec![]);
+            image::RgbImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let read = |w, h| decode(&png(w, h)).map(|i| (i.width(), i.height()));
+        assert_eq!(read(640, 480), Some((640, 480)));
+        assert_eq!(read(4096, 2048), Some((2048, 1024)), "made smaller");
+        assert_eq!((read(4097, 1), read(1, 4097)), (None, None));
+        assert!(decode(b"<html>").is_none());
+    }
 
     #[test]
     fn the_disk_cache_drops_what_was_used_longest_ago() {

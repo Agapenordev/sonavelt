@@ -59,6 +59,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/comments.rs` | The comments under a video, to read |
 | `src/subtitles.rs` | A video's subtitles: reading them, and which belong to a moment |
 | `src/video.rs` | The picture of a video: a second ffmpeg decodes it, and the sound is the clock |
+| `src/outside.rs` | Addresses others chose (a station's stream, logo and website): web addresses only, and never into the user's own network |
+| `src/pieces.rs` | A video's address fetched in pieces for an ffmpeg older than 8.1, which would get it little faster than it plays |
 | `src/awake.rs` | Keeps the screen on while a video plays |
 | `src/rtl.rs` | Arabic and Hebrew in reading order, which egui doesn't do |
 | `src/theme.rs` | Colors and font families. All UI colors come from here |
@@ -67,7 +69,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/tray.rs` | Tray: StatusNotifierItem (ksni) on Linux, tray-icon on its own message thread on Windows; `TrayCmd` is also the command channel for the media controls |
 | `src/mpris.rs` | Media controls for media keys, lock screen and desktop widgets: MPRIS over D-Bus on Linux (zbus), System Media Transport Controls on Windows |
 | `src/discord.rs` | Discord Rich Presence over Discord's local IPC socket (any client: Discord, Vesktop, Flatpak/Snap), off unless enabled in Settings |
-| `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked, on request; the downloaded yt-dlp is kept current once a day |
+| `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked (yt-dlp's list by its signature too), on request; the downloaded yt-dlp is kept current once a day |
 | `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
 | `packaging/appimage.sh` | Packs the release build into the AppImage; the Release workflow runs it |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
@@ -175,8 +177,10 @@ tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros t
 - the version's `CHANGELOG.md` section as the release text, which installed copies show before updating
 - `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from the
   Windows job
-- `sonavelt-android.apk` and `SHA256SUMS-android`, from the Android job, signed with the release keystore
-  secrets (a dry run builds it with the debug key and gets no secrets)
+- `sonavelt-android.apk` and `SHA256SUMS-android`: built by the Android job, which gets no secrets, and signed with the release
+  keystore by `sign-android`, on a computer that never ran Gradle (a dry run signs with a throwaway key)
+- `SIGNED-SUMS` and its `.sig`, once `RELEASE_KEY` in `src/updater.rs` is set: the version and the hash of each file the in-app
+  updater takes, signed by `packaging/sign-update.sh`. `packaging/release-key.sh` makes that key, once
 - the publish job also commits the new version and hash to `bucket/sonavelt.json` so `scoop update` finds it
 - a pull request to winget with the new version (the `winget` job, once the package is in
   winget-pkgs and the `WINGET_TOKEN` secret is set; it skips itself otherwise)
@@ -192,4 +196,5 @@ Don't create releases by hand: the workflow is the one place asset names and bui
 - Commit `target/`, caches, or anything from `~/.config/sonavelt` / `~/.cache/sonavelt`.
 - Put personal listening data in screenshots, tests or fixtures.
 - Add telemetry, accounts or any server Sonavelt depends on (see ROADMAP "Not planned").
-- Weaken the updater's checks: it must stay HTTPS-only, header-validated (ELF or `MZ`) and swapped by rename.
+- Weaken the updater's checks: it must stay HTTPS-only, header-validated (ELF or `MZ`), signed with `RELEASE_KEY` once there is one,
+  and swapped by rename. Changing or losing that key leaves installed copies unable to update.

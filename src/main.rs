@@ -18,7 +18,9 @@ mod library;
 mod lists;
 mod logo;
 mod mpris;
+mod outside;
 mod picker;
+mod pieces;
 mod recommend;
 mod relay;
 mod rtl;
@@ -179,7 +181,7 @@ enum Msg {
     YtDlpRefreshed(Result<bool, String>),
     /// Songs like the one playing, and the play they were looked up for.
     Similar(u64, Vec<Track>),
-    Local(Vec<Track>),
+    Local(Vec<Track>, Vec<discover::Group>),
     YouTube(String, Result<Vec<Track>, String>),
     Radio(String, Result<Vec<Track>, String>),
     SearchStations(String, Result<Vec<Track>, String>),
@@ -267,6 +269,8 @@ enum View {
     Artists,
     Albums,
     Album(String),
+    /// An album among your files, by the key of its first song.
+    OwnAlbum(String),
     /// The YouTube side: search, and a video's page.
     Videos,
     VideoSearch(String),
@@ -418,6 +422,7 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     local: Vec<Track>,
+    local_albums: Vec<discover::Group>,
     yt: Vec<Track>,
     radios: Vec<Track>,
     found_stations: Vec<Track>,
@@ -449,6 +454,7 @@ struct App {
     /// Modal path inputs for playlist import and library restore.
     import_modal: Option<(String, bool)>,
     restore_modal: Option<(String, bool)>,
+    reset_modal: bool,
     queue: Vec<Track>,
     qpos: usize,
     current: Option<Track>,
@@ -666,6 +672,7 @@ impl App {
             suggest: HashMap::new(),
             import_modal: None,
             restore_modal: None,
+            reset_modal: false,
             back: vec![],
             fwd: vec![],
             panel: false,
@@ -727,6 +734,7 @@ impl App {
             tx,
             rx,
             local: vec![],
+            local_albums: vec![],
             yt: vec![],
             radios: sources::curated_radios(),
             found_stations: vec![],
@@ -848,7 +856,11 @@ impl App {
 
     fn scan(&mut self) {
         let dir = self.lib.music_dir.clone();
-        self.spawn("local", move || Msg::Local(sources::scan_folder(&dir)));
+        self.spawn("local", move || {
+            let files = sources::scan_folder(&dir);
+            let albums = discover::own_albums(&files);
+            Msg::Local(files.into_iter().map(|f| f.track).collect(), albums)
+        });
     }
 
     fn search_youtube(&mut self) {
@@ -1006,7 +1018,12 @@ impl App {
         engine.speed = if t.is_radio() { 1.0 } else { self.lib.settings.speed as f64 };
         match &t.source {
             Source::Local(p) => engine.play(&p.display().to_string(), at),
-            Source::Radio(u) => engine.play(u, 0.0),
+            Source::Radio(u) if outside::is_web(u) => engine.play(u, 0.0),
+            // saved before stations had to be on the web
+            Source::Radio(_) => {
+                engine.stop();
+                self.toast("This station has no web address");
+            }
             Source::YouTube(id) => {
                 if let Some(path) = self.lib.download_path(&t) {
                     engine.play(&path.to_string_lossy(), at);
@@ -1298,7 +1315,7 @@ impl App {
 
     fn set_view(&mut self, v: View) {
         if self.side_of(&v) && self.view != v {
-            self.page_dir = if matches!(v, View::Mix(_) | View::Artist(_) | View::Album(_)) { 1.0 } else { 0.0 };
+            self.page_dir = if matches!(v, View::Mix(_) | View::Artist(_) | View::Album(_) | View::OwnAlbum(_)) { 1.0 } else { 0.0 };
             self.fwd.clear();
             self.back.push(std::mem::replace(&mut self.view, v));
             if self.back.len() > 50 {
@@ -1318,6 +1335,7 @@ impl App {
         let gone = |v: &View| match v {
             View::Playlist(n) => !self.lib.playlists.contains_key(n),
             View::VideoList(id) => !self.lib.video_lists.iter().any(|l| l.id == *id),
+            View::OwnAlbum(first) => discover::own_album(&self.local_albums, first).is_none(),
             _ => false,
         };
         while let Some(v) = from.pop() {
@@ -1357,6 +1375,7 @@ impl App {
                 self.album_problem = None;
                 self.find_album_songs();
             }
+            View::OwnAlbum(first) => self.songs = discover::own_album(&self.local_albums, &first).map(|a| a.tracks.clone()).unwrap_or_default(),
             View::Albums => self.find_albums(),
             View::Artists => {
                 let names = self.artist_names();
@@ -1373,7 +1392,7 @@ impl App {
                 self.spawn("artist", move || Msg::ArtistTracks(key, sources::youtube_search(&query, 24)));
             }
         }
-        if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent | View::Album(_)) {
+        if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent | View::Album(_) | View::OwnAlbum(_)) {
             let list = track_source(&self.view, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
             let first: Vec<_> = list.iter().take(2).cloned().collect();
             self.warm_up(&first);
@@ -1741,8 +1760,9 @@ impl App {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Local(v) => {
+                Msg::Local(v, albums) => {
                     self.busy.remove("local");
+                    self.local_albums = albums;
                     self.local = v;
                 }
                 Msg::YouTube(q, r) => {
@@ -2462,7 +2482,7 @@ impl App {
         ui.add_space(6.0);
         for (ic, label, v) in [(icon::USER, "Artists", View::Artists), (icon::MUSIC_NOTES, "Songs", View::Songs), (icon::VINYL_RECORD, "Albums", View::Albums)]
         {
-            let here = self.view == v || (v == View::Albums && matches!(self.view, View::Album(_)));
+            let here = self.view == v || (v == View::Albums && matches!(self.view, View::Album(_) | View::OwnAlbum(_)));
             if nav_item(ui, ic, label, None, here, None, accent) {
                 self.set_view(v);
             }
@@ -2892,6 +2912,46 @@ impl App {
                 self.restore_modal = Some((path, false));
             }
         }
+        if self.reset_modal {
+            let mut go = false;
+            let m = egui::Modal::new("reset_library".into()).frame(lists::window_frame()).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("Reset music library?").font(FontId::new(20.0, semibold())).color(TEXT));
+                ui.add_space(4.0);
+                let what = "Removes your favorites, playlists, list of downloads and music history. Files, settings and videos stay.";
+                let devices = if self.sync.is_some() { " Sync is on, so your other devices lose them too." } else { "" };
+                ui.label(RichText::new(format!("{what}{devices}")).size(13.0).color(TEXT2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    go = ui.button("Reset").clicked();
+                    if ui.button("Cancel").clicked() {
+                        self.reset_modal = false;
+                    }
+                });
+            });
+            if go {
+                self.reset_library();
+            }
+            if go || m.should_close() {
+                self.reset_modal = false;
+            }
+        }
+    }
+
+    fn reset_library(&mut self) {
+        self.lib.reset_music();
+        // what plays goes on, alone
+        self.queue.truncate(self.qpos + 1);
+        self.queue.drain(..self.qpos.min(self.queue.len()));
+        self.qpos = 0;
+        self.lib.save();
+        self.album_picks.clear();
+        self.albums_of = None;
+        self.artist_ideas.clear();
+        self.sync_due = Instant::now();
+        self.scan();
+        self.refresh_home();
+        self.toast("Music library reset");
     }
 
     /// The name field the + in Your library opens: Enter creates the playlist and opens it,
@@ -4337,6 +4397,7 @@ impl App {
             View::Artists => self.artists_page(ui),
             View::Albums => self.albums_page(ui),
             View::Album(name) => self.album_page(ui, &name),
+            View::OwnAlbum(first) => self.own_album_page(ui, &first),
             View::Recent => {
                 self.cover_header(ui, (icon::CLOCK_COUNTER_CLOCKWISE, white(24)), &[], "History", "Recently played", "");
                 self.list(ui, View::Recent);
@@ -4555,7 +4616,7 @@ fn track_source<'a>(
         View::Playlist(n) => lib.playlists.get(n).map_or(&[][..], Vec::as_slice),
         View::Mix(i) => home.mixes.get(*i).map_or(&[][..], |m| &m.tracks),
         View::Found => found,
-        View::Songs | View::Album(_) => songs,
+        View::Songs | View::Album(_) | View::OwnAlbum(_) => songs,
         View::Artists | View::Albums | View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => &[],
         View::Subscriptions | View::Channel(_) | View::Later | View::Liked | View::VideoLists | View::VideoList(_) | View::LinkedList(_) => &[],
     }
@@ -6913,6 +6974,13 @@ impl App {
                                             }
                                         });
                                     });
+                                    if music {
+                                        row(ui, "Reset music library", "", |ui| {
+                                            if ui.button("Reset").clicked() {
+                                                self.reset_modal = true;
+                                            }
+                                        });
+                                    }
                                 });
 
                                 let tray = self.tray.is_some();

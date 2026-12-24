@@ -1,6 +1,7 @@
 //! The picture of a YouTube video: a second ffmpeg decodes it to frames, shown when the sound gets to them.
 //! The sound is the clock. A picture that's late skips frames, and one that fails leaves the still.
 
+use crate::pieces::{PIECE, Pieces};
 use crate::sources::{self, Looks, VideoFormat};
 use crate::subtitles::Caption;
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
@@ -113,7 +114,8 @@ impl Decoder {
 }
 
 /// YouTube sends an open-ended download little faster than it plays, and one asked for in pieces at full speed: the
-/// difference between a jump taking half a second or five. ffmpeg can ask in pieces since version 8.
+/// difference between a jump taking half a second or five. ffmpeg can ask in pieces since version 8.1; `Pieces` does it for
+/// the older ones most distributions have.
 static PIECES: LazyLock<bool> = LazyLock::new(|| {
     let help = sources::tool("ffmpeg").args(["-hide_banner", "-h", "protocol=http"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-request_size"))
@@ -124,15 +126,21 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     let mut cmd = sources::tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-user_agent", sources::PLAYER_UA]);
     cmd.args(["-rw_timeout", "8000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
+    let mut local = None;
     if *PIECES {
-        cmd.args(["-request_size", "4000000"]);
+        cmd.args(["-request_size", &PIECE.to_string()]);
+    } else if !f.pieces {
+        local = Pieces::of(&f.url);
+        // a proxy set for the web can't reach this computer
+        cmd.env("no_proxy", "127.0.0.1");
     }
+    let url = local.as_ref().map_or_else(|| f.url.clone(), Pieces::url);
     // left to itself it takes every core, and a third more memory and work for speed that isn't needed: this decodes
     // 1440p at 60 frames a second four times over
     cmd.args(["-threads", "3", "-filter_threads", "1"]);
     // raw frames carry no times: a steady rate makes frame n belong to second n / fps
     let filter = format!("fps={}:start_time=0,scale={}:{}:out_color_matrix=bt709:out_range=tv", f.fps, f.width, f.height);
-    cmd.args(["-ss", &format!("{from:.3}"), "-i", &f.url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
+    cmd.args(["-ss", &format!("{from:.3}"), "-i", &url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
     let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
     let mut out = child.stdout.take().unwrap();
     let mut bytes = vec![0u8; f.width * f.height + 2 * f.width.div_ceil(2) * f.height.div_ceil(2)];

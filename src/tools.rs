@@ -1,7 +1,9 @@
 //! The programs Sonavelt plays through: ffmpeg, yt-dlp and deno (which yt-dlp needs for YouTube).
 //! Found wherever they were installed, even after Sonavelt started, or downloaded on request from
-//! their official releases into Sonavelt's own folder, checked against the published SHA-256.
+//! their official releases into Sonavelt's own folder, checked against the published SHA-256. yt-dlp signs its list of
+//! those, which is checked too: whoever could swap the program on the server could swap a list beside it.
 
+use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -97,6 +99,67 @@ fn source(name: &str) -> Option<(&'static str, &'static str, Pack)> {
     })
 }
 
+/// The key yt-dlp signs its releases with (RSA, exponent 65537): AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581.
+const YTDLP_KEY: &str = "9Kxfc4xjwLdLYZbeQtXm83HAFV+zW9b/nqkI5PlhGXUxE1QoN1gDOZ4AK5R3Zv32as1IDvqQGKwetBinoO331A3/ktFxShGXXkS2HgGqqioUom1WpQ47zgTs7bt1utOxyxE0AKgO8Ez7\
+    iLdlqpqS+tDSHMq9uy8apoHTd5jb2doizvmz9Jykfwvj4BPR+MrcsA2tdszMej5mQp1Tjjrul2RBZnVMcXUPXxQ6nfS3ASmNiwznEmKNbGmNGFomVh7c1aGbtZDs450uRY6v8gRySyJg\
+    x+6TcR5u7Pz52rq6ZkBbQxa7pLftpYQ56SlJhq/yP9yB6h/1/vZz6EuLoqkOR6W5QfASvuFn6WohIO+S577jj32SDymMl2v9AO0KIzMIDqw/PKM0/lQpCpJCfoo12e4BzY5nAWlHSiu3\
+    wyBDmCOty8nOkFpBkE4oBX30lF1hwwjvWlzYT93o6hVoBjLQlLK25HCZFrlmO6uQEcv9OR20jNyuA1PXqrZ8ZoldVkPJ17iPSYCUEb4eT05J8uS7cas3Jqr1jvU4xwW67NeATxDvX3F8\
+    Si/whQW81w0r7wIAK3aqpTKJ3EP8onE5Xy+qsyfBChYqlteEDE3QJ+krrmU6HVwk4iJ8KE+1o47hTyinb3x9Rj+G56nc058y8QkgyBLX8nz7CF/vRiOyZJP82Y0=";
+
+/// Whether `sig`, a detached OpenPGP signature, is yt-dlp's for `data`.
+fn signed_by_ytdlp(data: &[u8], sig: &[u8]) -> bool {
+    signed(data, sig).unwrap_or(false)
+}
+
+fn signed(data: &[u8], sig: &[u8]) -> Option<bool> {
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents};
+    let two = |at: usize| Some(u16::from_be_bytes([*sig.get(at)?, *sig.get(at + 1)?]) as usize);
+    // the packet's kind, and its length in the old or the new way of writing one
+    let start = match *sig.first()? {
+        0x88 => 2,
+        0x89 => 3,
+        0xc2 => match *sig.get(1)? {
+            ..192 => 2,
+            192..224 => 3,
+            255 => 6,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let body = sig.get(start..)?;
+    // version 4, over a file, by RSA
+    let [4, 0, 1, digest, ..] = *body else { return None };
+    let how = match digest {
+        8 => &RSA_PKCS1_2048_8192_SHA256,
+        10 => &RSA_PKCS1_2048_8192_SHA512,
+        _ => return None,
+    };
+    let hashed = 6 + two(start + 4)?;
+    // after what isn't signed and two bytes to tell a wrong one early comes the number itself, without its leading zeros
+    let number = hashed + 2 + two(start + hashed)? + 2;
+    let given = body.get(number + 2..number + 2 + two(start + number)?.div_ceil(8))?;
+    let n = BASE64.decode(YTDLP_KEY).ok()?;
+    let mut whole = vec![0; n.len().checked_sub(given.len())?];
+    whole.extend_from_slice(given);
+    let message = [data, body.get(..hashed)?, &[4, 0xff], &(hashed as u32).to_be_bytes()].concat();
+    Some(RsaPublicKeyComponents { n: &n[..], e: &[1, 0, 1][..] }.verify(how, &message, &whole).is_ok())
+}
+
+/// The checksums published for a tool; yt-dlp's only with its signature.
+fn published(name: &str, sums: &str) -> Result<String, String> {
+    let get = |u: &str| {
+        let mut bytes = vec![];
+        let answer = crate::updater::download(u).call().map_err(|e| format!("Couldn't download {name}: {e}"))?;
+        answer.into_reader().take(1 << 20).read_to_end(&mut bytes).map_err(|e| format!("Couldn't download {name}: {e}"))?;
+        Ok::<_, String>(bytes)
+    };
+    let list = get(sums)?;
+    if name == "yt-dlp" && !signed_by_ytdlp(&list, &get(&format!("{sums}.sig"))?) {
+        return Err("The yt-dlp download isn't signed by its makers, so it wasn't installed".into());
+    }
+    String::from_utf8(list).map_err(|e| e.to_string())
+}
+
 /// The hash for `file` in a checksum list: on its line ("<hash>  file"), or the only hash in a
 /// one-file list (deno's, which is PowerShell output on Windows; gyan.dev's, a bare hash).
 fn expected_hash(list: &str, file: &str) -> Option<String> {
@@ -119,7 +182,7 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
     let (url, sums, pack) = source(name).ok_or(format!("No download of {name} for this computer"))?;
     let file = url.rsplit('/').next().unwrap_or(url);
     let get = |u: &str| crate::updater::download(u).call().map_err(|e| format!("Couldn't download {name}: {e}"));
-    let list = get(sums)?.into_string().map_err(|e| e.to_string())?;
+    let list = published(name, sums)?;
     let want = expected_hash(&list, file).ok_or(format!("No checksum published for {file}"))?;
 
     let dir = bin_dir();
@@ -254,8 +317,7 @@ fn refresh_ytdlp_now() -> Result<bool, String> {
         return Ok(false);
     }
     let (url, sums, _) = source("yt-dlp").ok_or("No download of yt-dlp for this computer")?;
-    let resp = crate::updater::download(sums).call().map_err(|e| e.to_string())?;
-    let list = resp.into_string().map_err(|e| e.to_string())?;
+    let list = published("yt-dlp", sums)?;
     let newest = expected_hash(&list, url.rsplit('/').next().unwrap_or(url)).ok_or("No checksum published for yt-dlp")?;
     // a copy that won't start is replaced even when its hash is the newest one, which the hash alone can't show
     let old = file_hash(&ours).map_err(|e| e.to_string())? != newest || !runs_within(&ours, &["--version"], PROBE);
@@ -459,6 +521,39 @@ mod tests {
         let wide: Vec<u16> = "C:\\WINDOWS\\system32\0oot%\\system32\0\0".encode_utf16().collect();
         assert_eq!(until_nul(&wide), "C:\\WINDOWS\\system32");
         assert_eq!(until_nul(&[]), "");
+    }
+
+    #[test]
+    fn only_yt_dlps_own_signature_counts() {
+        // the list of a real release; git may have changed its line ends
+        let list = include_str!("testdata/yt-dlp-sums").replace("\r\n", "\n");
+        let sig = include_bytes!("testdata/yt-dlp-sums.sig");
+        assert!(signed_by_ytdlp(list.as_bytes(), sig));
+        assert!(!signed_by_ytdlp(list.replacen('a', "b", 1).as_bytes(), sig), "another list");
+        for at in 0..sig.len() {
+            let mut other = sig.to_vec();
+            other[at] ^= 1;
+            // neither the length written in the packet nor what it says unsigned is part of what counts
+            let counts = !(1..3).contains(&at) && !(38..52).contains(&at);
+            assert!(!counts || !signed_by_ytdlp(list.as_bytes(), &other), "byte {at} changed");
+            assert!(!signed_by_ytdlp(list.as_bytes(), &sig[..at]), "cut off at {at}");
+        }
+        // the key is the one its fingerprint names
+        let n = BASE64.decode(YTDLP_KEY).unwrap();
+        let mut key = vec![4];
+        key.extend(1677455406u32.to_be_bytes());
+        key.extend([&[1, 16, 0][..], &n, &[0, 17, 1, 0, 1]].concat());
+        let packet = [&[0x99][..], &(key.len() as u16).to_be_bytes(), &key].concat();
+        let print = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &packet);
+        assert_eq!(print.as_ref().iter().map(|b| format!("{b:02X}")).collect::<String>(), "AC0CBBE6848D6A873464AF4E57CF65933B5A7581");
+    }
+
+    // Network: cargo test -- --ignored newest_yt_dlp_is_signed
+    #[test]
+    #[ignore]
+    fn newest_yt_dlp_is_signed() {
+        let (url, sums, _) = source("yt-dlp").unwrap();
+        assert!(expected_hash(&published("yt-dlp", sums).unwrap(), url.rsplit('/').next().unwrap()).is_some());
     }
 
     #[test]

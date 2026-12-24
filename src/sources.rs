@@ -2,6 +2,7 @@
 //! and lyrics (lrclib.net). All functions block; call them from a worker thread.
 
 use crate::library::{Source, Track};
+use crate::outside::{OUTSIDE, is_web};
 use crate::subtitles::Caption;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -35,12 +36,26 @@ pub fn tool(program: &str) -> Command {
 /// would otherwise have every file's tags read.
 const MAX_SCAN: usize = 50_000;
 
-pub fn scan_folder(dir: &str) -> Vec<Track> {
+/// A file in the music folder, and where it belongs.
+pub struct Filed {
+    pub track: Track,
+    /// Its album, by its tag, else by the folder it's in.
+    pub album: Option<String>,
+    /// Whose album it is, when the file says so.
+    pub by: Option<String>,
+    /// That folder, for one without a tag.
+    pub folder: Option<PathBuf>,
+    /// Disc and number, 0 when unknown.
+    pub place: (u32, u32),
+}
+
+pub fn scan_folder(dir: &str) -> Vec<Filed> {
     scan_limited(dir, MAX_SCAN)
 }
 
-fn scan_limited(dir: &str, max: usize) -> Vec<Track> {
-    let mut v: Vec<Track> = walkdir::WalkDir::new(shellexpand(dir))
+fn scan_limited(dir: &str, max: usize) -> Vec<Filed> {
+    let root = PathBuf::from(shellexpand(dir));
+    let mut v: Vec<Filed> = walkdir::WalkDir::new(&root)
         .follow_links(true)
         .into_iter()
         .filter_map(Result::ok)
@@ -53,7 +68,7 @@ fn scan_limited(dir: &str, max: usize) -> Vec<Track> {
                 Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
                 None => (parent_name(e.path()), stem),
             };
-            let (mut duration, mut album) = (None, None);
+            let (mut duration, mut album, mut by, mut place) = (None, None, None, (0, 0));
             if let Ok(file) = lofty::read_from_path(e.path()) {
                 use lofty::prelude::*;
                 duration = Some(file.properties().duration().as_secs_f64()).filter(|d| *d > 0.0);
@@ -62,12 +77,19 @@ fn scan_limited(dir: &str, max: usize) -> Vec<Track> {
                     title = clean(tag.title()).unwrap_or(title);
                     artist = clean(tag.artist()).unwrap_or(artist);
                     album = clean(tag.album());
+                    by = clean(tag.get_string(lofty::tag::ItemKey::AlbumArtist).map(Into::into));
+                    place = (tag.disk().unwrap_or(0), tag.track().unwrap_or(0));
                 }
             }
-            Track { title, artist, source: Source::Local(e.path().to_path_buf()), duration, art: None, album }
+            // the music folder itself is no album
+            let folder = e.path().parent().filter(|p| album.is_none() && *p != root && !parent_name(e.path()).is_empty()).map(Path::to_path_buf);
+            let shelf = album.clone().or_else(|| folder.as_ref().map(|_| parent_name(e.path())));
+            let track = Track { title, artist, source: Source::Local(e.path().to_path_buf()), duration, art: None, album };
+            Filed { track, album: shelf, by, folder, place }
         })
         .collect();
-    v.sort_by(|a, b| (&a.artist, &a.title).cmp(&(&b.artist, &b.title)));
+    // albums in the order they play
+    v.sort_by(|a, b| (&a.album, a.place, &a.track.artist, &a.track.title).cmp(&(&b.album, b.place, &b.track.artist, &b.track.title)));
     v
 }
 
@@ -592,6 +614,12 @@ impl Stream {
 pub const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub static PLAYER: std::sync::LazyLock<ureq::Agent> =
     std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).resolver(resolve).build());
+
+/// For a video's bytes, which take as long as they take: only a silent server is given up on.
+pub static MEDIA: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    let wait = std::time::Duration::from_secs(8);
+    ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout_connect(wait).timeout_read(wait).resolver(resolve).build()
+});
 
 /// Remembers addresses: where a DNS server is down each lookup takes many seconds, longer than a request may.
 /// Forgotten after a few minutes, since a change of network can leave the old addresses unreachable.
@@ -1182,11 +1210,11 @@ fn music_station(s: &Value) -> bool {
 }
 
 fn station(s: &Value) -> Option<Track> {
-    let url = s["url_resolved"].as_str().filter(|u| !u.is_empty())?;
+    let url = s["url_resolved"].as_str().filter(|u| is_web(u))?;
     let tags: Vec<&str> = s["tags"].as_str().unwrap_or("").split(',').filter(|t| !t.is_empty()).take(3).collect();
     let country = s["countrycode"].as_str().unwrap_or("");
     // logo candidates, best first: the listed logo, then the station's website to find one on
-    let art: Vec<&str> = [s["favicon"].as_str(), s["homepage"].as_str()].into_iter().flatten().filter(|u| u.starts_with("http")).collect();
+    let art: Vec<&str> = [s["favicon"].as_str(), s["homepage"].as_str()].into_iter().flatten().filter(|u| is_web(u)).collect();
     Some(Track {
         title: s["name"].as_str()?.trim().to_string(),
         artist: [country.to_string(), tags.join(", ")].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · "),
@@ -1201,7 +1229,7 @@ fn station(s: &Value) -> Option<Track> {
 /// host, refused); slow or odd servers are given the benefit of the doubt.
 fn stream_alive(source: &Source) -> Option<bool> {
     let Source::Radio(url) = source else { return Some(true) };
-    match ureq::get(url).set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1").timeout(std::time::Duration::from_secs(5)).call() {
+    match OUTSIDE.get(url).set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1").timeout(std::time::Duration::from_secs(5)).call() {
         Ok(_) => Some(true),
         Err(ureq::Error::Status(code, _)) => Some(code < 400),
         Err(ureq::Error::Transport(t)) => match t.kind() {
@@ -1714,12 +1742,29 @@ mod tests {
         tag.set_artist("Real Artist".into());
         tag.save_to_path(&tagged, lofty::config::WriteOptions::default()).unwrap();
         wav(&dir.join("Some Band - Some Song.wav"));
+        for (file, title, track) in [("a.wav", "Closer", 10), ("b.wav", "Opener", 1), ("c.wav", "Middle", 2)] {
+            wav(&dir.join(file));
+            let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+            tag.set_title(title.into());
+            tag.set_album("An Album".into());
+            tag.set_track(track);
+            tag.save_to_path(dir.join(file), lofty::config::WriteOptions::default()).unwrap();
+        }
 
-        let found = scan_folder(dir.to_str().unwrap());
+        std::fs::create_dir_all(dir.join("Demos")).unwrap();
+        wav(&dir.join("Demos").join("Some Band - Rough.wav"));
+
+        let files = scan_folder(dir.to_str().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+        let shelf = |t: &str| files.iter().find(|f| f.track.title == t).unwrap().album.as_deref();
+        assert_eq!((shelf("Rough"), shelf("Some Song"), shelf("Opener")), (Some("Demos"), None, Some("An Album")));
+        let found: Vec<Track> = files.iter().map(|f| f.track.clone()).collect();
+        assert_eq!(found.iter().find(|t| t.title == "Rough").unwrap().album, None, "a folder isn't what the song says");
         let get = |t: &str| found.iter().find(|x| x.title == t).unwrap_or_else(|| panic!("{t} missing from {found:?}"));
         assert_eq!(get("Real Title").artist, "Real Artist");
         assert_eq!(get("Some Song").artist, "Some Band");
+        let album: Vec<&str> = found.iter().filter(|t| t.album.as_deref() == Some("An Album")).map(|t| t.title.as_str()).collect();
+        assert_eq!(album, ["Opener", "Middle", "Closer"], "in the order it plays");
         assert!(get("Real Title").duration.is_some_and(|d| (d - 1.0).abs() < 0.05));
     }
 
@@ -1738,6 +1783,15 @@ mod tests {
         let parsed = parse_lrc(lrc);
         let got: Vec<(f64, &str)> = parsed.iter().map(|(t, l)| (*t, l.as_str())).collect();
         assert_eq!(got, [(1.0, "first"), (3.5, "chorus"), (5.0, "second"), (10.0, "chorus")]);
+    }
+
+    #[test]
+    fn a_station_is_on_the_web() {
+        let at = |url: &str| station(&serde_json::json!({ "name": "FM", "url_resolved": url, "favicon": "file:///x.png", "homepage": "https://fm.example" }));
+        assert_eq!(at("https://fm.example/live").unwrap().art.as_deref(), Some("https://fm.example"));
+        for other in ["file:///home/me/song.mp3", "concat:a|b", "data:,", ""] {
+            assert!(at(other).is_none(), "{other}");
+        }
     }
 
     #[test]
