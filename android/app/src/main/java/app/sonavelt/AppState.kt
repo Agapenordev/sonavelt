@@ -377,6 +377,7 @@ class AppState(val ctx: Context) {
             warmUp(listOf(t))
         } ?: warmHome()
         wakeMusic()
+        if (onVideos) tube.freshFeed() // opened on it, so nothing went there
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
         main.launch {
             // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
