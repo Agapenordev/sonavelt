@@ -48,6 +48,7 @@ use egui_phosphor::regular as icon;
 use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -97,7 +98,7 @@ fn main() -> eframe::Result {
             ..Default::default()
         };
         let slot = &mut app;
-        eframe::run_native(
+        let closed = eframe::run_native(
             "sonavelt",
             options,
             Box::new(move |cc| {
@@ -107,7 +108,9 @@ fn main() -> eframe::Result {
                 }
                 Ok(Box::new(Window(Option::as_mut(slot).unwrap())))
             }),
-        )?;
+        );
+        library::flush();
+        closed?;
         // Window closed. With a tray, keep playing in the background until "Show" or "Quit".
         let Some(a) = app.as_mut() else { break };
         if a.quitting || a.tray.is_none() || !a.lib.settings.close_to_tray || !a.background() {
@@ -117,6 +120,7 @@ fn main() -> eframe::Result {
     if let Some(a) = app.as_mut() {
         a.save_position();
     }
+    library::flush();
     Ok(())
 }
 
@@ -423,6 +427,9 @@ struct App {
     rx: Receiver<Msg>,
     local: Vec<Track>,
     local_albums: Vec<discover::Group>,
+    /// Your library by artist, and the artist on screen
+    yours: Rc<discover::Yours>,
+    artist: Rc<discover::ArtistSongs>,
     yt: Vec<Track>,
     radios: Vec<Track>,
     found_stations: Vec<Track>,
@@ -735,6 +742,8 @@ impl App {
             rx,
             local: vec![],
             local_albums: vec![],
+            yours: Default::default(),
+            artist: Default::default(),
             yt: vec![],
             radios: sources::curated_radios(),
             found_stations: vec![],
@@ -902,6 +911,9 @@ impl App {
 
     /// Play a whole list (library, favorites, playlist) starting at `i`.
     fn play_list(&mut self, list: Vec<Track>, i: usize) {
+        if list.is_empty() {
+            return;
+        }
         let (list, i) = if self.offline {
             match playable(list, i, |t| self.lib.offline_ok(t)) {
                 Some(found) => found,
@@ -1527,7 +1539,7 @@ impl App {
                     self.lib.save();
                 }
                 View::Favorites => self.toggle_favorite(&list[i]),
-                View::Recent => self.lib.forget(&list[i]),
+                View::Recent => self.lib.forget(&list[i..=i]),
                 _ => {}
             },
         }
@@ -1733,6 +1745,7 @@ impl App {
     // ---------- per-frame logic ----------
 
     fn tick(&mut self, ctx: &egui::Context) {
+        self.art.find_covers(self.lib.settings.find_covers);
         self.art.poll(ctx);
         // checked often while offline, so songs come back soon after the connection does
         let every = if self.offline { 5 } else { 30 };
@@ -1764,6 +1777,8 @@ impl App {
                     self.busy.remove("local");
                     self.local_albums = albums;
                     self.local = v;
+                    self.sort_own_albums();
+                    library::changed();
                 }
                 Msg::YouTube(q, r) => {
                     if q != self.submitted {
@@ -2038,6 +2053,7 @@ impl App {
                 Msg::ArtistPhotos(found) => {
                     self.busy.remove("photos");
                     self.artist_photos.extend(found);
+                    library::changed();
                     if self.view == View::Artists {
                         self.find_artist_ideas();
                     }
@@ -2094,6 +2110,7 @@ impl App {
                     self.busy.remove("artist");
                     if let Ok(v) = r {
                         self.artist_tracks.insert(key, v);
+                        library::changed();
                     }
                 }
                 Msg::ImportFailed(e) => {
@@ -2641,9 +2658,10 @@ impl App {
         }
         let mut act = None;
         let pinned = self.lib.pinned.contains(name);
-        let tracks = self.lib.playlists.get(name).cloned().unwrap_or_default();
-        let has_online = tracks.iter().any(|t| matches!(t.source, Source::YouTube(_)));
+        // copied only when it's played or downloaded: this runs for every playlist in the sidebar, every frame
+        let tracks = self.lib.playlists.get(name).map_or(&[][..], Vec::as_slice);
         resp.context_menu(|ui| {
+            let has_online = tracks.iter().any(|t| matches!(t.source, Source::YouTube(_)));
             ui.set_min_width(176.0);
             if !tracks.is_empty() && ui.button(format!("{}  Play", icon::PLAY)).clicked() {
                 act = Some(Act::Play);
@@ -2671,12 +2689,15 @@ impl App {
             }
         });
         match act {
-            Some(Act::Play) => self.play_list(tracks, 0),
+            Some(Act::Play) => self.play_list(tracks.to_vec(), 0),
             Some(Act::Add) => {
                 self.picker = Some(name.to_owned());
                 self.pick_query.clear();
             }
-            Some(Act::Download) => self.download(&tracks),
+            Some(Act::Download) => {
+                let tracks = tracks.to_vec();
+                self.download(&tracks);
+            }
             Some(Act::Pin) => {
                 if pinned {
                     self.lib.pinned.remove(name);
@@ -2760,7 +2781,16 @@ impl App {
                 self.toast("No songs found in that CSV");
                 return false;
             }
-            let entries: Vec<_> = entries.into_iter().take(150).collect();
+            if self.busy.contains("import") {
+                self.toast("Still importing the last one");
+                return false;
+            }
+            // each is a search on YouTube, which refuses for a while when asked too often
+            const MOST: usize = 150;
+            if entries.len() > MOST {
+                self.toast(format!("Importing the first {MOST} of {} songs", entries.len()));
+            }
+            let entries: Vec<_> = entries.into_iter().take(MOST).collect();
             let job = Importing::new(&stem, entries.len(), self.ctx.input(|i| i.time));
             let done = job.done.clone();
             self.importing = Some(job);
@@ -3459,13 +3489,9 @@ impl App {
                             self.lib.save();
                         }
                         View::Favorites => {
-                            self.lib.favorites.retain(|t| !keys.contains(&t.key()));
-                            self.lib.save();
+                            self.lib.unfavorite(&selected_tracks);
                         }
-                        View::Recent => {
-                            self.lib.recent.retain(|t| !keys.contains(&t.key()));
-                            self.lib.save();
-                        }
+                        View::Recent => self.lib.forget(&selected_tracks),
                         _ => {}
                     }
                     return;
@@ -3648,12 +3674,10 @@ impl App {
             if list.is_empty() {
                 return;
             }
-            let here = self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.key() == c.key()))
-                && self.queue.first().map(Track::key) == list.first().map(Track::key);
+            let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
+                && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
             // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
-            let online: Vec<&Track> = list.iter().filter(|t| matches!(t.source, Source::YouTube(_))).collect();
-            let saved = (matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites) && !online.is_empty())
-                .then(|| online.iter().all(|t| self.lib.offline_ok(t)));
+            let saved = matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites).then(|| self.lib.all_downloaded(list)).flatten();
             if round_play(ui, accent, here && self.playing()).on_hover_text(if here { "Play or pause" } else { "Play" }).clicked() {
                 if here {
                     self.toggle_play();
@@ -4025,7 +4049,7 @@ impl App {
                 ui.add_space(16.0);
             }
             let next = self.qpos + 1..self.queue.len();
-            let similar = next.clone().find(|i| self.follow.added.contains(&self.queue[*i].key()));
+            let similar = next.clone().find(|i| !self.follow.added.is_empty() && self.follow.added.contains(&self.queue[*i].key()));
             if similar != Some(self.qpos + 1) {
                 if !next.is_empty() {
                     ui.label(RichText::new("Next up").size(12.0).color(MUTED));
@@ -4042,6 +4066,12 @@ impl App {
                     ui.add_space(if i > self.qpos + 1 { 16.0 } else { 0.0 });
                     ui.label(RichText::new("Similar songs").size(12.0).color(MUTED));
                     ui.add_space(6.0);
+                }
+                // the queue can be a whole library: only the rows on screen are drawn, the others keep their place
+                let row = vec2(ui.available_width(), QUEUE_ROW_H);
+                if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, row)) {
+                    ui.allocate_space(row);
+                    continue;
                 }
                 let t = self.queue[i].clone();
                 let resp = queue_row(ui, &mut self.art, &t, None);
@@ -4817,106 +4847,114 @@ fn context_menu(resp: &egui::Response, i: usize, t: &Track, fav: bool, c: &RowCt
 
 fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mut ArtCache, moved: &mut Option<(usize, usize)>) -> Option<RowAct> {
     let mut act = None;
-    let t_now = ui.input(|i| i.time) as f32;
     // shrinks to a short list's height, so what follows the list (a playlist's suggestions) sits right under it
     egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let first = range.start;
         for (n, &i) in idx[range].iter().enumerate() {
-            let t = &list[i];
-            let is_cur = c.is_current(i, t);
-            let is_sel = c.selected.contains(&t.key());
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
-            let drag_tracks =
-                if is_sel && c.selected.len() > 1 { list.iter().filter(|x| c.selected.contains(&x.key())).cloned().collect() } else { vec![t.clone()] };
-            resp.dnd_set_drag_payload(DragTracks { tracks: drag_tracks, from: c.reorderable.then_some(i) });
-            if c.reorderable {
-                if let Some(payload) = resp.dnd_hover_payload::<DragTracks>()
-                    && let Some(from) = payload.from.filter(|&f| f != i)
-                {
-                    let y = if from < i { r.bottom() } else { r.top() };
-                    ui.painter().hline(r.x_range(), y, Stroke::new(2.0, c.accent));
-                }
-                if let Some(payload) = resp.dnd_release_payload::<DragTracks>()
-                    && let Some(from) = payload.from
-                {
-                    *moved = Some((from, i));
-                }
-            }
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-            warm_on_rest(ui, t, hover);
-            let mut dim = ui.painter().clone();
-            if c.offline && !c.lib.offline_ok(t) {
-                dim.multiply_opacity(0.35);
-            }
-            let p = &dim;
-            if is_sel {
-                p.rect_filled(r, 12, c.accent.gamma_multiply(0.18));
-            } else if is_cur {
-                p.rect_filled(r, 12, SELECTED);
-            } else if hover > 0.0 {
-                p.rect_filled(r, 12, white((13.0 * hover) as u8));
-            }
-            let num = r.left_center() + vec2(26.0, 0.0);
-            if is_cur {
-                viz::eq(p, num - vec2(4.0, 0.0), t_now, c.level, c.playing, c.accent);
-            } else if hover > 0.5 {
-                p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY, FontId::proportional(15.0), TEXT);
-            } else {
-                p.text(num, egui::Align2::RIGHT_CENTER, format!("{}", first + n + 1), FontId::monospace(12.0), MUTED);
-            }
-            let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
-            art_img(p, cache, t, thumb, 8);
-            let online = matches!(t.source, Source::YouTube(_));
-            let saved = online && c.lib.downloads.iter().any(|d| d.source == t.source);
-            let download = Rect::from_center_size(pos2(r.right() - 160.0, r.center().y), Vec2::splat(28.0));
-            let text_w = r.width() - if online { 280.0 } else { 240.0 };
-            let title_col = if is_cur { c.accent } else { TEXT };
-            let (title, artist) = shown(t);
-            text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
-            text(p, thumb.right_top() + vec2(14.0, 21.0), &artist, 13.0, TEXT2, text_w, FontFamily::Proportional);
-            if let Some(d) = t.duration {
-                p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
-            }
-            let fav = c.lib.is_fav(t);
-            let heart = Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), Vec2::splat(28.0));
-            let plus = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), Vec2::splat(28.0));
-            let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
-            let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
-            if saved || (online && hover > 0.0) {
-                let (icon, color) = if saved { (icon::CHECK_CIRCLE, c.accent) } else { (icon::DOWNLOAD_SIMPLE, hl(download).gamma_multiply(hover)) };
-                p.text(download.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
-            }
-            if fav || hover > 0.0 {
-                heart_icon(p, heart.center(), 17.0, fav, hl(heart).gamma_multiply(hover));
-            }
-            if hover > 0.0 {
-                p.text(plus.center(), egui::Align2::CENTER_CENTER, icon::PLUS, FontId::proportional(17.0), hl(plus).gamma_multiply(hover));
-            }
-            if resp.clicked() {
-                let at = resp.interact_pointer_pos().unwrap_or_default();
-                act = Some(if heart.contains(at) {
-                    RowAct::Fav(i)
-                } else if plus.contains(at) {
-                    RowAct::Enqueue(i)
-                } else if online && !saved && download.contains(at) {
-                    RowAct::Download(i)
-                } else {
-                    RowAct::Play(i)
-                });
-            }
-            let resp = if heart.contains(pointer) {
-                resp.on_hover_text(if fav { "Remove from favorites" } else { "Add to favorites" })
-            } else if plus.contains(pointer) {
-                resp.on_hover_text("Add to queue")
-            } else if online && download.contains(pointer) {
-                resp.on_hover_text(if saved { "Available offline" } else { "Download for offline listening" })
-            } else {
-                resp
-            };
-            context_menu(&resp, i, t, fav, c, &mut act);
+            act = track_row(ui, list, i, first + n + 1, c, cache, moved).or(act.take());
         }
     });
+    act
+}
+
+/// One song of a list, numbered `n`.
+fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache: &mut ArtCache, moved: &mut Option<(usize, usize)>) -> Option<RowAct> {
+    let mut act = None;
+    let t_now = ui.input(|i| i.time) as f32;
+    let t = &list[i];
+    let is_cur = c.is_current(i, t);
+    let is_sel = c.selected.contains(&t.key());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+    if resp.drag_started() {
+        let tracks = if is_sel && c.selected.len() > 1 { list.iter().filter(|x| c.selected.contains(&x.key())).cloned().collect() } else { vec![t.clone()] };
+        resp.dnd_set_drag_payload(DragTracks { tracks, from: c.reorderable.then_some(i) });
+    }
+    if c.reorderable {
+        if let Some(payload) = resp.dnd_hover_payload::<DragTracks>()
+            && let Some(from) = payload.from.filter(|&f| f != i)
+        {
+            let y = if from < i { r.bottom() } else { r.top() };
+            ui.painter().hline(r.x_range(), y, Stroke::new(2.0, c.accent));
+        }
+        if let Some(payload) = resp.dnd_release_payload::<DragTracks>()
+            && let Some(from) = payload.from
+        {
+            *moved = Some((from, i));
+        }
+    }
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+    warm_on_rest(ui, t, hover);
+    let mut dim = ui.painter().clone();
+    if c.offline && !c.lib.offline_ok(t) {
+        dim.multiply_opacity(0.35);
+    }
+    let p = &dim;
+    if is_sel {
+        p.rect_filled(r, 12, c.accent.gamma_multiply(0.18));
+    } else if is_cur {
+        p.rect_filled(r, 12, SELECTED);
+    } else if hover > 0.0 {
+        p.rect_filled(r, 12, white((13.0 * hover) as u8));
+    }
+    let num = r.left_center() + vec2(26.0, 0.0);
+    if is_cur {
+        viz::eq(p, num - vec2(4.0, 0.0), t_now, c.level, c.playing, c.accent);
+    } else if hover > 0.5 {
+        p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY, FontId::proportional(15.0), TEXT);
+    } else {
+        p.text(num, egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(12.0), MUTED);
+    }
+    let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
+    art_img(p, cache, t, thumb, 8);
+    let online = matches!(t.source, Source::YouTube(_));
+    let saved = online && c.lib.downloads.iter().any(|d| d.source == t.source);
+    let download = Rect::from_center_size(pos2(r.right() - 160.0, r.center().y), Vec2::splat(28.0));
+    let text_w = r.width() - if online { 280.0 } else { 240.0 };
+    let title_col = if is_cur { c.accent } else { TEXT };
+    let (title, artist) = shown(t);
+    text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
+    text(p, thumb.right_top() + vec2(14.0, 21.0), &artist, 13.0, TEXT2, text_w, FontFamily::Proportional);
+    if let Some(d) = t.duration {
+        p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
+    }
+    let fav = c.lib.is_fav(t);
+    let heart = Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), Vec2::splat(28.0));
+    let plus = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), Vec2::splat(28.0));
+    let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
+    let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
+    if saved || (online && hover > 0.0) {
+        let (icon, color) = if saved { (icon::CHECK_CIRCLE, c.accent) } else { (icon::DOWNLOAD_SIMPLE, hl(download).gamma_multiply(hover)) };
+        p.text(download.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
+    }
+    if fav || hover > 0.0 {
+        heart_icon(p, heart.center(), 17.0, fav, hl(heart).gamma_multiply(hover));
+    }
+    if hover > 0.0 {
+        p.text(plus.center(), egui::Align2::CENTER_CENTER, icon::PLUS, FontId::proportional(17.0), hl(plus).gamma_multiply(hover));
+    }
+    if resp.clicked() {
+        let at = resp.interact_pointer_pos().unwrap_or_default();
+        act = Some(if heart.contains(at) {
+            RowAct::Fav(i)
+        } else if plus.contains(at) {
+            RowAct::Enqueue(i)
+        } else if online && !saved && download.contains(at) {
+            RowAct::Download(i)
+        } else {
+            RowAct::Play(i)
+        });
+    }
+    let resp = if heart.contains(pointer) {
+        resp.on_hover_text(if fav { "Remove from favorites" } else { "Add to favorites" })
+    } else if plus.contains(pointer) {
+        resp.on_hover_text("Add to queue")
+    } else if online && download.contains(pointer) {
+        resp.on_hover_text(if saved { "Available offline" } else { "Download for offline listening" })
+    } else {
+        resp
+    };
+    context_menu(&resp, i, t, fav, c, &mut act);
     act
 }
 
@@ -5176,9 +5214,11 @@ fn nav_item(ui: &mut Ui, ic: &str, label: &str, count: Option<usize>, selected: 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+const QUEUE_ROW_H: f32 = 52.0;
+
 /// A compact song row for the queue panel; `current` paints it as playing, in that color.
 fn queue_row(ui: &mut Ui, cache: &mut ArtCache, t: &Track, current: Option<Color32>) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click_and_drag());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), QUEUE_ROW_H), Sense::click_and_drag());
     let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let p = ui.painter();
     p.rect_filled(r, 8, white((12.0 * hov) as u8));
@@ -6064,6 +6104,7 @@ impl App {
     /// Start the freshly installed build, then quit this one.
     fn restart(&mut self, ctx: &egui::Context) {
         self.lib.save();
+        library::flush();
         // before the new one looks for a running copy
         single::LEAVING.store(true, std::sync::atomic::Ordering::Relaxed);
         match std::process::Command::new(&self.exe).spawn() {
@@ -6253,7 +6294,7 @@ impl App {
     }
 
     fn tray_tick(&mut self) {
-        let failed = self.lib.save_error.borrow().clone();
+        let failed = library::save_error();
         if self.save_error != failed {
             if let Some(e) = &failed {
                 self.toast(format!("Couldn't save your library: {e}"));
@@ -6662,72 +6703,6 @@ impl App {
         }
     }
 
-    fn artist_page(&mut self, ui: &mut Ui, name: &str) {
-        let key = library::artist_key(name);
-        let mut owned = Vec::new();
-        let mut seen = HashSet::new();
-        let known = discover::singers(&self.your_songs());
-        for t in self.local.iter().chain(&self.lib.favorites).chain(&self.lib.recent).chain(self.lib.playlists.values().flatten()) {
-            if !t.is_radio() && library::artist_key(&discover::singer(t, &known)) == key && seen.insert(t.key()) {
-                owned.push(t.clone());
-            }
-        }
-        let online = self.artist_tracks.get(&key).cloned().unwrap_or_default();
-        let mut all = owned.clone();
-        for t in &online {
-            if seen.insert(t.key()) {
-                all.push(t.clone());
-            }
-        }
-        let (title, photo) = match self.artist_photo(name) {
-            Some((proper, pic)) => (proper, Some(pic)),
-            None => (name.to_string(), None),
-        };
-        // the photo once it has loaded; a letter tile in the meantime would look like a missing picture
-        let photo = photo.filter(|p| self.art.get(p).is_some());
-        let covers: Vec<Track> = photo.into_iter().chain(all.iter().take(4).cloned()).collect();
-        let meta = if self.busy.contains("artist") && online.is_empty() {
-            format!("{} in your library · Finding more…", owned.len())
-        } else {
-            count(all.len(), "song")
-        };
-        self.cover_header(ui, (icon::USER, white(24)), &covers, "Artist", &title, &meta);
-        if !all.is_empty() && round_play(ui, self.aura.accent, false).on_hover_text("Play").clicked() {
-            self.play_list(all.clone(), 0);
-        }
-        ui.add_space(16.0);
-        if all.is_empty() {
-            if self.busy.contains("artist") {
-                self.searching(ui);
-            } else {
-                self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
-            }
-            return;
-        }
-        let idx: Vec<usize> = (0..all.len()).collect();
-        let names = self.lib.playlist_names();
-        let empty_sel = HashSet::new();
-        let row = RowCtx {
-            lib: &self.lib,
-            current: self.current.as_ref(),
-            playing_idx: None,
-            names: &names,
-            removable: false,
-            suggested: false,
-            why: None,
-            playing: self.playing(),
-            level: self.level,
-            accent: self.aura.accent,
-            selected: &empty_sel,
-            reorderable: false,
-            offline: self.offline,
-        };
-        let mut moved = None;
-        if let Some(act) = track_list(ui, &all, &idx, &row, &mut self.art, &mut moved) {
-            self.apply(act, &all);
-        }
-    }
-
     fn settings(&mut self, ui: &mut Ui) {
         let before = self.lib.settings.clone();
         let accent = self.aura.accent;
@@ -6929,6 +6904,7 @@ impl App {
                                     };
                                     if music {
                                         row(ui, "Music folder", "", &mut folder);
+                                        row(ui, "Find missing covers", "By artist and album, from Deezer", |ui| toggle(ui, &mut self.lib.settings.find_covers));
                                     }
                                     if rescan {
                                         self.lib.save();

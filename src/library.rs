@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Source {
@@ -416,6 +417,12 @@ pub struct Settings {
     pub dislikes: bool,
     /// Nothing you watch is added to the history of videos.
     pub pause_history: bool,
+    /// Covers your files don't have are looked up on Deezer.
+    pub find_covers: bool,
+    /// The Albums page lists your albums by artist instead of by name.
+    pub albums_by_artist: bool,
+    /// An artist's page lists songs A to Z instead of album by album.
+    pub artist_by_title: bool,
     /// Which sides are there; None until asked, and then both are.
     pub sides: Option<Sides>,
     /// With both sides there, the app opens on YouTube instead of music.
@@ -496,6 +503,9 @@ impl Default for Settings {
             keep_playing: true,
             dislikes: true,
             pause_history: false,
+            find_covers: true,
+            albums_by_artist: false,
+            artist_by_title: false,
             sides: None,
             opens_youtube: false,
         }
@@ -565,9 +575,6 @@ pub struct Library {
     /// `library.json` existed but didn't parse: saving over it would destroy what's there.
     #[serde(skip)]
     pub load_failed: bool,
-    /// Why the last `save` didn't reach the disk; the app says so once.
-    #[serde(skip)]
-    pub save_error: std::cell::RefCell<Option<String>>,
     /// `library.json` has no profile at all, not even an empty one: a Sonavelt from before profiles saved it.
     #[serde(skip)]
     pub profile_dropped: bool,
@@ -661,7 +668,6 @@ impl Default for Library {
             playlist_ids: BTreeMap::new(),
             profile: Profile::default(),
             load_failed: false,
-            save_error: Default::default(),
             profile_dropped: false,
             videos_dropped: false,
         }
@@ -698,6 +704,73 @@ pub fn migrate_from_rustwave() {
     }
 }
 
+/// Counts up whenever the library may have changed, so what is worked out from it is only worked out again then.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn changed() {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The library on its way to the disk. That wait can last many frames, so a thread does it, always with the newest copy.
+struct Writer {
+    waiting: Option<(PathBuf, Vec<u8>)>,
+    running: bool,
+    error: Option<String>,
+}
+
+static WRITER: Mutex<Writer> = Mutex::new(Writer { waiting: None, running: false, error: None });
+static WRITTEN: Condvar = Condvar::new();
+
+fn writer() -> MutexGuard<'static, Writer> {
+    WRITER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_later(file: PathBuf, data: Vec<u8>) {
+    let mut w = writer();
+    w.waiting = Some((file, data));
+    if !std::mem::replace(&mut w.running, true) {
+        std::thread::spawn(|| {
+            let mut w = writer();
+            while let Some((file, data)) = w.waiting.take() {
+                drop(w);
+                let error = write_file(&file, &data).err().map(|e| e.to_string());
+                w = writer();
+                w.error = error;
+            }
+            w.running = false;
+            WRITTEN.notify_all();
+        });
+    }
+}
+
+/// Waits until what was saved is on the disk: before quitting, and before anything else writes the library.
+pub fn flush() {
+    drop(WRITTEN.wait_while(writer(), |w| w.running));
+}
+
+/// Why the last save didn't reach the disk, if it didn't.
+pub fn save_error() -> Option<String> {
+    writer().error.clone()
+}
+
+/// Write-then-rename, so a crash mid-write never corrupts the file; on the disk first, or a power cut right after the
+/// rename leaves an empty one.
+fn write_file(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, p)
+}
+
 impl Library {
     pub fn load() -> Self {
         Self::load_from(&path())
@@ -729,13 +802,21 @@ impl Library {
     }
 
     pub fn save(&self) {
+        changed();
         // an unreadable library has a notice of its own
-        *self.save_error.borrow_mut() = self.try_save().err().filter(|_| !self.load_failed).map(|e| e.to_string());
+        if !self.load_failed {
+            match serde_json::to_vec_pretty(self) {
+                Ok(data) => write_later(path(), data),
+                Err(e) => writer().error = Some(e.to_string()),
+            }
+        }
     }
 
-    /// `save`, saying whether the library reached the disk: sync must not record a state the file doesn't hold.
+    /// `save`, but waiting for it and saying whether the library reached the disk: sync must not record a state the file doesn't hold.
     /// Refused while `load_failed`: the file that couldn't be read is kept until it is set aside.
     pub fn try_save(&self) -> std::io::Result<()> {
+        changed();
+        flush();
         self.save_to(&path())
     }
 
@@ -761,17 +842,7 @@ impl Library {
         if self.load_failed {
             return Err(std::io::Error::other("your library couldn't be read"));
         }
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // write-then-rename so a crash mid-write never corrupts the library; on the disk first, or a power cut
-        // right after the rename leaves an empty file
-        let tmp = p.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(tmp, p)
+        write_file(p, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 
     /// What a playlist's tile shows: its own picture, else its first four songs' covers.
@@ -811,7 +882,6 @@ impl Library {
         Ok(lib)
     }
 
-    /// Gone with everything kept by its name, so a new playlist with that name starts afresh.
     /// Starts the music over: favorites, playlists, history and what the picks learned. Files, settings, your profile
     /// and the YouTube side stay.
     pub fn reset_music(&mut self) {
@@ -836,6 +906,7 @@ impl Library {
         self.feedback = Feedback { hidden_videos: old.hidden_videos, hidden_channels: old.hidden_channels, ..Default::default() };
     }
 
+    /// Gone with everything kept by its name, so a new playlist with that name starts afresh.
     pub fn delete_playlist(&mut self, name: &str) {
         self.playlists.remove(name);
         self.pinned.remove(name);
@@ -894,24 +965,38 @@ impl Library {
         }
     }
 
+    /// Whether all of the YouTube songs in `list` are downloaded; None when there are none.
+    pub fn all_downloaded(&self, list: &[Track]) -> Option<bool> {
+        let id = |t: &Track| if let Source::YouTube(id) = &t.source { Some(id.clone()) } else { None };
+        let mut online = list.iter().filter_map(id).peekable();
+        online.peek()?;
+        let have: std::collections::HashSet<String> = self.downloads.iter().filter_map(id).collect();
+        Some(online.all(|id| have.contains(&id)))
+    }
+
     pub fn is_fav(&self, t: &Track) -> bool {
         self.favorites.iter().any(|f| f.source == t.source)
     }
 
     pub fn toggle_fav(&mut self, t: &Track) {
-        let was_fav = self.is_fav(t);
+        if self.is_fav(t) {
+            return self.unfavorite(std::slice::from_ref(t));
+        }
+        self.favorites.insert(0, t.clone());
         let fb = &mut self.feedback;
-        if was_fav {
+        fb.unliked.retain(|u| u.source != t.source);
+        fb.hidden.retain(|k| *k != t.key());
+        fb.hidden_artists.retain(|a| *a != artist_key(&t.artist));
+        self.save();
+    }
+
+    pub fn unfavorite(&mut self, tracks: &[Track]) {
+        for t in tracks {
             self.favorites.retain(|f| f.source != t.source);
             // un-hearting is a signal too: stop building on this song
-            if !fb.unliked.iter().any(|u| u.source == t.source) {
-                fb.unliked.push(t.clone());
+            if !self.feedback.unliked.iter().any(|u| u.source == t.source) {
+                self.feedback.unliked.push(t.clone());
             }
-        } else {
-            self.favorites.insert(0, t.clone());
-            fb.unliked.retain(|u| u.source != t.source);
-            fb.hidden.retain(|k| *k != t.key());
-            fb.hidden_artists.retain(|a| *a != artist_key(&t.artist));
         }
         self.save();
     }
@@ -954,9 +1039,11 @@ impl Library {
         self.save();
     }
 
-    /// Remove a song from your history and everything it taught the recommendations.
-    pub fn forget(&mut self, t: &Track) {
-        self.forget_in_memory(t);
+    /// Remove songs from your history and everything they taught the recommendations.
+    pub fn forget(&mut self, tracks: &[Track]) {
+        for t in tracks {
+            self.forget_in_memory(t);
+        }
         self.save();
     }
 
@@ -1225,6 +1312,25 @@ mod tests {
         assert!(!Library::load_from(&dir.join("library.json")).load_failed);
         std::fs::write(dir.join("file"), "x").unwrap();
         assert!(lib.save_to(&dir.join("file").join("library.json")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_newest_save_is_on_the_disk_after_a_flush() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-lib-{}", new_playlist_id()));
+        let file = dir.join("library.json");
+        for n in 0..20 {
+            write_later(file.clone(), format!("{n}").into());
+        }
+        flush();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "19");
+        assert_eq!(save_error(), None);
+        write_later(file.join("library.json"), vec![]);
+        flush();
+        assert!(save_error().is_some());
+        write_later(file, vec![]);
+        flush();
+        assert_eq!(save_error(), None, "it works again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
