@@ -1,4 +1,4 @@
-//! Artwork: YouTube thumbnails, cover art embedded in local files, radio station logos.
+//! Artwork: YouTube thumbnails, cover art of local files (embedded, in their folder, or Deezer's), radio station logos.
 //! A worker pool fetches, decodes and keeps a small disk cache; the UI thread turns results
 //! into textures and a 4x4 color grid that drives the aura background. Thumbnails are small
 //! and least-recently-seen ones are dropped, so memory stays flat however much you browse.
@@ -49,6 +49,9 @@ const ROOM: usize = 64 << 20;
 const ART_DIR: &str = "art-v9";
 /// The disk cache is trimmed to this at startup.
 const DISK: u64 = 256 << 20;
+
+/// Whether covers your files don't have are looked up on Deezer (Settings > General).
+static FIND_COVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn art_dir() -> PathBuf {
     dirs::cache_dir().unwrap_or_default().join("sonavelt").join(ART_DIR)
@@ -143,6 +146,13 @@ impl ArtCache {
         }
         self.get_sized(t, format!("{}#hi", t.key()), HI);
         self.get(t)
+    }
+
+    /// Whether covers your files don't have are looked up; turned on, the ones that couldn't be had are asked for again.
+    pub fn find_covers(&mut self, on: bool) {
+        if !FIND_COVERS.swap(on, std::sync::atomic::Ordering::Relaxed) && on {
+            self.map.retain(|_, s| !matches!(s, Slot::Failed(..)));
+        }
     }
 
     /// The artwork couldn't be had: time for a drawn stand-in. Queues a fetch the first time.
@@ -544,13 +554,13 @@ fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
         decode(&v)
     };
     let real = |img| (img, true);
+    // Deezer has every size; a card doesn't need the largest
+    let sized = |url: &str| if size > THUMB { url.to_owned() } else { url.replace("/1000x1000-", "/500x500-") };
     // a picture that isn't a song's own, such as an artist's photo
     if !t.is_radio()
         && let Some(url) = t.art.as_deref().filter(|a| a.starts_with("https://"))
     {
-        // Deezer has every size; a card doesn't need the largest
-        let url = if size > THUMB { url.to_owned() } else { url.replace("/1000x1000-", "/500x500-") };
-        return get(&url).map(real);
+        return get(&sized(url)).map(real);
     }
     match &t.source {
         // not every video has the larger ones
@@ -576,11 +586,41 @@ fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
                     "mjpeg",
                     "-",
                 ])
-                .output()
-                .ok()?;
-            decode(&out.stdout).map(real)
+                .output();
+            let embedded = out.ok().and_then(|out| decode(&out.stdout));
+            embedded.or_else(|| folder_cover(p)).or_else(|| online_cover(t).and_then(|url| get(&sized(&url)))).map(real)
         }
     }
+}
+
+/// The picture kept beside a song that has none of its own, by the names other players look for, best first.
+fn folder_cover(song: &Path) -> Option<image::DynamicImage> {
+    const NAMES: [&str; 5] = ["cover", "folder", "front", "album", "albumart"];
+    let files = std::fs::read_dir(song.parent()?).ok()?.flatten().map(|e| e.path());
+    let rank = |p: &Path| {
+        let ext = p.extension()?.to_str()?.to_lowercase();
+        let name = p.file_stem()?.to_str()?.to_lowercase();
+        ["jpg", "jpeg", "png", "webp"].contains(&ext.as_str()).then(|| NAMES.iter().position(|n| *n == name))?
+    };
+    let mut found: Vec<(usize, PathBuf)> = files.filter_map(|p| Some((rank(&p)?, p))).collect();
+    found.sort();
+    // reading stops at 32 MB: a name says nothing about what is in the file
+    let read = |p: &Path| {
+        let mut v = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(p).ok()?, 32 << 20), &mut v).ok()?;
+        decode(&v)
+    };
+    found.iter().find_map(|(_, p)| read(p))
+}
+
+/// Deezer's cover of the album a file's tags name.
+fn online_cover(t: &Track) -> Option<String> {
+    let album = t.album.as_deref().filter(|_| FIND_COVERS.load(std::sync::atomic::Ordering::Relaxed))?;
+    let artist = crate::discover::song_artist(t);
+    if artist.is_empty() {
+        return None;
+    }
+    crate::sources::album_cover(&artist, album).ok()?
 }
 
 const GOOGLE_ICONS: &str = "https://www.google.com/s2/favicons?domain=";
@@ -1146,6 +1186,23 @@ mod tests {
         // a dark square album cover keeps its edges
         let img = image::RgbImage::from_pixel(500, 500, image::Rgb([2, 2, 2]));
         assert_eq!(crop_letterbox(image::DynamicImage::ImageRgb8(img)).height(), 500);
+    }
+
+    #[test]
+    fn a_song_without_a_picture_has_its_folders() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-folder-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("a.mp3");
+        let picture = |name: &str, side| image::DynamicImage::new_rgb8(side, side).save_with_format(dir.join(name), image::ImageFormat::Png).unwrap();
+        picture("booklet.png", 9);
+        assert!(folder_cover(&song).is_none());
+        picture("Folder.PNG", 7);
+        std::fs::write(dir.join("cover.jpg"), "not a picture").unwrap();
+        assert_eq!(folder_cover(&song).map(|i| i.width()), Some(7));
+        picture("cover.png", 5);
+        assert_eq!(folder_cover(&song).map(|i| i.width()), Some(5));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

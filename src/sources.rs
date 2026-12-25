@@ -461,6 +461,60 @@ fn artist_info(a: &Value) -> Option<ArtistInfo> {
     Some(ArtistInfo { name: a["name"].as_str()?.to_string(), photo: photo.to_string(), id: a["id"].as_u64()?, fans: a["nb_fan"].as_u64().unwrap_or(0) })
 }
 
+/// The largest cover of an album among your files, from Deezer. Kept in the cache folder, an album it doesn't know too;
+/// a failed lookup is an error and tried again. All songs of an album wait for one lookup.
+pub fn album_cover(artist: &str, album: &str) -> Result<Option<String>, ()> {
+    type Known = HashMap<String, std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("album-covers.json");
+    let slot = {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.get_or_insert_with(|| {
+            let saved: HashMap<String, Option<String>> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            saved.into_iter().map(|(k, url)| (k, std::sync::Arc::new(std::sync::Mutex::new(Some(url))))).collect()
+        });
+        known.entry(format!("{}/{}", crate::library::artist_key(artist), album.to_lowercase())).or_default().clone()
+    };
+    let mut cover = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(url) = &*cover {
+        return Ok(url.clone());
+    }
+    let quoted = |t: &str| t.replace('"', " ");
+    let body: Value = ureq::get("https://api.deezer.com/search/album")
+        .query("q", &format!("artist:\"{}\" album:\"{}\"", quoted(artist), quoted(&without_edition(album))))
+        .query("limit", "25")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|_| ())?
+        .into_json()
+        .map_err(|_| ())?;
+    // asked too often it answers with an error, not with a list
+    let url = cover_match(body["data"].as_array().ok_or(())?, artist, album);
+    *cover = Some(url.clone());
+    drop(cover);
+    let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    // one still being looked up is left out
+    let known = known.iter().flatten().filter_map(|(k, c)| Some((k, c.try_lock().ok()?.clone()?)));
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    let _ = std::fs::write(&file, serde_json::to_vec(&known.collect::<HashMap<_, _>>()).unwrap_or_default());
+    Ok(url)
+}
+
+/// The cover of the album of that name by that artist, else of another edition of it. Another album's would be wrong.
+fn cover_match(found: &[Value], artist: &str, album: &str) -> Option<String> {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let key = crate::library::artist_key;
+    let theirs = found.iter().filter(|a| a["artist"]["name"].as_str().is_some_and(|n| key(n) == key(artist)));
+    let rank = |a: &Value| {
+        let title = a["title"].as_str()?;
+        let edition = plain(title) != plain(album);
+        (!edition || plain(&without_edition(title)) == plain(&without_edition(album))).then_some(edition)
+    };
+    let best = theirs.filter_map(|a| Some((rank(a)?, a))).min_by_key(|(edition, _)| *edition)?.1;
+    // one without a cover has an address without an image id
+    best["cover_xl"].as_str().filter(|u| u.starts_with("https://") && !u.contains("/cover//")).map(str::to_string)
+}
+
 /// Artists like yours, each with the one of yours that led to it: first those several of yours
 /// lead to, then the best known. `yours` is (Deezer id, name), most played first.
 pub fn related_artists(yours: Vec<(u64, String)>) -> Vec<(ArtistInfo, String)> {
@@ -1515,6 +1569,23 @@ fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cover_is_of_that_album_by_that_artist() {
+        let a = |title: &str, artist: &str, id: &str| serde_json::json!({"title": title, "artist": {"name": artist}, "cover_xl": format!("https://x/cover/{id}/1000x1000-000000-80-0-0.jpg")});
+        let found = [
+            a("Discovery", "Someone", "1"),
+            a("Discovery (Deluxe)", "Daft Punk", "2"),
+            a("Discovery", "Daft Punk", "3"),
+            a("Discovery Live", "Daft Punk", "4"),
+            a("Homework", "Daft Punk", ""),
+        ];
+        let id = |artist, album| cover_match(&found, artist, album).map(|u| u.split('/').nth(4).unwrap().to_owned());
+        assert_eq!(id("daft punk", "discovery").as_deref(), Some("3"));
+        assert_eq!(id("Daft Punk", "Discovery [Remastered]").as_deref(), Some("2"));
+        assert_eq!(id("Daft Punk", "Alive"), None);
+        assert_eq!(id("Daft Punk", "Homework"), None, "no picture there");
+    }
 
     #[test]
     fn yt_dlp_errors_are_readable() {

@@ -94,6 +94,67 @@ pub(crate) struct Group {
     pic: Option<Track>,
 }
 
+/// Your library by artist. The pages that show it are drawn every frame, so it is kept until the library changes.
+#[derive(Default)]
+pub(crate) struct Yours {
+    as_of: u64,
+    songs: Vec<Track>,
+    /// How often each name turns up, for `singer`
+    known: HashMap<String, usize>,
+    artists: Vec<Group>,
+}
+
+/// An artist's songs as their page lists them, kept the same way.
+#[derive(Default)]
+pub(crate) struct ArtistSongs {
+    as_of: (u64, String, bool),
+    songs: Vec<Track>,
+    /// How many are in your library
+    owned: usize,
+    lines: Vec<Line>,
+    /// Whether any are on an album
+    albums: bool,
+}
+
+/// A line of an artist's page.
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// An album's name, how many songs follow, and the first song of it when it is one of your albums
+    Album(String, usize, Option<String>),
+    /// A song by its place in the list, and its number
+    Song(usize, usize),
+}
+
+/// Songs album by album, A to Z, each in the order it plays, then those on none; and the lines that show them.
+fn by_album(songs: Vec<Track>, own: &[Group]) -> (Vec<Track>, Vec<Line>) {
+    let mut albums: BTreeMap<String, (String, Option<String>, Vec<Track>)> = BTreeMap::new();
+    let mut at: HashMap<String, usize> = songs.iter().enumerate().map(|(i, t)| (t.key(), i)).collect();
+    let mut taken = HashSet::new();
+    for a in own {
+        for t in a.tracks.iter().filter(|t| at.remove(&t.key()).is_some_and(|i| taken.insert(i))) {
+            let first = a.tracks.first().map(Track::key);
+            albums.entry(a.name.to_lowercase()).or_insert_with(|| (a.name.clone(), first, vec![])).2.push(t.clone());
+        }
+    }
+    let mut songs: Vec<Track> = songs.into_iter().enumerate().filter(|(i, _)| !taken.contains(i)).map(|(_, t)| t).collect();
+    for t in songs.extract_if(.., |t| t.album.as_ref().is_some_and(|a| !a.trim().is_empty())) {
+        let name = t.album.clone().unwrap_or_default();
+        albums.entry(name.to_lowercase()).or_insert_with(|| (name, None, vec![])).2.push(t);
+    }
+    if albums.is_empty() {
+        let lines = (0..songs.len()).map(|i| Line::Song(i, i + 1)).collect();
+        return (songs, lines);
+    }
+    let rest = (!songs.is_empty()).then_some(("Other songs".to_owned(), None, songs));
+    let (mut all, mut lines) = (vec![], vec![]);
+    for (name, first, tracks) in albums.into_values().chain(rest) {
+        lines.push(Line::Album(name, tracks.len(), first));
+        lines.extend((0..tracks.len()).map(|n| Line::Song(all.len() + n, n + 1)));
+        all.extend(tracks);
+    }
+    (all, lines)
+}
+
 /// Group `songs` by `by`, biggest group first, keeping each group's songs in order.
 fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Vec<(String, String, Vec<Track>)> {
     let mut order: Vec<String> = vec![];
@@ -211,20 +272,133 @@ impl App {
         self.list(ui, View::Songs);
     }
 
+    /// Your library by artist, as it is now.
+    fn yours(&mut self) -> Rc<Yours> {
+        if self.yours.as_of != library::changes() {
+            let songs = self.your_songs();
+            let known = singers(&songs);
+            // only names Deezer knows as artists: channels and uploaders aren't
+            let artists = group(&songs, |t| {
+                let name = singer(t, &known);
+                (!name.trim().is_empty()).then(|| (library::artist_key(&name), name))
+            })
+            .into_iter()
+            .filter_map(|(name, _, tracks)| {
+                let (proper, pic) = self.artist_photo(&name)?;
+                Some(Group { meta: count(tracks.len(), "song"), name: proper, tracks, pic: Some(pic) })
+            })
+            .collect();
+            self.yours = Rc::new(Yours { as_of: library::changes(), songs, known, artists });
+        }
+        self.yours.clone()
+    }
+
+    /// The songs by the artist with this key: yours first, then the ones found online.
+    fn artist_songs(&mut self, key: &str) -> Rc<ArtistSongs> {
+        let as_of = (library::changes(), key.to_owned(), self.lib.settings.artist_by_title);
+        if self.artist.as_of != as_of {
+            let yours = self.yours();
+            let mut songs: Vec<Track> = yours.songs.iter().filter(|t| library::artist_key(&singer(t, &yours.known)) == key).cloned().collect();
+            let owned = songs.len();
+            let mut seen: HashSet<String> = songs.iter().map(Track::key).collect();
+            songs.extend(self.artist_tracks.get(key).into_iter().flatten().filter(|t| seen.insert(t.key())).cloned());
+            let (mut songs, mut lines) = by_album(songs, &self.local_albums);
+            let albums = matches!(lines.first(), Some(Line::Album(..)));
+            if albums && as_of.2 {
+                songs.sort_by_cached_key(|t| shown(t).0.to_lowercase());
+                lines = (0..songs.len()).map(|i| Line::Song(i, i + 1)).collect();
+            }
+            self.artist = Rc::new(ArtistSongs { as_of, songs, owned, lines, albums });
+        }
+        self.artist.clone()
+    }
+
+    pub(crate) fn artist_page(&mut self, ui: &mut Ui, name: &str) {
+        let key = library::artist_key(name);
+        let page = self.artist_songs(&key);
+        let all = &page.songs;
+        let (title, photo) = match self.artist_photo(name) {
+            Some((proper, pic)) => (proper, Some(pic)),
+            None => (name.to_string(), None),
+        };
+        // the photo once it has loaded; a letter tile in the meantime would look like a missing picture
+        let photo = photo.filter(|p| self.art.get(p).is_some());
+        let covers: Vec<Track> = photo.into_iter().chain(all.iter().take(4).cloned()).collect();
+        let meta = if self.busy.contains("artist") && all.len() == page.owned {
+            format!("{} in your library · Finding more…", page.owned)
+        } else {
+            count(all.len(), "song")
+        };
+        self.cover_header(ui, (icon::USER, white(24)), &covers, "Artist", &title, &meta);
+        if !all.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                if round_play(ui, self.aura.accent, false).on_hover_text("Play").clicked() {
+                    self.play_list(all.clone(), 0);
+                }
+                let mut by_title = self.lib.settings.artist_by_title;
+                if page.albums {
+                    segmented(ui, &mut by_title, &[(false, "Albums"), (true, "A to Z")]);
+                }
+                if by_title != self.lib.settings.artist_by_title {
+                    self.lib.settings.artist_by_title = by_title;
+                    self.lib.save();
+                }
+            });
+        }
+        ui.add_space(16.0);
+        if all.is_empty() {
+            if self.busy.contains("artist") {
+                self.searching(ui);
+            } else {
+                self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
+            }
+            return;
+        }
+        let names = self.lib.playlist_names();
+        let empty_sel = HashSet::new();
+        let row = RowCtx {
+            lib: &self.lib,
+            current: self.current.as_ref(),
+            playing_idx: None,
+            names: &names,
+            removable: false,
+            suggested: false,
+            why: None,
+            playing: self.playing(),
+            level: self.level,
+            accent: self.aura.accent,
+            selected: &empty_sel,
+            reorderable: false,
+            offline: self.offline,
+        };
+        let (mut act, mut open) = (None, None);
+        // every line is as high as a song's, so only those on screen are drawn; each artist and order scrolls on its own
+        let list = egui::ScrollArea::vertical().id_salt((&page.as_of.1, page.as_of.2)).auto_shrink([false, true]);
+        list.show_rows(ui, ROW_H, page.lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for line in &page.lines[range] {
+                match line {
+                    Line::Song(i, n) => act = track_row(ui, all, *i, *n, &row, &mut self.art, &mut None).or(act.take()),
+                    Line::Album(name, songs, first) => {
+                        if album_line(ui, name, *songs, first.is_some()) {
+                            open = first.clone();
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(act) = act {
+            self.apply(act, all);
+        }
+        if let Some(first) = open {
+            self.set_view(View::OwnAlbum(first));
+        }
+    }
+
     pub(crate) fn artists_page(&mut self, ui: &mut Ui) {
-        let songs = self.your_songs();
-        let known = singers(&songs);
-        // only names Deezer knows as artists: channels and uploaders aren't
-        let yours: Vec<Group> = group(&songs, |t| {
-            let name = singer(t, &known);
-            (!name.trim().is_empty()).then(|| (library::artist_key(&name), name))
-        })
-        .into_iter()
-        .filter_map(|(name, _, tracks)| {
-            let (proper, pic) = self.artist_photo(&name)?;
-            Some(Group { meta: count(tracks.len(), "song"), name: proper, tracks, pic: Some(pic) })
-        })
-        .collect();
+        let yours = self.yours();
+        let yours = &yours.artists;
         let ideas: Vec<Group> = self
             .artist_ideas
             .iter()
@@ -242,7 +416,7 @@ impl App {
                 } else if yours.is_empty() {
                     self.empty_state(ui, empty::Ghost::Faces, "No artists", &[empty::Go::Search, empty::Go::Import]);
                 } else {
-                    open = self.group_grid(ui, &yours, true, "").map(|i| yours[i].name.clone());
+                    open = self.group_grid(ui, yours, true, "").map(|i| yours[i].name.clone());
                 }
                 if !ideas.is_empty() || self.busy.contains("ideas") {
                     ui.add_space(8.0);
@@ -348,6 +522,7 @@ impl App {
         // taken for this frame: the grid needs the rest of the app
         let own = std::mem::take(&mut self.local_albums);
         let all = own.len() + self.album_picks.len();
+        let mut by_artist = self.lib.settings.albums_by_artist;
         self.header(ui, "Albums", &if all == 0 { String::new() } else { count(all, "release") });
         let since = self.view_since;
         let open = egui::ScrollArea::vertical()
@@ -355,7 +530,13 @@ impl App {
             .show(ui, |ui| {
                 let mut open = None;
                 if !own.is_empty() {
+                    let top = ui.cursor().top() + 28.0;
                     home::section(ui, "Your albums", "From your music folder", rise(ui, since, 0));
+                    if own.len() > 1 {
+                        let line = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right() - 12.0, top + 40.0));
+                        let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
+                        segmented(&mut ui.new_child(right), &mut by_artist, &[(false, "By name"), (true, "By artist")]);
+                    }
                     let picked = self.group_grid(ui, &own, false, "");
                     open = picked.and_then(|i| own[i].tracks.first()).map(|t| View::OwnAlbum(t.key()));
                     ui.add_space(8.0);
@@ -378,9 +559,20 @@ impl App {
             })
             .inner;
         self.local_albums = own;
+        if by_artist != self.lib.settings.albums_by_artist {
+            self.lib.settings.albums_by_artist = by_artist;
+            self.lib.save();
+            self.sort_own_albums();
+        }
         if let Some(v) = open {
             self.set_view(v);
         }
+    }
+
+    /// Your albums A to Z, or by artist and then A to Z.
+    pub(crate) fn sort_own_albums(&mut self) {
+        let by_artist = self.lib.settings.albums_by_artist;
+        self.local_albums.sort_by_cached_key(|a| (if by_artist { library::artist_key(&a.meta) } else { String::new() }, a.name.to_lowercase()));
     }
 
     pub(crate) fn own_album_page(&mut self, ui: &mut Ui, first: &str) {
@@ -439,8 +631,9 @@ impl App {
         }
         let mut open = None;
         let mut play = None;
+        let yours = self.yours();
         let playing = match (&self.current, round) {
-            (Some(c), true) => library::artist_key(&singer(c, &singers(&self.your_songs()))),
+            (Some(c), true) => library::artist_key(&singer(c, &yours.known)),
             _ => String::new(),
         };
         {
@@ -500,6 +693,21 @@ impl App {
     }
 }
 
+/// An album's name above its songs; true when it is clicked to open it.
+fn album_line(ui: &mut Ui, name: &str, songs: usize, opens: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), if opens { Sense::click() } else { Sense::hover() });
+    let hover = ui.ctx().animate_bool_with_time(resp.id, opens && resp.hovered(), 0.15);
+    let p = ui.painter();
+    let line = r.bottom() - 18.0;
+    p.text(pos2(r.right() - 44.0, line), egui::Align2::RIGHT_CENTER, count(songs, "song"), FontId::proportional(13.0), MUTED);
+    let at = pos2(r.left() + 12.0, line - 10.0);
+    text(p, at, name, 17.0, TEXT, r.width() - 160.0, semibold());
+    if opens {
+        p.text(pos2(r.right() - 24.0, line), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, FontId::proportional(16.0), lerp(MUTED, TEXT, hover));
+    }
+    opens && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 /// Each shelf's first song, then each one's second, and so on, without the ones in `have` or twice,
 /// nor long chart compilations, which are videos, not songs.
 fn fresh(shelves: &[&[Track]], mut have: HashSet<String>) -> Vec<Track> {
@@ -548,6 +756,39 @@ mod tests {
         let folder = |at: &str, f| sources::Filed { folder: Some(at.into()), ..f };
         let live = [folder("/a/Live", f("Ana", "Live", 0)), folder("/b/Live", f("Bo", "Live", 0))];
         assert_eq!(made(&live), [is("Live", "Ana", 1), is("Live", "Bo", 1)]);
+    }
+
+    #[test]
+    fn an_artists_songs_go_album_by_album() {
+        let song = |title: &str, album: Option<&str>| Track {
+            title: title.into(),
+            artist: "Ana".into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: album.map(Into::into),
+        };
+        let own =
+            |name: &str, tracks: &[&str]| Group { name: name.into(), meta: "Ana".into(), tracks: tracks.iter().map(|t| song(t, None)).collect(), pic: None };
+        let titles = |v: &[Track]| v.iter().map(|t| t.title.clone()).collect::<Vec<_>>().join(" ");
+        // on none: as they come, without a heading
+        let (songs, lines) = by_album(vec![song("b", None), song("a", None)], &[own("Other", &["x"])]);
+        assert_eq!((titles(&songs).as_str(), lines), ("b a", vec![Line::Song(0, 1), Line::Song(1, 2)]));
+        // your albums in the order they play, others by the name the song gives, then the rest
+        let have = vec![song("loose", None), song("z2", None), song("m", Some("Moon")), song("z1", None)];
+        let (songs, lines) = by_album(have, &[own("Zoo", &["z1", "guest", "z2"])]);
+        assert_eq!(titles(&songs), "m z1 z2 loose");
+        let head = |name: &str, n, first: Option<&str>| Line::Album(name.into(), n, first.map(|t| song(t, None).key()));
+        let want = [
+            head("Moon", 1, None),
+            Line::Song(0, 1),
+            head("Zoo", 2, Some("z1")),
+            Line::Song(1, 1),
+            Line::Song(2, 2),
+            head("Other songs", 1, None),
+            Line::Song(3, 1),
+        ];
+        assert_eq!(lines, want);
     }
 
     #[test]

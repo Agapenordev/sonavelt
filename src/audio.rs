@@ -264,7 +264,7 @@ impl Engine {
     }
     /// True once the decoder finished and every buffered sample was played.
     pub fn ended(&self) -> bool {
-        self.active() && self.shared.reader_done.load(Relaxed) && self.shared.buf.lock().unwrap().is_empty()
+        self.active() && self.shared.reader_done.load(Relaxed) && self.shared.buf.lock().unwrap().len() < self.channels as usize
     }
     /// Goes on with a stream that ended before its song did (ffmpeg calls a dropped connection a normal end), or with a
     /// station, which has no end. False when it was the end, or when the last try got nowhere.
@@ -379,7 +379,7 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     // ffmpeg's stderr carries the duration ("Duration: 00:03:21.05") and the last error line.
     let last_err = Arc::new(Mutex::new(String::new()));
     let (sh2, last_err2, stderr) = (sh.clone(), last_err.clone(), child.stderr.take().unwrap());
-    thread::spawn(move || {
+    let words = thread::spawn(move || {
         read_stderr(BufReader::new(stderr), |line| {
             if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
                 && let Some(secs) = parse_hms(d)
@@ -436,11 +436,16 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     if cancelled {
         let _ = running.kill();
     }
-    let _ = running.wait();
+    let status = running.wait();
     if cancelled {
         return Ok(());
     }
-    if total == 0 {
+    // it has exited, so this ends too: now what it said is known
+    let _ = words.join();
+    // nothing after a seek to the very end is the end, not a failure; anywhere else it is one, a dropped connection too
+    let length = sh.duration_ms.load(Relaxed) as f64 / 1000.0;
+    let past_the_end = length > 0.0 && seek + 0.5 >= length && status.is_ok_and(|s| s.success());
+    if total == 0 && !past_the_end {
         let msg = last_err.lock().unwrap().clone();
         return Err(if msg.is_empty() { "playback failed".into() } else { msg });
     }
@@ -517,6 +522,27 @@ mod tests {
         let input = [vec![b'a'; super::STDERR_LINE * 3], b"\nend\n".to_vec()].concat();
         super::read_stderr(&input[..], |l| lens.push(l.len()));
         assert_eq!(lens, [super::STDERR_LINE, 3]);
+    }
+
+    // Needs ffmpeg; run with `cargo test -- --ignored past_the_end`.
+    #[test]
+    #[ignore]
+    fn a_seek_past_the_end_is_the_end_and_no_failure() {
+        let file = std::env::temp_dir().join(format!("sonavelt-seek-{}.wav", std::process::id()));
+        // a second of silence: 8 kHz, mono, 16 bits
+        let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
+        wav.resize(44 + 16000, 0);
+        std::fs::write(&file, wav).unwrap();
+        let play = |path: &str, seek| {
+            let sh = std::sync::Arc::<super::Shared>::default();
+            super::reader(&sh, path, None, seek, 48000, 2, None).map(|()| sh.buf.lock().unwrap().len())
+        };
+        let path = file.to_str().unwrap();
+        assert!(play(path, 0.5).unwrap() > 0);
+        assert_eq!(play(path, 1.0), Ok(0));
+        assert_eq!(play(path, 9.0), Ok(0));
+        std::fs::remove_file(&file).unwrap();
+        assert!(play(path, 9.0).is_err(), "a file that isn't there");
     }
 
     // Sound device + ffmpeg; run with `cargo test -- --ignored`.
