@@ -39,8 +39,23 @@ pub enum Input {
     YouTube(String, crate::sources::Address),
 }
 
+impl Input {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Input::FileOrUrl(a), Input::FileOrUrl(b)) | (Input::YouTube(a, _), Input::YouTube(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// What the device plays: a song, and the one that goes on right after its last sample.
+struct Output {
+    now: Arc<Shared>,
+    next: Option<Arc<Shared>>,
+}
+
 struct Prepared {
-    id: String,
+    input: Input,
     at: f64,
     filter: Option<String>,
     shared: Arc<Shared>,
@@ -49,8 +64,11 @@ struct Prepared {
 
 pub struct Engine {
     shared: Arc<Shared>,
-    output: Arc<Mutex<Arc<Shared>>>,
+    output: Arc<Mutex<Output>>,
+    /// A song likely to be played next, or a place likely to be jumped to
     prepared: Option<Prepared>,
+    /// The song that follows this one without a gap, lined up in its last seconds
+    follow: Option<Prepared>,
     _stream: cpal::Stream,
     rate: u32,
     channels: u16,
@@ -66,7 +84,7 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
-        self.cancel_prepared();
+        cancel(&mut self.prepared);
     }
 }
 
@@ -80,7 +98,7 @@ impl Engine {
         shared.volume.store(0.7f32.to_bits(), Relaxed);
         // reserved up front so the audio callback never allocates
         shared.scope.lock().unwrap().reserve(SCOPE + 1);
-        let output = Arc::new(Mutex::new(shared.clone()));
+        let output = Arc::new(Mutex::new(Output { now: shared.clone(), next: None }));
         let stream = match format {
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, output.clone()),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, output.clone()),
@@ -92,6 +110,7 @@ impl Engine {
             shared,
             output,
             prepared: None,
+            follow: None,
             _stream: stream,
             rate: config.sample_rate,
             channels: config.channels,
@@ -103,14 +122,9 @@ impl Engine {
         })
     }
 
-    /// Start playing `input` (path or URL) from `seek` seconds.
-    pub fn play(&mut self, input: &str, seek: f64) {
-        self.start(Input::FileOrUrl(input.to_string()), seek);
-    }
-
     /// Keep at most one decoder ahead. Its two-second buffer has no audio device attached.
     pub fn prepare(&mut self, id: &str, address: crate::sources::Address) {
-        self.prepare_at(id, address, 0.0);
+        self.prepare_at(Input::YouTube(id.to_owned(), address), 0.0);
     }
 
     pub fn prepare_seek(&mut self, at: f64) {
@@ -119,17 +133,56 @@ impl Engine {
             && !address.failed()
             && (at - self.position()).abs() > 1.0
         {
-            self.prepare_at(&id, address, at);
+            self.prepare_at(Input::YouTube(id, address), at);
         }
     }
 
-    fn prepare_at(&mut self, id: &str, address: crate::sources::Address, at: f64) {
-        if self.prepared.as_ref().is_some_and(|p| p.id == id && p.at == at && p.filter == self.filter) {
+    fn prepare_at(&mut self, input: Input, at: f64) {
+        if self.prepared.as_ref().is_some_and(|p| p.is(&input, at, &self.filter)) {
             return;
         }
-        self.cancel_prepared();
-        let shared = self.decode(Input::YouTube(id.to_owned(), address), at);
-        self.prepared = Some(Prepared { id: id.into(), at, filter: self.filter.clone(), shared, since: std::time::Instant::now() });
+        cancel(&mut self.prepared);
+        self.prepared = Some(self.ahead(input, at));
+    }
+
+    fn ahead(&self, input: Input, at: f64) -> Prepared {
+        Prepared { shared: self.decode(input.clone(), at), input, at, filter: self.filter.clone(), since: std::time::Instant::now() }
+    }
+
+    /// Lines up the song to go on with once this one has played to its end, or none. Asked for all along, since what's
+    /// next can change up to the last moment. `start` with the same song takes it over, whether or not it has begun.
+    pub fn follow_with(&mut self, next: Option<Input>) {
+        if self.crossed() {
+            return;
+        }
+        if self.follow.as_ref().zip(next.as_ref()).is_some_and(|(f, input)| f.is(input, 0.0, &self.filter)) {
+            return;
+        }
+        self.cancel_follow();
+        let Some(input) = next else { return };
+        let ready = self.prepared.take_if(|p| p.is(&input, 0.0, &self.filter));
+        let follow = ready.unwrap_or_else(|| self.ahead(input, 0.0));
+        self.output.lock().unwrap().next = Some(follow.shared.clone());
+        self.follow = Some(follow);
+    }
+
+    /// All that is left of the song is waiting to be heard. Not when it stops well before its end: then `resume` goes on with it.
+    pub fn finishing(&self) -> bool {
+        if !self.active || !self.shared.reader_done.load(Relaxed) || self.shared.error.lock().unwrap().is_some() {
+            return false;
+        }
+        let left = self.shared.buf.lock().unwrap().len() as f64 / self.channels as f64 / self.rate as f64;
+        self.duration().is_some_and(|d| self.position() + left * self.speed + 5.0 >= d)
+    }
+
+    /// Whether the song lined up has already begun.
+    fn crossed(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| Arc::ptr_eq(&f.shared, &self.output.lock().unwrap().now))
+    }
+
+    fn cancel_follow(&mut self) {
+        self.output.lock().unwrap().next = None;
+        cancel(&mut self.follow);
     }
 
     /// Crossfading opens a second device stream for the incoming song.
@@ -139,33 +192,33 @@ impl Engine {
         }
     }
 
-    fn cancel_prepared(&mut self) {
-        if let Some(p) = self.prepared.take() {
-            p.shared.cancelled.store(true, Relaxed);
-        }
-    }
-
     pub fn expire_prepared(&mut self) {
         if self.prepared.as_ref().is_some_and(|p| p.since.elapsed().as_secs() > 45) {
-            self.cancel_prepared();
+            cancel(&mut self.prepared);
         }
     }
 
+    /// Start playing `input` from `seek` seconds.
     pub fn start(&mut self, input: Input, seek: f64) {
         self.start_at(input, seek, false);
     }
 
     fn start_at(&mut self, input: Input, seek: f64, paused: bool) {
-        let ready = self.prepared.take_if(|p| {
-            seek == p.at && p.filter == self.filter && matches!(&input, Input::YouTube(id, _) if *id == p.id) && p.shared.error.lock().unwrap().is_none()
-        });
-        self.cancel_prepared();
+        let crossed = self.crossed();
+        self.output.lock().unwrap().next = None;
+        let fits = |p: &mut Prepared| p.is(&input, seek, &self.filter) && p.shared.error.lock().unwrap().is_none();
+        let follow = self.follow.take_if(fits);
+        // paused in the moment since it began
+        let paused = paused || crossed && follow.as_ref().is_some_and(|f| f.shared.paused.load(Relaxed));
+        let ready = follow.or_else(|| self.prepared.take_if(fits));
+        cancel(&mut self.follow);
+        cancel(&mut self.prepared);
         let next = ready.map_or_else(|| self.decode(input.clone(), seek), |p| p.shared);
         next.paused.store(paused, Relaxed);
         next.volume.store(self.shared.volume.load(Relaxed), Relaxed);
         self.shared.cancelled.store(true, Relaxed);
         self.shared = next;
-        *self.output.lock().unwrap() = self.shared.clone();
+        self.output.lock().unwrap().now = self.shared.clone();
         self.input = Some(input);
         self.active = true;
         self.offset = seek;
@@ -204,6 +257,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        self.cancel_follow();
         self.shared.cancelled.store(true, Relaxed);
         self.shared.buf.lock().unwrap().clear();
         self.input = None;
@@ -235,12 +289,15 @@ impl Engine {
 
     pub fn set_paused(&self, p: bool) {
         self.shared.paused.store(p, Relaxed);
+        self.output.lock().unwrap().now.paused.store(p, Relaxed);
     }
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Relaxed)
     }
     pub fn set_volume(&self, v: f32) {
-        self.shared.volume.store((v * v).to_bits(), Relaxed); // squared: closer to perceived loudness
+        let v = (v * v).to_bits(); // squared: closer to perceived loudness
+        self.shared.volume.store(v, Relaxed);
+        self.output.lock().unwrap().now.volume.store(v, Relaxed);
     }
     pub fn active(&self) -> bool {
         self.active
@@ -290,58 +347,93 @@ impl Engine {
     }
 }
 
+impl Prepared {
+    fn is(&self, input: &Input, at: f64, filter: &Option<String>) -> bool {
+        self.input.same(input) && self.at == at && self.filter == *filter
+    }
+}
+
+fn cancel(prepared: &mut Option<Prepared>) {
+    if let Some(p) = prepared.take() {
+        p.shared.cancelled.store(true, Relaxed);
+    }
+}
+
 fn buffered_skip(delta: f64, speed: f64, rate: u32, channels: u16, available: usize) -> Option<usize> {
     let frames = (delta * rate as f64 / speed).round() as usize;
     let count = frames.saturating_mul(channels as usize);
     (frames > 0 && count < available).then_some(count)
 }
 
-fn build<T: SizedSample + FromSample<f32>>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    output: Arc<Mutex<Arc<Shared>>>,
-) -> Result<cpal::Stream, String> {
+fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, output: Arc<Mutex<Output>>) -> Result<cpal::Stream, String> {
     let ch = config.channels as usize;
     device
         .build_output_stream::<T, _, _>(
             *config,
-            move |out: &mut [T], _| {
-                let sh = output.lock().unwrap();
-                let paused = sh.paused.load(Relaxed) || sh.cancelled.load(Relaxed);
-                let vol = f32::from_bits(sh.volume.load(Relaxed));
-                let mut buf = sh.buf.lock().unwrap();
-                let mut frames = 0;
-                let mut sq = [0.0f32; 2];
-                let mut scope = sh.scope.lock().unwrap();
-                for frame in out.chunks_mut(ch) {
-                    let have = !paused && buf.len() >= ch;
-                    let mut mono = 0.0;
-                    for (c, s) in frame.iter_mut().enumerate() {
-                        let v = if have { buf.pop_front().unwrap_or(0.0) } else { 0.0 };
-                        sq[c.min(1)] += v * v;
-                        mono += v;
-                        *s = T::from_sample(v * vol);
-                    }
-                    scope.push_back(mono / ch as f32);
-                    if scope.len() > SCOPE {
-                        scope.pop_front();
-                    }
-                    frames += have as u64;
-                }
-                let n = (out.len() / ch).max(1) as f32;
-                let mono = ch == 1;
-                for (c, l) in sh.levels.iter().enumerate() {
-                    let i = if mono { 0 } else { c };
-                    l.store((sq[i] / n).sqrt().to_bits(), Relaxed);
-                }
-                sh.block.0.store(EPOCH.elapsed().as_micros() as u64, Relaxed);
-                sh.block.1.store(frames as u32, Relaxed);
-                sh.frames_played.fetch_add(frames, Relaxed);
-            },
+            move |out: &mut [T], _| fill(out, ch, &mut output.lock().unwrap()),
             |e| eprintln!("audio stream error: {e}"),
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// The next block for the device. When the song ends inside it, the one lined up begins at the very next sample. Never
+/// allocates or frees: whoever lined it up holds on to both.
+fn fill<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, output: &mut Output) {
+    let mut at = 0;
+    loop {
+        // asked before looking at what is left: nothing is added after it
+        let done = output.now.reader_done.load(Relaxed);
+        at += play(&mut out[at..], ch, &output.now, done && output.next.is_some());
+        if at == out.len() {
+            return;
+        }
+        // not decoded in time, or not at all: the rest is silence, as at the end of any song
+        let ready = output.next.take_if(|n| n.error.lock().unwrap().is_none() && n.buf.lock().unwrap().len() >= ch);
+        let Some(next) = ready else {
+            play(&mut out[at..], ch, &output.now, false);
+            return;
+        };
+        next.volume.store(output.now.volume.load(Relaxed), Relaxed);
+        output.now = next;
+    }
+}
+
+/// Plays what `sh` has into `out`, then silence, or with `stop` only up to its last sample. How much of `out` was filled.
+fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared, stop: bool) -> usize {
+    let paused = sh.paused.load(Relaxed) || sh.cancelled.load(Relaxed);
+    let vol = f32::from_bits(sh.volume.load(Relaxed));
+    let mut buf = sh.buf.lock().unwrap();
+    let len = if stop && !paused { out.len().min(buf.len() / ch * ch) } else { out.len() };
+    let out = &mut out[..len];
+    let mut frames = 0;
+    let mut sq = [0.0f32; 2];
+    let mut scope = sh.scope.lock().unwrap();
+    for frame in out.chunks_mut(ch) {
+        let have = !paused && buf.len() >= ch;
+        let mut mono = 0.0;
+        for (c, s) in frame.iter_mut().enumerate() {
+            let v = if have { buf.pop_front().unwrap_or(0.0) } else { 0.0 };
+            sq[c.min(1)] += v * v;
+            mono += v;
+            *s = T::from_sample(v * vol);
+        }
+        scope.push_back(mono / ch as f32);
+        if scope.len() > SCOPE {
+            scope.pop_front();
+        }
+        frames += have as u64;
+    }
+    let n = (out.len() / ch).max(1) as f32;
+    let mono = ch == 1;
+    for (c, l) in sh.levels.iter().enumerate() {
+        let i = if mono { 0 } else { c };
+        l.store((sq[i] / n).sqrt().to_bits(), Relaxed);
+    }
+    sh.block.0.store(EPOCH.elapsed().as_micros() as u64, Relaxed);
+    sh.block.1.store(frames as u32, Relaxed);
+    sh.frames_played.fetch_add(frames, Relaxed);
+    len
 }
 
 fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>, seek: f64, rate: u32, ch: u16, filter: Option<&str>) -> Result<(), String> {
@@ -495,6 +587,58 @@ fn parse_hms(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Output, Shared, fill};
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+    /// Stereo frames, both sides the same, at full volume.
+    fn song(frames: std::ops::Range<i32>, done: bool) -> Arc<Shared> {
+        let sh = Arc::<Shared>::default();
+        sh.volume.store(1f32.to_bits(), Relaxed);
+        sh.reader_done.store(done, Relaxed);
+        sh.buf.lock().unwrap().extend(frames.flat_map(|n| [n as f32; 2]));
+        sh
+    }
+
+    fn block(output: &mut Output, frames: usize) -> Vec<i32> {
+        let mut out = vec![-1f32; frames * 2];
+        fill(&mut out, 2, output);
+        out.chunks(2).map(|f| f[0] as i32).collect()
+    }
+
+    #[test]
+    fn the_next_song_begins_at_the_very_next_sample() {
+        let (a, b) = (song(1..7, true), song(7..20, true));
+        b.volume.store(0, Relaxed);
+        let mut o = Output { now: a.clone(), next: Some(b.clone()) };
+        assert_eq!(block(&mut o, 4), [1, 2, 3, 4]);
+        assert_eq!(block(&mut o, 4), [5, 6, 7, 8], "in the middle of a block, and as loud as the one before it");
+        assert_eq!(block(&mut o, 4), [9, 10, 11, 12]);
+        assert_eq!((a.frames_played.load(Relaxed), b.frames_played.load(Relaxed)), (6, 6));
+        // one that ends with its block
+        let mut o = Output { now: song(1..5, true), next: Some(song(5..20, false)) };
+        assert_eq!((block(&mut o, 4), block(&mut o, 2)), (vec![1, 2, 3, 4], vec![5, 6]));
+    }
+
+    #[test]
+    fn a_song_is_not_left_before_its_end() {
+        // the decoder is behind, not done
+        let mut o = Output { now: song(1..3, false), next: Some(song(7..20, true)) };
+        assert_eq!(block(&mut o, 4), [1, 2, 0, 0]);
+        // paused on its last samples
+        let a = song(1..3, true);
+        a.paused.store(true, Relaxed);
+        let mut o = Output { now: a.clone(), next: Some(song(7..20, true)) };
+        assert_eq!(block(&mut o, 4), [0; 4]);
+        a.paused.store(false, Relaxed);
+        assert_eq!(block(&mut o, 4), [1, 2, 7, 8]);
+        // nothing to go on with: none lined up, none decoded yet, or it can't be played
+        let broken = song(7..20, true);
+        *broken.error.lock().unwrap() = Some("no".into());
+        for next in [None, Some(song(0..0, false)), Some(broken)] {
+            assert_eq!(block(&mut Output { now: song(1..3, true), next }, 4), [1, 2, 0, 0]);
+        }
+    }
+
     #[test]
     fn buffered_seeks_skip_only_complete_available_frames() {
         assert_eq!(super::buffered_skip(5.0, 1.0, 48000, 2, 600000), Some(480000));
@@ -524,15 +668,66 @@ mod tests {
         assert_eq!(lens, [super::STDERR_LINE, 3]);
     }
 
+    /// A file of silence: 8 kHz, mono, 16 bits.
+    fn silence(name: &str, seconds: u32) -> std::path::PathBuf {
+        let file = std::env::temp_dir().join(format!("sonavelt-{name}-{}.wav", std::process::id()));
+        let bytes = seconds * 16000;
+        let mut wav =
+            [b"RIFF", &(36 + bytes).to_le_bytes()[..], b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data", &bytes.to_le_bytes()]
+                .concat();
+        wav.resize(44 + bytes as usize, 0);
+        std::fs::write(&file, wav).unwrap();
+        file
+    }
+
+    // Sound device + ffmpeg; run with `cargo test -- --ignored song_lined_up`.
+    #[test]
+    #[ignore]
+    fn the_song_lined_up_can_change_until_it_begins() {
+        let files = [silence("one", 2), silence("two", 2), silence("three", 2)];
+        let [one, two, three] = files.each_ref().map(|f| super::Input::FileOrUrl(f.to_str().unwrap().into()));
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed().as_secs() < 10, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut e = super::Engine::new().unwrap();
+        e.start(one, 0.0);
+        wait("one is decoded", &|| e.finishing());
+        e.follow_with(Some(two.clone()));
+        let dropped = e.follow.as_ref().unwrap().shared.clone();
+        e.follow_with(Some(three.clone()));
+        assert!(dropped.cancelled.load(Relaxed));
+        let kept = e.follow.as_ref().unwrap().shared.clone();
+        e.follow_with(Some(three.clone()));
+        assert!(Arc::ptr_eq(&kept, &e.follow.as_ref().unwrap().shared), "asked for again, it is the same one");
+        wait("three begins", &|| e.ended());
+        assert!(e.crossed());
+        e.start(three.clone(), 0.0);
+        assert!(Arc::ptr_eq(&kept, &e.shared) && !e.ended() && e.position() < 1.0, "taken over as it plays");
+        // another song after all, once it has begun
+        e.follow_with(Some(two.clone()));
+        wait("two begins", &|| e.crossed());
+        let begun = e.follow.as_ref().unwrap().shared.clone();
+        e.start(three, 0.0);
+        assert!(begun.cancelled.load(Relaxed) && !Arc::ptr_eq(&begun, &e.shared));
+        // stopped, nothing goes on
+        wait("three is decoded", &|| e.finishing());
+        e.follow_with(Some(two));
+        let next = e.follow.as_ref().unwrap().shared.clone();
+        e.stop();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(next.cancelled.load(Relaxed) && next.frames_played.load(Relaxed) == 0);
+        files.iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    }
+
     // Needs ffmpeg; run with `cargo test -- --ignored past_the_end`.
     #[test]
     #[ignore]
     fn a_seek_past_the_end_is_the_end_and_no_failure() {
-        let file = std::env::temp_dir().join(format!("sonavelt-seek-{}.wav", std::process::id()));
-        // a second of silence: 8 kHz, mono, 16 bits
-        let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
-        wav.resize(44 + 16000, 0);
-        std::fs::write(&file, wav).unwrap();
+        let file = silence("seek", 1);
         let play = |path: &str, seek| {
             let sh = std::sync::Arc::<super::Shared>::default();
             super::reader(&sh, path, None, seek, 48000, 2, None).map(|()| sh.buf.lock().unwrap().len())
@@ -554,7 +749,7 @@ mod tests {
         let mut e = super::Engine::new().unwrap();
         e.set_volume(0.0);
         let start = std::time::Instant::now();
-        e.play(file.to_str().unwrap(), 0.0);
+        e.start(super::Input::FileOrUrl(file.to_str().unwrap().into()), 0.0);
         while e.position() < 0.05 {
             assert!(start.elapsed().as_secs() < 5);
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -618,7 +813,7 @@ mod resume_tests {
         });
         let mut e = super::Engine::new().unwrap();
         e.set_volume(0.0);
-        e.play(&url, 0.0);
+        e.start(super::Input::FileOrUrl(url.clone()), 0.0);
         let start = std::time::Instant::now();
         while !e.ended() {
             assert!(e.take_error().is_none() && start.elapsed().as_secs() < 40);

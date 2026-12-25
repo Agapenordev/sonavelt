@@ -1028,24 +1028,13 @@ impl App {
         let Ok(engine) = &mut self.engine else { return };
         engine.filter = self.lib.settings.audio_filter(!t.is_radio());
         engine.speed = if t.is_radio() { 1.0 } else { self.lib.settings.speed as f64 };
-        match &t.source {
-            Source::Local(p) => engine.play(&p.display().to_string(), at),
-            Source::Radio(u) if outside::is_web(u) => engine.play(u, 0.0),
+        let input = song_input(&self.lib, &mut self.warm, &t);
+        match input {
+            Some(input) => engine.start(input, if t.is_radio() { 0.0 } else { at }),
             // saved before stations had to be on the web
-            Source::Radio(_) => {
+            None => {
                 engine.stop();
                 self.toast("This station has no web address");
-            }
-            Source::YouTube(id) => {
-                if let Some(path) = self.lib.download_path(&t) {
-                    engine.play(&path.to_string_lossy(), at);
-                } else {
-                    let address = self.warm.entry(id.clone()).or_insert_with(|| (Default::default(), Instant::now()));
-                    if address.1.elapsed().as_secs() >= 3600 || address.0.failed() {
-                        *address = (Default::default(), Instant::now());
-                    }
-                    engine.start(audio::Input::YouTube(id.clone(), address.0.clone()), at);
-                }
             }
         }
         self.station_retried = false;
@@ -1140,13 +1129,8 @@ impl App {
         {
             self.lib.skipped(&t);
         }
-        if auto && self.repeat == Repeat::One {
-            self.start();
-        } else if self.qpos + 1 < self.queue.len() {
-            self.qpos += 1;
-            self.start();
-        } else if self.repeat == Repeat::All && !self.queue.is_empty() {
-            self.qpos = 0;
+        if let Some(i) = self.after(auto) {
+            self.qpos = i;
             self.start();
         } else {
             if !auto && !self.follow.finding && self.keeps_playing() {
@@ -1156,6 +1140,17 @@ impl App {
             if let Ok(e) = &mut self.engine {
                 e.stop();
             }
+        }
+    }
+
+    /// The place in the queue of what plays after this song; `auto` when it ends by itself.
+    fn after(&self, auto: bool) -> Option<usize> {
+        let last = self.qpos + 1 >= self.queue.len();
+        match self.repeat {
+            _ if self.queue.is_empty() => None,
+            Repeat::One if auto => Some(self.qpos.min(self.queue.len() - 1)),
+            Repeat::All if last => Some(0),
+            _ => (!last).then_some(self.qpos + 1),
         }
     }
 
@@ -1266,6 +1261,18 @@ impl App {
         let old = std::mem::replace(&mut self.engine, Ok(fresh));
         self.next(true);
         self.fading = old.ok().map(|e| (e, Instant::now()));
+    }
+
+    /// Without a crossfade the next song follows this one's last sample, as on an album that runs on.
+    fn follow_tick(&mut self) {
+        let last_seconds = self.fading.is_none() && self.lib.settings.crossfade <= 0.0 && self.engine.as_ref().is_ok_and(|e| e.finishing());
+        let next = if last_seconds { self.after(true).and_then(|i| self.queue.get(i)) } else { None };
+        // one that picks up in the middle starts there on its own
+        let next = next.filter(|t| !t.is_radio() && !self.lib.positions.contains_key(&t.key()) && self.current.as_ref().is_some_and(|c| !c.is_radio()));
+        let input = next.cloned().and_then(|t| song_input(&self.lib, &mut self.warm, &t));
+        if let Ok(e) = &mut self.engine {
+            e.follow_with(input);
+        }
     }
 
     fn end_fade(&mut self) {
@@ -2318,6 +2325,7 @@ impl App {
         self.tube_tick();
         self.skip_tick();
         self.crossfade_tick();
+        self.follow_tick();
         let playing = self.playing();
         let rms = self.engine.as_ref().ok().filter(|_| playing).map(|e| e.levels().iter().sum::<f32>() / 2.0).unwrap_or(0.0);
         let target = ((20.0 * rms.max(1e-5).log10() + 36.0) / 30.0).clamp(0.0, 1.0);
@@ -4650,6 +4658,24 @@ fn track_source<'a>(
         View::Artists | View::Albums | View::Videos | View::VideoSearch(_) | View::Watched | View::Watch(_) => &[],
         View::Subscriptions | View::Channel(_) | View::Later | View::Liked | View::VideoLists | View::VideoList(_) | View::LinkedList(_) => &[],
     }
+}
+
+/// Where a song is played from; None for a station without a web address.
+fn song_input(lib: &Library, warm: &mut HashMap<String, (sources::Address, Instant)>, t: &Track) -> Option<audio::Input> {
+    Some(match &t.source {
+        Source::Local(p) => audio::Input::FileOrUrl(p.display().to_string()),
+        Source::Radio(u) => audio::Input::FileOrUrl(outside::is_web(u).then(|| u.clone())?),
+        Source::YouTube(id) => {
+            if let Some(path) = lib.download_path(t) {
+                return Some(audio::Input::FileOrUrl(path.to_string_lossy().into()));
+            }
+            let address = warm.entry(id.clone()).or_insert_with(|| (Default::default(), Instant::now()));
+            if address.1.elapsed().as_secs() >= 3600 || address.0.failed() {
+                *address = (Default::default(), Instant::now());
+            }
+            audio::Input::YouTube(id.clone(), address.0.clone())
+        }
+    })
 }
 
 /// Offline: the songs of `list` that can play, and where the one asked for (or the next playable one) is among them.
