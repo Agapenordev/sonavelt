@@ -907,12 +907,17 @@ fn visitor() -> Option<String> {
     let value = PLAYER.get("https://www.youtube.com/").timeout(std::time::Duration::from_secs(12)).call().ok().and_then(|response| {
         let mut head = Vec::new();
         response.into_reader().take(256 * 1024).read_to_end(&mut head).ok()?;
-        let html = String::from_utf8_lossy(&head);
-        let token = html.split_once("\"VISITOR_DATA\":\"")?.1.split_once('"')?.0;
-        (!token.is_empty() && token.len() <= 4096 && token.bytes().all(|c| c.is_ascii_graphic())).then(|| token.to_owned())
+        visitor_in(&String::from_utf8_lossy(&head))
     });
     *session = Some((Instant::now(), value.clone()));
     value
+}
+
+/// Named twice on YouTube's page: early on in the player's own settings, and in the page's, which now come after most of it.
+fn visitor_in(html: &str) -> Option<String> {
+    let token = ["\"visitorData\":\"", "\"VISITOR_DATA\":\""].iter().find_map(|name| Some(html.split_once(name)?.1.split_once('"')?.0))?;
+    let token = token.replace("\\u003d", "=");
+    (!token.is_empty() && token.len() <= 4096 && token.bytes().all(|c| c.is_ascii_graphic())).then_some(token)
 }
 
 fn player_urls(data: &Value, id: &str) -> Vec<String> {
@@ -1188,7 +1193,13 @@ fn stream_urls(output: &str) -> Vec<String> {
 pub fn play_stream(id: &str, address: &Address, mut play: impl FnMut(&str) -> bool, cancelled: impl Fn() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let mut index = 0;
-    for resolve in [youtube_urls, fallback_urls, standard_urls] {
+    if cancelled() {
+        return false;
+    }
+    // addresses that are refused would be again if yt-dlp got them the same way: its own way goes first then
+    let ways: [for<'a> fn(&str, &'a Address) -> &'a [String]; 3] =
+        if youtube_urls(id, address).is_empty() { [youtube_urls, fallback_urls, standard_urls] } else { [youtube_urls, standard_urls, fallback_urls] };
+    for resolve in ways {
         if cancelled() {
             return false;
         }
@@ -2304,6 +2315,14 @@ mod tests {
             eprintln!("standard stream at {at}s after {:?}", start.elapsed());
             assert!(!stream.failed(), "no seekable fallback");
         }
+    }
+
+    #[test]
+    fn visitor_from_either_place_on_the_page() {
+        assert_eq!(visitor_in(r#"{"client":{"hl":"en","visitorData":"Cgt\u003d%3D"}} "VISITOR_DATA":"other""#).as_deref(), Some("Cgt=%3D"));
+        assert_eq!(visitor_in(r#"ytcfg.set({"VISITOR_DATA":"CgtB"})"#).as_deref(), Some("CgtB"));
+        assert_eq!(visitor_in(r#""visitorData":"" "#), None);
+        assert_eq!(visitor_in("<html>"), None);
     }
 
     #[test]
