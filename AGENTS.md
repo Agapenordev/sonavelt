@@ -35,6 +35,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/audio.rs` | `Engine`: ffmpeg reader thread, buffer, cpal callback, position, levels |
 | `src/sources.rs` | Local scan and tags, YouTube search/stream/download, radio directory and on-air song, lyrics, albums for you and artist photos (Deezer; an album's songs from YouTube Music when opened) |
 | `src/align.rs` | Lyrics lined up with the upload by sound: the recording and the upload compared by when they get louder, for slowed edits and videos with intros (kept in `~/.cache/sonavelt/lyric-fit.json`) |
+| `src/artist.rs` | An artist's page: their photo in the page's color, their albums on a shelf, and the open one's songs in its cover's color |
 | `src/discover.rs` | Discover pages: your artists and ones like them, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General. Those who don't get it see its light once on the button that switches sides |
 | `src/edge.rs` | The window's edge on Windows: the buttons in the corner, the strip to move it by, and resizing |
@@ -145,7 +146,7 @@ The look is deliberate. Keep it.
 - Layout: sidebar (places, Discover, then Your library), the page with its top bar (profile, notices,
   Settings), and the queue panel, in one flat window; Now playing takes the whole window: the sidebar and queue are a darker tint
   with a hairline edge, the player is a full-width strip. No floating boxes around regions.
-  Collection pages open with `cover_header`; song lists have no column header.
+  Collection pages open with `cover_header`, an artist's with their photo (`artist.rs`); song lists have no column header.
 - The YouTube side has a plain background, without the cover's colors; red (`VIDEO_RED`) only for the time bar and the mark on
   the switch, `LINK_BLUE` for links and new videos. The button beside the wordmark shows the side you're on.
 - People choose what they use: both sides, only music or only YouTube (`Settings::sides`, asked once, and which one opens first). A side that isn't used is out of

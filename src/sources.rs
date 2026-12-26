@@ -47,6 +47,7 @@ pub struct Filed {
     pub folder: Option<PathBuf>,
     /// Disc and number, 0 when unknown.
     pub place: (u32, u32),
+    pub year: Option<u16>,
 }
 
 pub fn scan_folder(dir: &str) -> Vec<Filed> {
@@ -68,7 +69,7 @@ fn scan_limited(dir: &str, max: usize) -> Vec<Filed> {
                 Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
                 None => (parent_name(e.path()), stem),
             };
-            let (mut duration, mut album, mut by, mut place) = (None, None, None, (0, 0));
+            let (mut duration, mut album, mut by, mut place, mut year) = (None, None, None, (0, 0), None);
             if let Ok(file) = lofty::read_from_path(e.path()) {
                 use lofty::prelude::*;
                 duration = Some(file.properties().duration().as_secs_f64()).filter(|d| *d > 0.0);
@@ -79,13 +80,14 @@ fn scan_limited(dir: &str, max: usize) -> Vec<Filed> {
                     album = clean(tag.album());
                     by = clean(tag.get_string(lofty::tag::ItemKey::AlbumArtist).map(Into::into));
                     place = (tag.disk().unwrap_or(0), tag.track().unwrap_or(0));
+                    year = tag.date().map(|d| d.year).filter(|y| *y > 0);
                 }
             }
             // the music folder itself is no album
             let folder = e.path().parent().filter(|p| album.is_none() && *p != root && !parent_name(e.path()).is_empty()).map(Path::to_path_buf);
             let shelf = album.clone().or_else(|| folder.as_ref().map(|_| parent_name(e.path())));
             let track = Track { title, artist, source: Source::Local(e.path().to_path_buf()), duration, art: None, album };
-            Filed { track, album: shelf, by, folder, place }
+            Filed { track, album: shelf, by, folder, place, year }
         })
         .collect();
     // albums in the order they play

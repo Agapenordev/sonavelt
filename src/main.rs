@@ -2,6 +2,7 @@
 
 mod align;
 mod art;
+mod artist;
 mod audio;
 mod awake;
 mod channel;
@@ -73,6 +74,8 @@ const GENRES: &[(&str, &str)] = &[
     ("techno", "Techno"),
 ];
 const ROW_H: f32 = 56.0;
+/// A song's line under its album's cover.
+const COMPACT_H: f32 = 30.0;
 /// Seconds from which a track counts as a mix or set, whose place is remembered.
 const LONG: f64 = 20.0 * 60.0;
 /// What each program Sonavelt plays through does, for the install screen.
@@ -429,7 +432,8 @@ struct App {
     local_albums: Vec<discover::Group>,
     /// Your library by artist, and the artist on screen
     yours: Rc<discover::Yours>,
-    artist: Rc<discover::ArtistSongs>,
+    artist: Rc<artist::ArtistSongs>,
+    opened: artist::Opened,
     yt: Vec<Track>,
     radios: Vec<Track>,
     found_stations: Vec<Track>,
@@ -744,6 +748,7 @@ impl App {
             local_albums: vec![],
             yours: Default::default(),
             artist: Default::default(),
+            opened: Default::default(),
             yt: vec![],
             radios: sources::curated_radios(),
             found_stations: vec![],
@@ -3365,7 +3370,7 @@ impl App {
         ui.add_space(24.0);
     }
 
-    /// A collection's header: its cover (or 2×2 collage, round for an artist) over a wash of its colors,
+    /// A collection's header: its cover (or 2×2 collage) over a wash of its colors,
     /// what kind it is and its name as large as fits (`meta` shows only on the plain header).
     fn cover_header(&mut self, ui: &mut Ui, tile: (&str, Color32), covers: &[Track], kind: &str, title: &str, meta: &str) -> egui::Response {
         // a grey square with an icon in it reads as a missing picture: without art, the plain page title
@@ -3388,10 +3393,7 @@ impl App {
         }
         let p = ui.painter();
         let cover = Rect::from_min_size(r.min, Vec2::splat(size));
-        let round = kind == "Artist";
-        if let Some(first) = covers.first().filter(|_| round) {
-            art_img(p, &mut self.art, first, cover, (size / 2.0) as u8);
-        } else if !covers.is_empty() {
+        if !covers.is_empty() {
             collage_art(p, &mut self.art, covers, cover, 12);
         } else {
             p.rect_filled(cover, 12, tile.1);
@@ -3527,6 +3529,8 @@ impl App {
             selected: &self.selected,
             reorderable,
             offline: self.offline,
+            by: None,
+            compact: false,
         };
         let mut moved = None;
         let act = if grid {
@@ -4738,6 +4742,10 @@ struct RowCtx<'a> {
     reorderable: bool,
     /// Offline: songs that can't play are greyed out.
     offline: bool,
+    /// On the page of this artist (their key), who needn't be named on every line.
+    by: Option<&'a str>,
+    /// In an open album, with its cover beside it: one line, without the cover.
+    compact: bool,
 }
 
 impl RowCtx<'_> {
@@ -4891,7 +4899,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     let t = &list[i];
     let is_cur = c.is_current(i, t);
     let is_sel = c.selected.contains(&t.key());
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if c.compact { COMPACT_H } else { ROW_H }), Sense::click_and_drag());
     if resp.drag_started() {
         let tracks = if is_sel && c.selected.len() > 1 { list.iter().filter(|x| c.selected.contains(&x.key())).cloned().collect() } else { vec![t.clone()] };
         resp.dnd_set_drag_payload(DragTracks { tracks, from: c.reorderable.then_some(i) });
@@ -4931,22 +4939,41 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     } else {
         p.text(num, egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(12.0), MUTED);
     }
-    let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
-    art_img(p, cache, t, thumb, 8);
     let online = matches!(t.source, Source::YouTube(_));
     let saved = online && c.lib.downloads.iter().any(|d| d.source == t.source);
-    let download = Rect::from_center_size(pos2(r.right() - 160.0, r.center().y), Vec2::splat(28.0));
-    let text_w = r.width() - if online { 280.0 } else { 240.0 };
     let title_col = if is_cur { c.accent } else { TEXT };
     let (title, artist) = shown(t);
-    text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
-    text(p, thumb.right_top() + vec2(14.0, 21.0), &artist, 13.0, TEXT2, text_w, FontFamily::Proportional);
-    if let Some(d) = t.duration {
-        p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
-    }
     let fav = c.lib.is_fav(t);
-    let heart = Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), Vec2::splat(28.0));
-    let plus = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), Vec2::splat(28.0));
+    let from_right = |x: f32| Rect::from_center_size(pos2(r.right() - x, r.center().y), Vec2::splat(28.0));
+    let (download, heart, plus);
+    let theirs = c.by.is_some_and(|by| library::artist_key(&artist) == by);
+    if c.compact {
+        // the time stands where the plus comes up
+        (download, heart, plus) = (from_right(88.0), from_right(56.0), from_right(20.0));
+        let room = r.width() - 44.0 - if online { 104.0 } else { 74.0 };
+        let y = r.center().y - 9.0;
+        text(p, pos2(r.left() + 44.0, y), &title, 14.0, title_col, room, if is_cur { semibold() } else { FontFamily::Proportional });
+        if !theirs {
+            let used = p.layout_no_wrap(title.clone(), FontId::proportional(14.0), TEXT).size().x + 10.0;
+            if used + 40.0 < room {
+                text(p, pos2(r.left() + 44.0 + used, y + 1.0), &artist, 13.0, MUTED, room - used, FontFamily::Proportional);
+            }
+        }
+        if let Some(d) = t.duration {
+            p.text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), TEXT2.gamma_multiply(1.0 - hover));
+        }
+    } else {
+        (download, heart, plus) = (from_right(160.0), from_right(56.0), from_right(24.0));
+        let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
+        art_img(p, cache, t, thumb, 8);
+        let text_w = r.width() - if online { 280.0 } else { 240.0 };
+        text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
+        let under = t.album.as_ref().filter(|_| theirs).unwrap_or(&artist);
+        text(p, thumb.right_top() + vec2(14.0, 21.0), under, 13.0, TEXT2, text_w, FontFamily::Proportional);
+        if let Some(d) = t.duration {
+            p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
+        }
+    }
     let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
     let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
     if saved || (online && hover > 0.0) {

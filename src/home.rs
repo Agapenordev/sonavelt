@@ -47,6 +47,8 @@ impl App {
             selected: &none,
             reorderable: false,
             offline: self.offline,
+            by: None,
+            compact: false,
         };
         let mut act = None;
         context_menu(resp, i, &list[i], c.lib.is_fav(&list[i]), &c, &mut act);
@@ -119,6 +121,8 @@ impl App {
             selected: &none,
             reorderable: false,
             offline: self.offline,
+            by: None,
+            compact: false,
         };
         let mut act = None;
         let o = ui.opacity();

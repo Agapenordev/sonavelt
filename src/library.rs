@@ -421,8 +421,6 @@ pub struct Settings {
     pub find_covers: bool,
     /// The Albums page lists your albums by artist instead of by name.
     pub albums_by_artist: bool,
-    /// An artist's page lists songs A to Z instead of album by album.
-    pub artist_by_title: bool,
     /// Which sides are there; None until asked, and then both are.
     pub sides: Option<Sides>,
     /// With both sides there, the app opens on YouTube instead of music.
@@ -505,7 +503,6 @@ impl Default for Settings {
             pause_history: false,
             find_covers: true,
             albums_by_artist: false,
-            artist_by_title: false,
             sides: None,
             opens_youtube: false,
         }
