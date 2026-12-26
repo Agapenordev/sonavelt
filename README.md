@@ -102,6 +102,7 @@ On **desktop**, use your media keys, drag tracks to reorder the queue, save it a
 
 Your profile, favorites, playlists, recently played songs, channels, playlists of videos and watch history, with where you
 stopped, are the same on every device. They travel as encrypted Nostr messages; there's no account and no Sonavelt server.
+Home also offers what your other device was playing, to go on with where it stopped.
 
 Click your picture at the top right, turn on sync and choose **Add a device**. On your phone, tap your picture, then **Scan code**, or paste the private link.
 

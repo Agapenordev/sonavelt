@@ -168,6 +168,7 @@ fun HomePage(app: AppState) {
     val mixesAt = minOf(2, shelves.size)
     Page {
         item { TabHeader(app, "Home") }
+        item { ElsewhereRow(app) }
         shelves.forEachIndexed { n, shelf ->
             if (n == mixesAt) item { MixShelf(app) }
             if (shelf.tracks.isNotEmpty()) item(key = "shelf$n${shelf.title}") { ShelfRow(app, shelf) }

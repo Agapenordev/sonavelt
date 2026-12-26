@@ -123,7 +123,7 @@ fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
         }
     }
     let mut docs = BTreeMap::new();
-    for name in ["favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists"] {
+    for name in ["favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists", crate::elsewhere::DOC] {
         if let Some(json) = open_doc(id, &newest, name) {
             docs.insert(name.to_string(), json);
         }

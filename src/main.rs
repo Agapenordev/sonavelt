@@ -12,6 +12,7 @@ mod comments;
 mod discord;
 mod discover;
 mod edge;
+mod elsewhere;
 mod empty;
 mod history;
 mod home;
@@ -124,6 +125,9 @@ fn main() -> eframe::Result {
         a.save_position();
     }
     library::flush();
+    if let Some(a) = app.as_mut() {
+        a.share_leaving();
+    }
     Ok(())
 }
 
@@ -570,6 +574,7 @@ struct App {
     exe: std::path::PathBuf,
     /// Sync's key, relays and last agreed state; None while sync is off.
     sync: Option<sync::SyncState>,
+    elsewhere: elsewhere::Elsewhere,
     sync_status: SyncStatus,
     /// When the next sync starts.
     sync_due: Instant,
@@ -657,6 +662,7 @@ impl App {
         let mut app = Self {
             sync_print: (sync::fingerprint(&lib), Instant::now()),
             sync,
+            elsewhere: Default::default(),
             sync_status,
             sync_due: Instant::now() + Duration::from_secs(3),
             sync_confirm: None,
@@ -1603,6 +1609,7 @@ impl App {
         self.sync_due = Instant::now() + Duration::from_secs(300);
         self.sync_status.running = true;
         self.sync_status.relays = relays.len();
+        self.elsewhere.asked = Some(Instant::now());
         self.spawn("sync", move || Msg::SyncFetched(relay::Identity::from_nsec(&nsec).map(|id| relay::read(&relays, &id))));
     }
 
@@ -1649,7 +1656,9 @@ impl App {
             self.sync_status.error = Some(format!("Couldn't save sync state: {e}"));
             return;
         }
-        if publish.is_empty() {
+        let playing = self.share_playing(&remote.docs);
+        let Some(st) = self.sync.as_mut() else { return };
+        if publish.is_empty() && playing.is_none() {
             st.last_sync = now;
             self.sync_status.last_ok = now;
             self.sync_status.error = None;
@@ -1661,6 +1670,7 @@ impl App {
                 let json = st.snapshot.doc_json(&name, now)?;
                 Some((name, json))
             })
+            .chain(playing.map(|json| (elsewhere::DOC.to_string(), json)))
             .collect();
         let (nsec, at, relays) = (st.nsec.clone(), remote.stamp(now), remote.answered);
         self.sync_full = full;
@@ -2285,6 +2295,7 @@ impl App {
                             st.last_full = now;
                         }
                         self.sync_status.last_ok = now;
+                        self.elsewhere.sent = self.elsewhere.sent.max(self.elsewhere.sending);
                         self.sync_status.error = st.save().err().map(|e| format!("Couldn't save sync state: {e}"));
                     } else {
                         // the relays still differ, so the next sync sends the same docs again
@@ -2329,6 +2340,7 @@ impl App {
         let elapsed = self.engine.as_ref().map_or(0.0, |e| e.elapsed_audio());
         let heard = (elapsed - self.last_audio).max(0.0);
         self.last_audio = elapsed;
+        self.heard_here();
         if let Some(t) = self.current.as_ref().filter(|_| !self.private && heard > 0.0) {
             *self.lib.listened.entry(t.key()).or_default() += heard;
             // a play counts after 30 s, or half of a shorter song; a quick test listen doesn't
@@ -6272,6 +6284,7 @@ impl App {
             self.view_since = if first { ui.input(|i| i.time) } else { 0.0 };
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            self.elsewhere_row(ui);
             if self.home_tab == 1 {
                 self.made_for_you(ui)
             } else {

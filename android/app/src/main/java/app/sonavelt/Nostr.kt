@@ -348,7 +348,7 @@ object Nostr {
             if (slot == null || e.createdAt > slot.createdAt || e.createdAt == slot.createdAt && e.id < slot.id) newest[d] = e
         }
         val docs = sortedMapOf<String, String>()
-        for (name in listOf("favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists")) openDoc(id, newest, name)?.let { docs[name] = it }
+        for (name in listOf("favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists", PLAYING)) openDoc(id, newest, name)?.let { docs[name] = it }
         // each playlist is a document of its own, named in the list of them
         for ((list, one) in listOf("playlists" to "playlist", "video-playlists" to "video-playlist")) {
             val read = Docs()

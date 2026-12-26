@@ -282,9 +282,9 @@ private fun after(now: Long, t: Long) = maxOf(now, satAdd(t, 1))
 /** Files on this phone, and anything else that isn't a video or a station (pictures): never sent, kept in place. */
 private fun isLocal(key: String) = !key.startsWith("y:") && !key.startsWith("r:")
 
-private fun entryOf(t: Track, id: String) = TrackEntry(id, 0, t.title, t.artist, t.duration, t.album, t.art)
+internal fun entryOf(t: Track, id: String) = TrackEntry(id, 0, t.title, t.artist, t.duration, t.album, t.art)
 
-private fun track(e: TrackEntry, key: String): Track? =
+internal fun track(e: TrackEntry, key: String): Track? =
     if (isLocal(key)) null else Track(e.title, e.artist, key, e.duration, e.art, e.album)
 
 /** A playlist entry's track key: its id without the ` #n` of a repeat. */
@@ -739,6 +739,9 @@ data class SyncState(
     @SerialName("last_sync") var lastSync: Long = 0,
     @SerialName("last_full") var lastFull: Long = 0,
     var unsupported: Boolean = false,
+    /** This device among yours, by a random name, and when music was last heard on it (Elsewhere.kt). */
+    var device: String = "",
+    var heard: Long = 0,
 ) {
     // the key must never reach a log
     override fun toString() = "SyncState(nsec=<redacted>, relays=$relays, snapshot=$snapshot, lastSync=$lastSync, lastFull=$lastFull, unsupported=$unsupported)"

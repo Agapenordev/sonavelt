@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings.Global
 import android.util.Base64
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -341,6 +342,10 @@ class AppState(val ctx: Context) {
     /** Joins the group of a link that would replace this device's key, once you say yes. */
     var syncReplace by mutableStateOf<(() -> Unit)?>(null)
     private val syncClock = SyncClock()
+    /** What another device was playing, as the relays have it; how far this one's own is there, and on its way there. */
+    private var elsewhere by mutableStateOf<Playing?>(null)
+    private var sent = 0L
+    private var sending = 0L
     /** The library's sync fingerprint, and the `rev` and uptime it was taken at. */
     private var syncPrint = if (sync != null) fingerprint(raw) else 0L
     private var printRev = rev
@@ -1509,12 +1514,13 @@ class AppState(val ctx: Context) {
         })
         if (sync !== st) return
         if (error != null) { syncStatus = syncStatus.copy(error = error); return }
-        if (publish.isEmpty()) {
+        val own = sharePlaying(st, remote.docs)
+        if (publish.isEmpty() && own == null) {
             st.lastSync = now
             syncStatus = syncStatus.copy(lastOk = now, error = null)
             return
         }
-        val docs = publish.mapNotNull { name -> st.snapshot.docJson(name, now)?.let { name to it } }
+        val docs = publish.mapNotNull { name -> st.snapshot.docJson(name, now)?.let { name to it } } + listOfNotNull(own?.let { PLAYING to it })
         syncStatus = syncStatus.copy(running = true)
         val accepted = io {
             val id = identity(st)
@@ -1530,6 +1536,7 @@ class AppState(val ctx: Context) {
         }
         val done = unixNow()
         st.lastSync = done
+        sent = maxOf(sent, sending)
         if (full) st.lastFull = done
         syncStatus = syncStatus.copy(lastOk = done, error = saveSync(st)?.let { "Couldn't save sync state: ${why(it)}" })
     }
@@ -1594,6 +1601,37 @@ class AppState(val ctx: Context) {
     /** The refresh button: a sync now instead of at the next change or check. */
     fun syncNow() { syncAsked = true; syncClock.at(SystemClock.elapsedRealtime()) }
 
+    /** What another device played last, when that's news here. */
+    fun offered(): Playing? = sync?.let { st -> elsewhere?.takeIf { !playing && it.offered(st.device, st.heard, unixNow()) } }
+
+    fun takeOver(p: Playing) {
+        current?.let { rememberPosition(it, position()) }
+        shuffle = false
+        setQueue(p.tracks(), p.index, (p.place(unixNow()) * 1000).toLong())
+        start()
+    }
+
+    /** As if heard here: it comes back only when the other device plays again. */
+    fun passOver(p: Playing) {
+        val st = sync ?: return
+        st.heard = p.at
+        sent = p.at
+        elsewhere = null
+        main.launch { saveSync(st) }
+    }
+
+    /** Takes in what the relays hold, and gives this device's own to send when it was heard later. */
+    private fun sharePlaying(st: SyncState, docs: Map<String, String>): String? {
+        elsewhere = docs[PLAYING]?.let(Playing::read)
+        val heard = st.heard
+        if (private || heard <= sent || (elsewhere?.at ?: 0) >= heard) return null
+        if (st.device.isEmpty()) st.device = newPlaylistId()
+        val name = Global.getString(ctx.contentResolver, "device_name") ?: Build.MODEL
+        val own = Playing.of(queue, qpos, position()) ?: return null
+        sending = heard
+        return own.copy(device = st.device, name = name, at = heard, going = playing).json()
+    }
+
     /** Forgets the key and the relays; the library stays as it is. Sync stays on when the key file can't be removed,
      *  since it would come back at the next launch. */
     fun stopSync() {
@@ -1652,6 +1690,8 @@ class AppState(val ctx: Context) {
                 changed()
             }
         }
+        // in a private session the queue is that session's, so what came before it stays unsent too
+        sync?.let { if (private) sent = it.heard else if (player.isPlaying) it.heard = unixNow() }
         lastPos = position()
         tube.tick(open)
         if (++saveClock % 15 == 0) saveNow()
@@ -1728,6 +1768,7 @@ class AppState(val ctx: Context) {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playing = isPlaying
+            if (!isPlaying && !player.playWhenReady && !private) syncSoon()
             if (isPlaying && pendingStart) current?.let(::started)
         }
 

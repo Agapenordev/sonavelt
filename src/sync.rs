@@ -352,11 +352,11 @@ fn is_local(key: &str) -> bool {
     key.starts_with("l:")
 }
 
-fn entry_of(t: &Track, id: String) -> TrackEntry {
+pub fn entry_of(t: &Track, id: String) -> TrackEntry {
     TrackEntry { id, at: 0, title: t.title.clone(), artist: t.artist.clone(), duration: t.duration, album: t.album.clone(), art: t.art.clone() }
 }
 
-fn track(e: &TrackEntry, key: &str) -> Option<Track> {
+pub fn track(e: &TrackEntry, key: &str) -> Option<Track> {
     let source = match key.strip_prefix("y:") {
         Some(id) => Source::YouTube(id.to_owned()),
         None => Source::Radio(key.strip_prefix("r:")?.to_owned()),
@@ -1155,6 +1155,9 @@ pub struct SyncState {
     pub last_sync: u64,
     pub last_full: u64,
     pub unsupported: bool,
+    /// This device among yours, by a random name, and when music was last heard on it (`elsewhere.rs`).
+    pub device: String,
+    pub heard: u64,
 }
 
 // the key must never reach a log through `{:?}`

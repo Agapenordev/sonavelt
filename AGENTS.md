@@ -44,6 +44,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
 | `src/single.rs` | One running copy at a time: a second launch shows the first one's window and quits |
 | `src/sync.rs` | Sync between devices: the library as timestamped sets, diff and merge, the sync cycle, the key and relays (saved to `~/.config/sonavelt/sync.json`, never in the library or backups) and the pairing link |
+| `src/elsewhere.rs` | Continue on another device: the queue and place of the device heard last, a sync document of its own, and its line on Home |
 | `src/relay.rs` | Nostr for sync: the key, sealing docs (gzip, NIP-44 to our own key, hashed `d` tags, kind 30078), and fetching and publishing on the relays over websockets |
 | `src/art.rs` | Artwork workers, disk cache, textures, 4×4 color grid, eviction |
 | `src/viz.rs` | Aura and blurred-cover backgrounds, palettes, the playing equalizer, fallback covers |
