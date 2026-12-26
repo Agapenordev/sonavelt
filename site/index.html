@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sonavelt — YouTube and music. One home</title>
-<meta name="description" content="Watch YouTube without signing in, and play songs, live radio and your own files. Bring your subscriptions and playlists, and keep it all in sync between computer and phone without an account. A native app built in Rust. Free for Windows, Linux and Android.">
+<meta name="description" content="Watch YouTube without signing in, and play songs, live radio and your own files. Bring your subscriptions and playlists, and keep it all in sync between computer and phone without an account. A native app built in Rust. Free for Windows, Linux and Android, with a beta for Mac.">
 <meta property="og:title" content="Sonavelt">
-<meta property="og:description" content="One native app for YouTube, music, internet radio and your own files, built in Rust and in sync with your phone. Windows, Linux and Android. Free, no account, no ads.">
+<meta property="og:description" content="One native app for YouTube, music, internet radio and your own files, built in Rust and in sync with your phone. Windows, Linux and Android, with a beta for Mac. Free, no account, no ads.">
 <meta property="og:image" content="https://sonavelt.org/img/daybreak-wide.webp">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0c0c0d">
@@ -19,6 +19,7 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></symbol>
   <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="11" rx="2"/><path d="M2 19h20"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></symbol>
   <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2"/></symbol>
@@ -174,6 +175,14 @@
           <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe"><svg><use href="#i-down"/></svg>Download<small data-size="sonavelt-x86_64-windows.exe"></small></a>
           <p class="more"><a href="#guide">How to install</a></p>
         </div>
+        <div class="plat" data-os="mac">
+          <span class="yourtag">Your system</span>
+          <svg><use href="#i-laptop"/></svg>
+          <h3>macOS</h3>
+          <p>Beta · macOS 12 or newer, on a Mac with an M1 or newer</p>
+          <a class="btn" href="https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-aarch64-macos.zip"><svg><use href="#i-down"/></svg>Download<small data-size="sonavelt-aarch64-macos.zip"></small></a>
+          <p class="more"><a href="#guide">How to install</a></p>
+        </div>
         <div class="plat" data-os="linux">
           <span class="yourtag">Your system</span>
           <svg><use href="#i-terminal"/></svg>
@@ -200,6 +209,7 @@
           <fieldset>
             <legend>Your system</legend>
             <label><input type="radio" name="os" value="windows" checked>Windows</label>
+            <label><input type="radio" name="os" value="mac">macOS</label>
             <label><input type="radio" name="os" value="linux">Linux</label>
             <label><input type="radio" name="os" value="android">Android</label>
           </fieldset>
@@ -224,6 +234,20 @@
 scoop install sonavelt/sonavelt</code></pre>
           </details>
         </div>
+        <ol class="steps" data-guide="mac">
+          <li>
+            <div class="mock" aria-hidden="true"><div class="file"><svg><use href="#i-brand"/></svg><span>Sonavelt<small>Applications</small></span></div></div>
+            <h4>Move it to Applications</h4><p>Open the zip in your Downloads, drag Sonavelt to the Applications folder and open it there. macOS blocks it this first time.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>Privacy &amp; Security</b><small>“Sonavelt” was blocked to protect your Mac.</small><span><i class="on">Open Anyway</i></span></div></div>
+            <h4>Choose Open Anyway</h4><p>It’s in System Settings, Privacy &amp; Security, near the bottom. macOS asks because the app isn’t registered with Apple, which costs $99 a year.</p>
+          </li>
+          <li>
+            <div class="mock" aria-hidden="true"><div class="dialog"><b>One more step</b><small>ffmpeg, yt-dlp and deno</small><span><i class="on">Install</i><i>Later</i></span></div></div>
+            <h4>Press Install</h4><p>On first start, Sonavelt fetches the free tools it plays with. If you already have them, it skips this.</p>
+          </li>
+        </ol>
         <ol class="steps" data-guide="linux">
           <li>
             <div class="mock" aria-hidden="true"><div class="dialog"><b>Properties</b><small>sonavelt-x86_64.AppImage</small><span class="allow">Allow running as a program<em></em></span></div></div>

@@ -141,7 +141,8 @@ for (const item of $$(".feature,.extras article,.phones,.plat,.faq")) {
 }
 
 const ua = navigator.userAgent;
-const os = /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Linux|X11/.test(ua) ? "linux" : null;
+// An iPad says it's a Mac, but has a touchscreen.
+const os = /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Macintosh/.test(ua) && !navigator.maxTouchPoints ? "mac" : /Linux|X11/.test(ua) ? "linux" : null;
 for (const platform of $$(".plat")) {
   const choice = $('[name="os"][value="' + platform.dataset.os + '"]');
   platform.querySelector(".more a").onclick = () => choice.checked = true;

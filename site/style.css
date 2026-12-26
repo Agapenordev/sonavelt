@@ -143,7 +143,7 @@ em,.brand svg,.btn {transition:color .6s,background-color .6s,transform .2s}
 .phones img:last-child {right:2%;top:10%;transform:rotate(7deg)}
 .phones:hover img:first-child {transform:translateX(-8%) rotate(-9deg)}
 .phones:hover img:last-child {transform:translateX(8%) rotate(9deg)}
-.platforms {margin:40px 0;display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.platforms {margin:40px 0;display:grid;grid-template-columns:1fr 1fr;gap:20px}
 .plat {background:var(--surface);position:relative;border:1px solid var(--line);padding:32px;border-radius:16px}
 .plat>svg {width:34px;height:34px}
 .plat h3 {margin:18px 0 4px;font-size:28px}
@@ -170,7 +170,7 @@ fieldset label:has(:checked) {background:var(--text);color:var(--bg)}
 fieldset label:has(:focus-visible) {outline:3px solid var(--text);outline-offset:3px}
 .guide [data-guide] {display:none}
 .guide:has([value=windows]:checked) [data-guide=windows] {display:block}
-.guide:has([value=linux]:checked) [data-guide=linux],.guide:has([value=android]:checked) [data-guide=android] {display:grid}
+.guide:has([value=mac]:checked) [data-guide=mac],.guide:has([value=linux]:checked) [data-guide=linux],.guide:has([value=android]:checked) [data-guide=android] {display:grid}
 .steps {display:grid;grid-template-columns:repeat(3,1fr);gap:28px;margin:0;padding:0;list-style:none;counter-reset:step}
 .steps h4 {margin:20px 0 6px;font-size:19px;letter-spacing:-.025em}
 .steps h4:before {counter-increment:step;content:counter(step);margin-right:10px;color:var(--accent)}
@@ -303,13 +303,16 @@ footer .brand {margin-right:auto}
   .phones img {border-width:3px}
   .yourtag {position:static;margin-bottom:10px}
 }
+@media (max-width:500px) {
+  fieldset {display:grid;grid-template-columns:1fr 1fr;width:100%;border-radius:24px}
+  fieldset label {text-align:center}
+}
 @media (max-width:400px) {
   .actions {gap:10px;font-size:13px}
   .actions .btn {padding-inline:11px}
   header .btn {margin-right:6px;padding-inline:11px}
   header .btn svg,.explore svg {display:none}
   .deck {padding-inline:10px}
-  fieldset label {padding-inline:9px}
 }
 @media (prefers-reduced-motion:reduce) {
   html {scroll-behavior:auto}
