@@ -147,7 +147,6 @@ fn clip_menu(ui: &mut Ui, lib: &Library, c: &Clip, from: &str, act: &mut Option<
         item(ui, icon::USER, "Go to channel", Do::Channel(c.channel_id.clone()));
     }
     item(ui, icon::LINK, "Copy link", Do::Copy(c.id.clone()));
-    item(ui, icon::ARROW_SQUARE_OUT, "Open on YouTube", Do::Web(web(&c.id)));
     ui.separator();
     item(ui, icon::EYE_SLASH, "Not interested", Do::Hide(c.clone()));
     if !c.channel_id.is_empty() {

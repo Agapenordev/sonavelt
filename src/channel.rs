@@ -528,13 +528,8 @@ fn post_card(ui: &mut Ui, art: &mut ArtCache, lib: &Library, c: &Channel, post: 
         ui.spacing_mut().item_spacing.y = 0.0;
         let (r, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
         face(ui.painter(), art, &c.id, &c.name, &c.avatar, Rect::from_min_size(r.min, Vec2::splat(36.0)));
-        text(ui.painter(), r.min + vec2(48.0, 0.0), &c.name, 14.0, TEXT, w - 100.0, semibold());
-        text(ui.painter(), r.min + vec2(48.0, 19.0), &post.age, 12.5, MUTED, w - 100.0, FontFamily::Proportional);
-        let button = Rect::from_min_size(pos2(r.right() - 36.0, r.top()), Vec2::splat(36.0));
-        let web = &mut ui.new_child(egui::UiBuilder::new().id_salt(&post.id).max_rect(button));
-        if icon_btn(web, icon::ARROW_SQUARE_OUT, None, 36.0).on_hover_text("Open on YouTube").clicked() {
-            *act = Some(Do::Web(format!("https://www.youtube.com/post/{}", post.id)));
-        }
+        text(ui.painter(), r.min + vec2(48.0, 0.0), &c.name, 14.0, TEXT, w - 48.0, semibold());
+        text(ui.painter(), r.min + vec2(48.0, 19.0), &post.age, 12.5, MUTED, w - 48.0, FontFamily::Proportional);
         ui.add_space(12.0);
         if !post.text.is_empty() {
             linked(ui, &post.text, &post.links, usize::MAX, TEXT, act);

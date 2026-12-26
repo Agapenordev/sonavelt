@@ -1087,9 +1087,6 @@ impl App {
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if icon_btn(ui, icon::ARROW_SQUARE_OUT, None, 36.0).on_hover_text("Open on YouTube").clicked() {
-                *act = Some(Do::Web(web(&clip.id)));
-            }
             if icon_btn(ui, icon::LINK, None, 36.0).on_hover_text("Copy link").clicked() {
                 *act = Some(Do::Copy(clip.id.clone()));
             }
@@ -1152,15 +1149,10 @@ impl App {
         let c = area.center();
         if let Some(why) = &w.error {
             p.rect_filled(area, radius, black(150));
-            p.text(c - vec2(0.0, 40.0), egui::Align2::CENTER_CENTER, "This video can't be played here", FontId::new(17.0, semibold()), TEXT);
+            p.text(c - vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "This video can't be played here", FontId::new(17.0, semibold()), TEXT);
             let mut job = egui::text::LayoutJob::simple(why.clone(), FontId::proportional(13.0), TEXT2, area.width() - 80.0);
             (job.halign, job.wrap.max_rows) = (egui::Align::Center, 2);
-            p.galley(pos2(c.x, c.y - 20.0), p.layout_job(job), TEXT2);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(c + vec2(0.0, 36.0), vec2(170.0, 36.0))), |ui| {
-                if pill(ui, &format!("{}  Open on YouTube", icon::ARROW_SQUARE_OUT), white(40), TEXT).clicked() {
-                    act = Some(Do::Web(web(&w.clip.id)));
-                }
-            });
+            p.galley(pos2(c.x, c.y + 8.0), p.layout_job(job), TEXT2);
         } else if loading && playing {
             let t = ui.input(|i| i.time) as f32;
             let arc = (0..24).map(|i| c + Vec2::angled(t * 5.0 + i as f32 * 0.19) * 12.0).collect();
