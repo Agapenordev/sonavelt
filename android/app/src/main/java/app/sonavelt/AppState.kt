@@ -633,8 +633,8 @@ class AppState(val ctx: Context) {
     fun artistNames(): List<String> {
         val songs = yourSongs()
         val known = knownSingers()
-        val seen = HashSet<String>()
-        return songs.map { singer(it, known) }.filter { it.isNotBlank() && seen.add(artistKey(it)) }
+        // most songs first, as on the page
+        return songs.map { singer(it, known) }.filter { it.isNotBlank() }.groupBy(::artistKey).values.sortedByDescending { it.size }.map { it.first() }
     }
 
     fun artistPhoto(name: String): ArtistInfo? = artistPhotos[artistKey(name)]
@@ -643,14 +643,23 @@ class AppState(val ctx: Context) {
         val missing = names.filter { artistKey(it) !in artistPhotos }
         if (missing.isEmpty() || "photos" in busy) return
         task("photos") {
-            io { artistPhotos(ctx.cacheDir, missing) }.onSuccess { artistPhotos.putAll(it) }
-            if (view == View.Discover && discoverTab == DiscoverTab.Artists) findArtistIdeas()
+            var left = missing
+            val onPage = { view == View.Discover && discoverTab == DiscoverTab.Artists }
+            // a few seconds' worth at a time, so a page with hundreds of artists fills in from the top
+            do {
+                val (found, later) = io { artistPhotos(ctx.cacheDir, left) }.getOrNull() ?: break
+                artistPhotos.putAll(found)
+                left = later
+                if (onPage()) findArtistIdeas()
+            } while (left.isNotEmpty() && onPage())
+            // an artist opened meanwhile, whose turn hadn't come
+            (view as? View.Artist)?.name?.takeIf { artistKey(it) !in artistPhotos }?.let { n -> io { artistPhotos(ctx.cacheDir, listOf(n)) }.onSuccess { artistPhotos.putAll(it.first) } }
         }
     }
 
     /** Artists like yours, once the photos say which of the names you play are artists. */
     private fun findArtistIdeas() {
-        if (artistIdeas.isNotEmpty() || "ideas" in busy || "photos" in busy) return
+        if (artistIdeas.isNotEmpty() || "ideas" in busy) return
         val yours = topArtists(40).mapNotNull(::artistPhoto).map { it.id to it.name }
         if (yours.isNotEmpty()) task("ideas") { io { relatedArtists(yours) }.onSuccess { artistIdeas = it } }
     }

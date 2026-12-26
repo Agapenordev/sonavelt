@@ -35,13 +35,17 @@ impl Aura {
         Self { cur: grid.map(Rgba::from), accent }
     }
 
-    /// Ease toward new colors so track and theme changes cross-fade.
-    pub fn update(&mut self, grid: &[Color32; 16], accent: Color32, dt: f32) {
+    /// Ease toward new colors so track and theme changes cross-fade. True while they're still on their way.
+    pub fn update(&mut self, grid: &[Color32; 16], accent: Color32, dt: f32) -> bool {
         let k = 1.0 - (-dt * 1.8).exp();
+        let mut far = 0.0f32;
         for (c, g) in self.cur.iter_mut().zip(grid) {
-            *c = *c * (1.0 - k) + Rgba::from(*g) * k;
+            let to = Rgba::from(*g);
+            far = far.max((to.r() - c.r()).abs()).max((to.g() - c.g()).abs()).max((to.b() - c.b()).abs());
+            *c = *c * (1.0 - k) + to * k;
         }
         self.accent = (Rgba::from(self.accent) * (1.0 - k) + Rgba::from(accent) * k).into();
+        far > 0.004
     }
 
     /// About the color along the top edge, where the window's title bar sits.

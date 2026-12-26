@@ -251,7 +251,7 @@ pub fn albums_for(artists: &[String]) -> Vec<AlbumPick> {
             .iter()
             .map(|name| {
                 s.spawn(move || {
-                    let a = artist_photos(vec![name.clone()]).pop()?.1?;
+                    let a = artist_photos(vec![name.clone()]).0.pop()?.1?;
                     let body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "100")]).ok()?;
                     Some((key(name), releases_from(&body, &a.name, 10)))
                 })
@@ -322,7 +322,7 @@ fn kept_for_artist<T: serde::Serialize + serde::de::DeserializeOwned + Clone>(
 /// An artist's albums and EPs, the best known of them, oldest first.
 pub fn artist_albums(name: &str) -> Result<Vec<AlbumPick>, String> {
     kept_for_artist("artist-albums.json", name, || {
-        let Some((_, Some(a))) = artist_photos(vec![name.to_owned()]).pop() else { return Ok(vec![]) };
+        let Some((_, Some(a))) = artist_photos(vec![name.to_owned()]).0.pop() else { return Ok(vec![]) };
         let mut body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "100")])?;
         if let Some(all) = body["data"].as_array_mut() {
             // a song's remixes are often sold as an album
@@ -592,15 +592,19 @@ pub struct ArtistInfo {
 /// None for a name that isn't a known artist (a channel, an uploader).
 pub type ArtistPhoto = Option<ArtistInfo>;
 
+const PHOTOS: usize = 30;
+
 /// Photos for these artists, by `artist_key`. Kept in the cache folder; a failed lookup is
-/// tried again next time, an artist Deezer doesn't know isn't.
-pub fn artist_photos(names: Vec<String>) -> Vec<(String, ArtistPhoto)> {
+/// tried again next time, an artist Deezer doesn't know isn't. So many are asked for at a time, a few seconds' worth, and the
+/// names left over come back too: a page with hundreds of artists fills in instead of waiting for the last one.
+pub fn artist_photos(names: Vec<String>) -> (Vec<(String, ArtistPhoto)>, Vec<String>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let dir = dirs::cache_dir().unwrap_or_default().join("sonavelt");
     let read = |file: &str| -> Option<HashMap<String, ArtistPhoto>> { serde_json::from_slice(&std::fs::read(dir.join(file)).ok()?).ok() };
     // v2 also kept artists as unknown when Deezer had only been asked too often: those are asked for again
     let mut saved = read("artists-v3.json").unwrap_or_else(|| read("artists-v2.json").unwrap_or_default().into_iter().filter(|(_, a)| a.is_some()).collect());
-    let missing: Vec<&String> = names.iter().filter(|n| !saved.contains_key(&crate::library::artist_key(n))).collect();
+    let mut missing: Vec<&String> = names.iter().filter(|n| !saved.contains_key(&crate::library::artist_key(n))).collect();
+    let later: Vec<String> = missing.split_off(missing.len().min(PHOTOS)).into_iter().cloned().collect();
     let next = AtomicUsize::new(0);
     let found: Vec<(String, ArtistPhoto)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..6)
@@ -623,7 +627,7 @@ pub fn artist_photos(names: Vec<String>) -> Vec<(String, ArtistPhoto)> {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("artists-v3.json"), serde_json::to_vec(&saved).unwrap_or_default());
     }
-    names.iter().filter_map(|n| saved.get_key_value(&crate::library::artist_key(n)).map(|(k, v)| (k.clone(), v.clone()))).collect()
+    (names.iter().filter_map(|n| saved.get_key_value(&crate::library::artist_key(n)).map(|(k, v)| (k.clone(), v.clone()))).collect(), later)
 }
 
 fn deezer_artist(name: &str) -> Result<ArtistPhoto, String> {
@@ -2001,7 +2005,7 @@ mod tests {
     #[ignore]
     fn albums_live() {
         let t = std::time::Instant::now();
-        let photo = artist_photos(vec!["Lady Gaga".into()]);
+        let photo = artist_photos(vec!["Lady Gaga".into()]).0;
         let gaga = photo[0].1.clone().unwrap();
         let body: Value = WEB.get(&format!("https://api.deezer.com/artist/{}/albums", gaga.id)).query("limit", "100").call().unwrap().into_json().unwrap();
         let albums = releases_from(&body, &gaga.name, 10);

@@ -832,7 +832,7 @@ impl Library {
         changed();
         // an unreadable library has a notice of its own
         if !self.load_failed {
-            match serde_json::to_vec_pretty(self) {
+            match serde_json::to_vec(self) {
                 Ok(data) => write_later(path(), data),
                 Err(e) => writer().error = Some(e.to_string()),
             }
@@ -869,7 +869,7 @@ impl Library {
         if self.load_failed {
             return Err(std::io::Error::other("your library couldn't be read"));
         }
-        write_file(p, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+        write_file(p, &serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 
     /// What a playlist's tile shows: its own picture, else its first four songs' covers.

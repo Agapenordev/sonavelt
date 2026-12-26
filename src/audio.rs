@@ -508,7 +508,8 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
         // Keep speculative playback small. Once playing, allow a five-second skip locally.
         let ahead = if sh.frames_played.load(Relaxed) == 0 { 2 } else { 8 };
         if sh.buf.lock().unwrap().len() > samples_per_second * ahead {
-            thread::sleep(Duration::from_millis(20));
+            // woken 10 times a second rather than 50 once there's plenty, for the battery
+            thread::sleep(Duration::from_millis(if ahead == 8 { 100 } else { 20 }));
             continue;
         }
         let n = match out.read(&mut bytes) {

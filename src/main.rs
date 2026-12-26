@@ -219,7 +219,8 @@ enum Msg {
     AlbumTracks(String, Result<Vec<Track>, String>),
     /// The most loved stations were saved for the first time
     RadioLoved,
-    ArtistPhotos(Vec<(String, sources::ArtistPhoto)>),
+    /// Photos by `artist_key`, and the names there was no time for yet.
+    ArtistPhotos(Vec<(String, sources::ArtistPhoto)>, Vec<String>),
     ArtistIdeas(Vec<(sources::ArtistInfo, String)>),
     /// The picture chosen for your profile, saved; None when the dialog was cancelled
     /// The picture chosen for the profile, as it is kept in the library; `None` when the dialog was closed.
@@ -2108,8 +2109,9 @@ impl App {
                         None => {}
                     }
                 }
-                Msg::ArtistPhotos(found) => {
+                Msg::ArtistPhotos(found, later) => {
                     self.busy.remove("photos");
+                    later.iter().for_each(|n| _ = self.photos_asked.remove(&library::artist_key(n)));
                     self.artist_photos.extend(found);
                     library::changed();
                     if self.view == View::Artists {
@@ -2443,7 +2445,7 @@ impl App {
             Some(a) if palette == Palette::Artwork => (a.grid, a.accent),
             _ => viz::palette(palette),
         };
-        self.aura.update(&grid, accent, dt);
+        let fading = self.aura.update(&grid, accent, dt);
         self.tray_tick();
         self.poll_radio_now();
         self.mpris_tick();
@@ -2451,10 +2453,17 @@ impl App {
         if self.tube.side == tube::Side::YouTube && self.view != View::Settings {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if playing || self.buffering {
-            ctx.request_repaint();
+            lively(ctx);
         } else {
-            let ms = if self.lib.settings.motion { 66 } else { 500 };
-            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+            // the background drifts less than a shade in a quarter of a second
+            let drifts = self.lib.settings.motion && self.lib.settings.background != Background::Solid && ctx.input(|i| i.focused);
+            ctx.request_repaint_after(Duration::from_millis(if fading {
+                33
+            } else if drifts {
+                250
+            } else {
+                500
+            }));
         }
     }
 
@@ -2662,8 +2671,11 @@ impl App {
             }
             let fresh = self.fresh.clone().map(|(name, at)| (name, ui.input(|i| i.time) - at)).filter(|(_, age)| *age < 3.0);
             let mut dropped: Option<(String, Vec<Track>)> = None;
+            // the rows in sight and the next few: with many playlists, reading them all each frame shows
+            let sight = ui.clip_rect().y_range().expand(224.0);
             for name in self.lib.playlist_names() {
-                let covers = self.lib.playlist_covers(&name);
+                let near = sight.contains(ui.cursor().top());
+                let covers = if near { self.lib.playlist_covers(&name) } else { vec![] };
                 let n = self.lib.playlists[&name].len();
                 let v = View::Playlist(name.clone());
                 let pinned = self.lib.pinned.contains(&name);
@@ -2678,7 +2690,8 @@ impl App {
                     ui.ctx().request_repaint();
                 }
                 // the playing marker follows the song into the sidebar
-                if let Some(cur) = &self.current
+                if near
+                    && let Some(cur) = &self.current
                     && self.lib.playlists[&name].iter().any(|t| t.source == cur.source)
                 {
                     let x = resp.rect.right() - if pinned { 44.0 } else { 20.0 };
@@ -3204,7 +3217,7 @@ impl App {
                 let edge = pos2(track.right() - 30.0, track.center().y);
                 viz::wave(&p.with_clip_rect(r.expand2(vec2(0.0, 8.0))), edge, ui.input(|i| i.time) as f32, self.level, self.playing(), TEXT);
                 if self.playing() {
-                    ui.ctx().request_repaint();
+                    lively(ui.ctx());
                 }
             });
         } else {
@@ -3226,7 +3239,7 @@ impl App {
                         TEXT,
                     );
                     if self.playing() {
-                        ui.ctx().request_repaint();
+                        lively(ui.ctx());
                     }
                 }
                 if let Some(d) = dur {
@@ -3705,9 +3718,12 @@ impl App {
     /// Under a playlist short enough to leave room: songs like the ones in it, from YouTube Music's radio for one
     /// of them, each with a button to add it.
     fn suggestions(&mut self, ui: &mut Ui, name: &str) {
+        if ui.available_height() < 200.0 {
+            return;
+        }
         let Some(songs) = self.lib.playlists.get(name) else { return };
         let seeds: Vec<String> = songs.iter().filter_map(|t| if let Source::YouTube(id) = &t.source { Some(id.clone()) } else { None }).collect();
-        if seeds.is_empty() || ui.available_height() < 200.0 {
+        if seeds.is_empty() {
             return;
         }
         let have: HashSet<String> = songs.iter().map(Track::key).collect();
@@ -4780,6 +4796,11 @@ fn track_source<'a>(
     }
 }
 
+/// The next frame of what moves with the music: as soon as the screen takes one, or about 30 a second while another window is in use.
+fn lively(ctx: &egui::Context) {
+    if ctx.input(|i| i.focused) { ctx.request_repaint() } else { ctx.request_repaint_after(Duration::from_millis(50)) }
+}
+
 /// Where a song is played from; None for a station without a web address.
 fn song_input(lib: &Library, warm: &mut HashMap<String, (sources::Address, Instant)>, t: &Track) -> Option<audio::Input> {
     Some(match &t.source {
@@ -5418,6 +5439,11 @@ fn lib_item(
     accent: Color32,
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+    if !covers.is_empty() && !ui.is_rect_visible(r) {
+        // its pictures get ready before you scroll to it
+        covers.iter().take(4).for_each(|t| cache.soon(t));
+        return resp;
+    }
     let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.2);
     let p = ui.painter();
@@ -6265,7 +6291,7 @@ impl App {
             p.rect_filled(Rect::from_min_max(pos2(x, base + 4.0), pos2(x + bw, base + 4.0 + bh * 0.3)), 3, accent.gamma_multiply(0.16));
         }
         if playing {
-            ui.ctx().request_repaint();
+            lively(ui.ctx());
         }
     }
 

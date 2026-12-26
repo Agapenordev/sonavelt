@@ -94,14 +94,18 @@ private fun deezer(url: String): JSONObject? {
     return null
 }
 
+/** So many artists are looked up at a time. */
+private const val PHOTOS = 30
+
 /** Photos for these artists, by `artistKey`; null for a name that isn't a known artist (a channel, an
- *  uploader). Kept in the cache folder; a failed lookup is tried again next time. */
-fun artistPhotos(cache: File, names: List<String>): Map<String, ArtistInfo?> {
+ *  uploader). Kept in the cache folder; a failed lookup is tried again next time. The names left for the next time come too. */
+fun artistPhotos(cache: File, names: List<String>): Pair<Map<String, ArtistInfo?>, List<String>> {
     fun read(name: String) = runCatching { Library.json.decodeFromString<Map<String, ArtistInfo?>>(File(cache, name).readText()) }.getOrNull()
     val file = File(cache, "artists-v3.json")
     // v2 also kept artists as unknown when Deezer had only been asked too often: those are asked for again
     val saved = (read(file.name) ?: read("artists-v2.json").orEmpty().filterValues { it != null }).toMutableMap()
-    val missing = names.filter { artistKey(it) !in saved }.distinctBy(::artistKey)
+    val unknown = names.filter { artistKey(it) !in saved }.distinctBy(::artistKey)
+    val missing = unknown.take(PHOTOS)
     val found = runBlocking(Dispatchers.IO) {
         missing.chunked(6).flatMap { batch ->
             batch.map { name -> async { runCatching { artistKey(name) to findArtist(name) }.getOrNull() } }.awaitAll()
@@ -111,7 +115,7 @@ fun artistPhotos(cache: File, names: List<String>): Map<String, ArtistInfo?> {
         saved += found
         runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(saved)) }
     }
-    return names.map(::artistKey).filter { it in saved }.associateWith { saved[it] }
+    return names.map(::artistKey).filter { it in saved }.associateWith { saved[it] } to unknown.drop(PHOTOS)
 }
 
 /** Null for a name Deezer doesn't know; throws when it didn't answer. */
@@ -188,7 +192,7 @@ fun albumsFor(cache: File, artists: List<String>): List<AlbumPick> {
     val file = File(cache, "albums-v4.json")
     val kept = runCatching { Library.json.decodeFromString<Map<String, SavedAlbums>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
     val now = System.currentTimeMillis()
-    val known = artistPhotos(cache, artists.filter { a -> kept[artistKey(a)].let { it == null || now - it.at >= DAY_MS } })
+    val known = artistPhotos(cache, artists.filter { a -> kept[artistKey(a)].let { it == null || now - it.at >= DAY_MS } }).first
     val found = runBlocking(Dispatchers.IO) {
         known.mapNotNull { (key, a) -> a?.let { async { deezer("https://api.deezer.com/artist/${a.id}/albums?limit=100")?.takeIf { it.has("data") }?.let { key to SavedAlbums(now, releasesFrom(it, a.name, 10)) } } } }.awaitAll().filterNotNull()
     }

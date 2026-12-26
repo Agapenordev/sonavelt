@@ -394,7 +394,7 @@ impl App {
 
     /// Look up artists like yours, once the photos say which of the names you play are artists.
     pub(crate) fn find_artist_ideas(&mut self) {
-        if !self.artist_ideas.is_empty() || self.busy.contains("ideas") || self.busy.contains("photos") {
+        if !self.artist_ideas.is_empty() || self.busy.contains("ideas") {
             return;
         }
         let yours: Vec<(u64, String)> = self.top_artists(40).iter().filter_map(|n| self.artist_photo_info(n)).map(|a| (a.id, a.name)).collect();
@@ -412,7 +412,10 @@ impl App {
         let missing = names.into_iter().filter(|n| !self.artist_photos.contains_key(&library::artist_key(n)));
         let missing: Vec<String> = missing.filter(|n| self.photos_asked.insert(library::artist_key(n))).collect();
         if !missing.is_empty() {
-            self.spawn("photos", move || Msg::ArtistPhotos(sources::artist_photos(missing)));
+            self.spawn("photos", move || {
+                let (found, later) = sources::artist_photos(missing);
+                Msg::ArtistPhotos(found, later)
+            });
         }
     }
 
@@ -490,7 +493,11 @@ impl App {
                 names.push(main_name(b).to_owned());
             }
         }
+        let mut times: HashMap<String, usize> = HashMap::new();
+        names.iter().for_each(|n| *times.entry(library::artist_key(n)).or_default() += 1);
         names.retain(|n| !n.trim().is_empty() && seen.insert(library::artist_key(n)));
+        // in the page's order, so it fills in from the top
+        names.sort_by_key(|n| std::cmp::Reverse(times[&library::artist_key(n)]));
         names
     }
 

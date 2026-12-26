@@ -52,7 +52,7 @@ private fun LazyListScope.artists(app: AppState, width: Dp) {
     val known = app.knownSingers()
     // only names Deezer knows as artists: channels and uploaders aren't
     val yours = group(songs) { t -> singer(t, known).takeIf { it.isNotBlank() }?.let { artistKey(it) to it } }.mapNotNull { (name, tracks) ->
-        app.artistPhoto(name)?.let { a -> Group(a.name, count(tracks.size, "song"), tracks, a.photoTrack()) }
+        app.artistPhoto(name)?.let { a -> Group(a.name, "", tracks, a.photoTrack()) }
     }
     val ideas = app.artistIdeas.map { (a, because) -> Group(a.name, "Like $because", emptyList(), a.photoTrack()) }
     item { SectionTitle("Your artists", "The artists you play most") }
@@ -123,7 +123,7 @@ private fun GroupCard(app: AppState, g: Group, round: Boolean, modifier: Modifie
         }
         Spacer(Modifier.height(10.dp))
         T(g.name, 15, TEXT, SemiBold)
-        T(g.meta, 13, TEXT2)
+        if (g.meta.isNotEmpty()) T(g.meta, 13, TEXT2)
     }
 }
 
@@ -136,14 +136,15 @@ fun SectionTitle(title: String, sub: String? = null) = Column(Modifier.padding(t
 @Composable
 fun ArtistPage(app: AppState, name: String) {
     val key = artistKey(name)
+    val yours = app.yourSongs()
     val known = app.knownSingers()
-    val seen = HashSet<String>()
-    val owned = (app.local + app.lib.favorites + app.lib.recent + app.lib.playlists.values.flatten()).filter { !it.isRadio && artistKey(singer(it, known)) == key && seen.add(it.key) }
+    // looked through again only when your library changes, not each time the page is drawn
+    val owned = remember(yours, key) { yours.filter { artistKey(singer(it, known)) == key } }
     val online = app.artistTracks[key].orEmpty()
-    val all = owned + online.filter { seen.add(it.key) }
+    val all = remember(owned, online) { (owned + online).distinctBy { it.key } }
     val photo = app.artistPhoto(name)
     val finding = "artist" in app.busy && online.isEmpty()
-    val meta = if (finding) "${owned.size} in your library · Finding more" else count(all.size, "song")
+    val meta = if (finding) "Finding more" else count(all.size, "song")
     Page {
         item {
             CoverHeader(app, listOfNotNull(photo?.photoTrack()) + all.take(if (photo == null) 4 else 0), "Artist", photo?.name ?: name, meta, round = photo != null)
