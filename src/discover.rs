@@ -176,6 +176,13 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
     out
 }
 
+/// A choice of order at the right of the heading that starts at `top`.
+fn beside_heading(ui: &mut Ui, top: f32, by: &mut bool, options: &[(bool, &str)]) {
+    let line = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right() - 12.0, top + 40.0));
+    let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
+    segmented(&mut ui.new_child(right), by, options);
+}
+
 /// The one that starts with this song: two can have the same name.
 pub(crate) fn own_album<'a>(albums: &'a [Group], first: &str) -> Option<&'a Group> {
     albums.iter().find(|a| a.tracks.first().is_some_and(|t| t.key() == first))
@@ -352,7 +359,11 @@ impl App {
         let words = self.filter.trim().to_lowercase();
         self.search_artists(ui, &words);
         let fits = |g: &Group| words.is_empty() || g.name.to_lowercase().contains(&words);
-        let yours: Vec<&Group> = yours.artists.iter().filter(|g| fits(g)).collect();
+        let mut yours: Vec<&Group> = yours.artists.iter().filter(|g| fits(g)).collect();
+        let mut by_name = self.lib.settings.artists_by_name;
+        if by_name {
+            yours.sort_by_cached_key(|g| g.name.to_lowercase());
+        }
         let idea = |a: &sources::ArtistInfo, meta: String| Group { name: a.name.clone(), meta, year: None, tracks: vec![], pic: Some(photo_track(a)) };
         let ideas: Vec<Group> = self.artist_ideas.iter().map(|(a, because)| idea(a, format!("Like {because}"))).filter(fits).collect();
         if !words.is_empty() {
@@ -366,7 +377,11 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 let mut open = None;
-                home::section(ui, "Your artists", "The artists you play most", rise(ui, since, 0));
+                let top = ui.cursor().top() + 28.0;
+                home::section(ui, "Your artists", "From the songs you keep and play", rise(ui, since, 0));
+                if yours.len() > 1 {
+                    beside_heading(ui, top, &mut by_name, &[(false, "Most songs"), (true, "A to Z")]);
+                }
                 if yours.is_empty() && self.busy.contains("photos") {
                     ghost_cards(ui, 1, true);
                 } else if yours.is_empty() {
@@ -387,6 +402,10 @@ impl App {
                 open
             })
             .inner;
+        if by_name != self.lib.settings.artists_by_name {
+            self.lib.settings.artists_by_name = by_name;
+            self.lib.save();
+        }
         if let Some(name) = open {
             self.set_view(View::Artist(name));
         }
@@ -572,9 +591,7 @@ impl App {
                         rise(ui, since, 0),
                     );
                     if own.len() > 1 {
-                        let line = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right() - 12.0, top + 40.0));
-                        let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
-                        segmented(&mut ui.new_child(right), &mut by_artist, &[(false, "By name"), (true, "By artist")]);
+                        beside_heading(ui, top, &mut by_artist, &[(false, "By name"), (true, "By artist")]);
                     }
                     let picked = self.group_grid(ui, &own.iter().collect::<Vec<_>>(), false, "");
                     open = picked.and_then(|i| own[i].tracks.first()).map(|t| View::OwnAlbum(t.key()));
