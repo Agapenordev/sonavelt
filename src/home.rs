@@ -237,8 +237,8 @@ impl App {
                 let glow = egui::Shadow { offset: [0, 14], blur: 60, spread: 0, color: accent.gamma_multiply(0.3 * front) };
                 p.add(glow.as_shape(*r, 14));
             }
-            match self.art.get(t) {
-                _ if d < 0.02 => art_img(&p, &mut self.art, t, *r, 14),
+            match self.art.sharp(t, s * ui.ctx().pixels_per_point()) {
+                Some(art) if d < 0.02 => draw_art(&p, art, *r, 14),
                 Some(art) => {
                     let uv = art::cover_uv(art.aspect, Rect::from_center_size(r.center(), Vec2::splat(r.height())));
                     let mut mesh = Mesh::with_texture(art.tex.id());
@@ -258,7 +258,7 @@ impl App {
                     }
                     p.add(mesh);
                 }
-                None => art_img(&p, &mut self.art, t, *r, 10),
+                None => art_img(&p, &mut self.art, t, *r, if d < 0.02 { 14 } else { 10 }),
             }
             if cur_idx == Some(*i) {
                 let (y, k) = (r.center().y, (3.6 - d).clamp(0.0, 1.0));

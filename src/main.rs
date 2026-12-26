@@ -2466,6 +2466,10 @@ impl App {
         let target = ((20.0 * rms.max(1e-5).log10() + 36.0) / 30.0).clamp(0.0, 1.0);
         self.level += (target - self.level) * (1.0 - (-dt / 0.08).exp());
 
+        // sharp covers of this song and the next, ready before Now playing is opened
+        for t in [self.song().cloned(), self.after(true).and_then(|i| self.queue.get(i).cloned())].into_iter().flatten() {
+            self.art.get_hi(&t);
+        }
         let cur = self.face();
         let palette = self.lib.settings.palette;
         let (grid, accent) = match cur.as_ref().and_then(|t| self.art.get(t)) {
@@ -4966,7 +4970,9 @@ fn collage_art(p: &egui::Painter, cache: &mut ArtCache, tracks: &[Track], r: Rec
 }
 
 fn art_img(p: &egui::Painter, cache: &mut ArtCache, t: &Track, r: Rect, radius: u8) {
-    if let Some(a) = cache.get(t) {
+    // most covers are sharp at this size as they are; logos come in any
+    let a = if t.is_radio() { cache.sharp(t, r.height() * p.ctx().pixels_per_point()) } else { cache.get(t) };
+    if let Some(a) = a {
         draw_art(p, a, r, radius);
     } else if !cache.failed(t) {
         // still loading: a drawn letter cover here would be swapped for the real one a moment later

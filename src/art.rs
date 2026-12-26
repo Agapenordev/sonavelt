@@ -41,6 +41,10 @@ type Done = (String, Option<(image::RgbaImage, image::RgbaImage, [Color32; 16], 
 const THUMB: u32 = 480;
 /// The largest cover YouTube keeps of a video.
 const HI: u32 = 1280;
+/// The largest a station's logo is kept.
+const LOGO: u32 = 640;
+/// A logo whose shorter side has this many pixels is sharp on a card; for a smaller one a larger copy is looked for.
+const SHARP: u32 = 300;
 /// A channel's round face, drawn small; its page asks for the sharp one.
 const FACE: u32 = 128;
 /// Bytes of textures kept, about 120 video stills. What's on screen stays, however much that is.
@@ -141,11 +145,29 @@ impl ArtCache {
 
     /// Sharp artwork for big displays; the thumbnail stands in until it arrives.
     pub fn get_hi(&mut self, t: &Track) -> Option<&Art> {
-        if matches!(self.map.get(&format!("{}#hi", t.key())), Some(Slot::Ready(..))) {
-            return self.get_sized(t, format!("{}#hi", t.key()), HI);
+        // a station's larger logo has to look like the one that was found, so that one comes first
+        if t.is_radio() && self.short_side(t).is_none_or(|px| px >= SHARP as usize) {
+            return self.get(t);
         }
-        self.get_sized(t, format!("{}#hi", t.key()), HI);
+        let (key, size) = (format!("{}#hi", t.key()), if t.is_radio() { LOGO } else { HI });
+        if matches!(self.map.get(&key), Some(Slot::Ready(..))) {
+            return self.get_sized(t, key, size);
+        }
+        self.get_sized(t, key, size);
         self.get(t)
+    }
+
+    /// Artwork sharp enough to be `px` high: the thumbnail when it is, which most are.
+    pub fn sharp(&mut self, t: &Track, px: f32) -> Option<&Art> {
+        if self.short_side(t).is_some_and(|have| (have as f32) < px) { self.get_hi(t) } else { self.get(t) }
+    }
+
+    /// Pixels on the thumbnail's shorter side, once it has loaded.
+    fn short_side(&self, t: &Track) -> Option<usize> {
+        match self.map.get(&t.key()) {
+            Some(Slot::Ready(a, _)) => Some(a.tex.size()[0].min(a.tex.size()[1])),
+            _ => None,
+        }
     }
 
     /// Whether covers your files don't have are looked up; turned on, the ones that couldn't be had are asked for again.
@@ -205,13 +227,18 @@ impl ArtCache {
             let slot = match done {
                 Some((img, tiny, grid, clear)) => {
                     let size = [img.width() as usize, img.height() as usize];
-                    let tex = ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, &img), egui::TextureOptions::LINEAR);
+                    // a sharp one takes the place of its thumbnail, already on screen: it doesn't fade in again
+                    let small = key.strip_suffix("#hi");
+                    let since = small.and_then(|k| self.map.get(k)).map_or(now, |s| if let Slot::Ready(a, _) = s { a.since } else { now });
+                    // drawn at a third of its size it would shimmer without the steps in between
+                    let options = egui::TextureOptions { mipmap_mode: small.map(|_| egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+                    let tex = ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, &img), options);
                     let blur = ctx.load_texture(
                         format!("{key}#blur"),
                         egui::ColorImage::from_rgba_unmultiplied([BLUR as usize; 2], &tiny),
                         egui::TextureOptions::LINEAR,
                     );
-                    Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, since: now, accent: accent_of(&grid), grid }, self.frame)
+                    Slot::Ready(Art { tex, clear, blur, aspect: size[0] as f32 / size[1] as f32, since, accent: accent_of(&grid), grid }, self.frame)
                 }
                 None => Slot::Failed(Instant::now(), if let Some(Slot::Failed(_, times)) = self.map.get(&key) { times + 1 } else { 0 }),
             };
@@ -477,6 +504,8 @@ fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
 
 /// Disk cache first, then the network; the decoded, resized image is cached.
 fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
+    // kept under a new name since their larger copies are looked for
+    let key = if t.is_radio() { format!("{key}#2") } else { key.to_owned() };
     let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     let dir = art_dir();
     let file = dir.join(format!("{hash:016x}.png"));
@@ -569,6 +598,7 @@ fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
             let names: &[&str] = if size > THUMB { &["maxresdefault", "sddefault", "hqdefault"] } else { &["sddefault", "hqdefault"] };
             names.iter().find_map(|n| get(&format!("https://i.ytimg.com/vi/{id}/{n}.jpg"))).map(real)
         }
+        Source::Radio(_) if size > THUMB => larger_logo(t),
         Source::Radio(stream) => station_logo(t, stream),
         Source::Server(_) => get(&crate::subsonic::cover(t.art.as_deref()?, size)?).map(real),
         Source::Local(p) => {
@@ -777,6 +807,99 @@ fn station_logo(t: &Track, stream: &str) -> Option<(image::DynamicImage, bool)> 
     fetch_raw(&icon).filter(|(_, image)| *image).and_then(|(b, _)| found(decode(&b)?, &icon, true))
 }
 
+/// The logo already found for a station, in a larger copy if there is one: from its website, or from another directory.
+/// It has to look the same, as another station can have the same name.
+fn larger_logo(t: &Track) -> Option<(image::DynamicImage, bool)> {
+    let url = logo_url(t)?;
+    let short = |i: &image::DynamicImage| i.width().min(i.height());
+    let mut best = decode(&fetch_raw(&url)?.0)?;
+    let first = fit(&best.to_rgba8(), true)?;
+    let origin = url.split('/').take(3).collect::<Vec<_>>().join("/");
+    let site = || {
+        let Some((html, false)) = fetch_raw(&format!("{origin}/")) else { return vec![] };
+        let html = String::from_utf8_lossy(&html);
+        let app = app_manifest(&html, &origin).and_then(|m| fetch_raw(&m).map(|(json, _)| manifest_icons(&json, &m)));
+        app.unwrap_or_default().into_iter().chain(page_icons(&html, &origin)).collect()
+    };
+    let mut look = |urls: Vec<String>| {
+        for u in urls {
+            if let Some((bytes, true)) = fetch_raw(&u)
+                && let Some(img) = decode(&bytes).filter(|i| short(i) > short(&best))
+                && fit(&img.to_rgba8(), true).is_some_and(|i| alike(&first, &i))
+            {
+                best = img;
+            }
+            if short(&best) >= SHARP {
+                return true;
+            }
+        }
+        false
+    };
+    if !look(larger_copies(&url)) && !look(site()) {
+        look(listed_elsewhere(&t.title));
+    }
+    Some((best, true))
+}
+
+/// Where the same picture is larger, by its address: TuneIn has each logo in several sizes, and WordPress keeps the
+/// original beside its small copies ("logo-180x180.png").
+fn larger_copies(url: &str) -> Vec<String> {
+    let Some((name, ext)) = url.rsplit_once('.') else { return vec![] };
+    if url.contains("tunein.com/")
+        && let Some(name) = name.strip_suffix('q')
+    {
+        return vec![format!("{name}g.{ext}"), format!("{name}d.{ext}")];
+    }
+    let size = name.rsplit_once('-').filter(|(_, s)| s.split_once('x').is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()));
+    size.map(|(name, _)| format!("{name}.{ext}")).into_iter().collect()
+}
+
+/// Whether two logos are the same picture at different sizes.
+fn alike(a: &image::RgbaImage, b: &image::RgbaImage) -> bool {
+    let small = |i: &image::RgbaImage| {
+        // see-through parts count as the dark they are drawn on
+        let i = image::imageops::resize(i, 24, 24, image::imageops::FilterType::Triangle);
+        i.pixels().flat_map(|p| [0, 1, 2].map(|c| p[c] as i32 * p[3] as i32 / 255)).collect::<Vec<_>>()
+    };
+    let (a, b) = (small(a), small(b));
+    a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<i32>() / (a.len() as i32) < 18
+}
+
+/// Where a website describes itself as an app, often with its logo at 512 px.
+fn app_manifest(html: &str, origin: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let at = lower.find("rel=\"manifest\"").or_else(|| lower.find("rel=manifest"))?;
+    let start = lower[..at].rfind('<')?;
+    let tag = &html[start..start + lower[start..].find('>')?];
+    let rest = &tag[tag.to_ascii_lowercase().find("href=")? + 5..];
+    let href = rest.trim_start_matches(['"', '\'']).split(['"', '\'', ' ']).next()?;
+    Some(beside(href, &format!("{origin}/")))
+}
+
+/// The icons in an app's description, largest first.
+fn manifest_icons(json: &[u8], base: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    let icons = v["icons"].as_array().map_or(&[][..], |a| a);
+    let size = |i: &serde_json::Value| i["sizes"].as_str().and_then(|s| s.split(['x', 'X']).next()?.parse::<u32>().ok()).unwrap_or(0);
+    let mut icons: Vec<(u32, String)> = icons.iter().filter_map(|i| Some((size(i), beside(i["src"].as_str()?, base)))).collect();
+    icons.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    icons.into_iter().map(|(_, url)| url).filter(|u| !u.ends_with(".svg")).take(2).collect()
+}
+
+/// `href` as a full address, from the page or file at `base` that names it.
+fn beside(href: &str, base: &str) -> String {
+    let href = href.trim();
+    if href.starts_with("http") {
+        href.to_string()
+    } else if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if let Some(rest) = href.strip_prefix('/') {
+        format!("{}/{rest}", base.split('/').take(3).collect::<Vec<_>>().join("/"))
+    } else {
+        format!("{}/{}", base.rsplit_once('/').map_or(base, |(dir, _)| dir), href.trim_start_matches("./"))
+    }
+}
+
 /// Logos other directories list for a station of exactly this name: radio-browser's other entries
 /// for it, then TuneIn's (its large square version first).
 fn listed_elsewhere(name: &str) -> Vec<String> {
@@ -814,16 +937,8 @@ fn same_name(name: &str) -> String {
 fn page_icons(html: &str, base: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase(); // same byte offsets as `html`
     let origin = base.split('/').take(3).collect::<Vec<_>>().join("/");
-    let resolve = |href: &str| -> String {
-        let href = href.trim();
-        if href.starts_with("http") {
-            href.to_string()
-        } else if let Some(rest) = href.strip_prefix("//") {
-            format!("https://{rest}")
-        } else {
-            format!("{origin}/{}", href.trim_start_matches("./").trim_start_matches('/'))
-        }
-    };
+    let home = format!("{origin}/");
+    let resolve = |href: &str| beside(href, &home);
     let mut found: Vec<(u32, String)> = vec![];
     let mut at = 0;
     while let Some(i) = lower[at..].find('<').map(|i| at + i) {
@@ -1005,6 +1120,37 @@ mod tests {
             }
         }
         assert!(see_through(&trim_clear(ring)) > 0.12);
+    }
+
+    #[test]
+    fn a_larger_copy_is_found_by_its_address() {
+        let one = |u: &str| larger_copies(u).first().cloned().unwrap_or_default();
+        assert_eq!(one("http://cdn-radiotime-logos.tunein.com/s297919q.png"), "http://cdn-radiotime-logos.tunein.com/s297919g.png");
+        assert_eq!(one("http://cdn-profiles.tunein.com/s34682/images/logoq.jpg?t=157297"), "http://cdn-profiles.tunein.com/s34682/images/logog.jpg?t=157297");
+        assert_eq!(one("https://a.example/up/logo_300x300-180x180.jpg"), "https://a.example/up/logo_300x300.jpg");
+        assert_eq!(one("https://a.example/apple-touch-icon.png"), "");
+    }
+
+    #[test]
+    fn a_website_says_where_its_large_icon_is() {
+        let html = r#"<head><LINK rel="manifest" href="/static/app.webmanifest"><link rel=icon href=/x.png></head>"#;
+        let at = app_manifest(html, "https://a.example").unwrap();
+        assert_eq!(at, "https://a.example/static/app.webmanifest");
+        let json = br#"{"icons":[{"src":"icon-192.png","sizes":"192x192"},{"src":"/icon-512.png","sizes":"512x512"},{"src":"x.svg","sizes":"any"}]}"#;
+        assert_eq!(manifest_icons(json, &at), ["https://a.example/icon-512.png", "https://a.example/static/icon-192.png"]);
+        assert!(manifest_icons(b"<html>", &at).is_empty());
+    }
+
+    #[test]
+    fn only_the_same_logo_is_taken_in_a_larger_size() {
+        let logo = |size: u32, dot: [u8; 4]| {
+            image::RgbaImage::from_fn(size, size, |x, y| {
+                let (x, y) = (x as f32 / size as f32 - 0.5, y as f32 / size as f32 - 0.5);
+                image::Rgba(if x * x + y * y < 0.1 { dot } else { [230, 230, 230, 255] })
+            })
+        };
+        assert!(alike(&logo(145, [200, 0, 0, 255]), &logo(600, [200, 0, 0, 255])));
+        assert!(!alike(&logo(145, [200, 0, 0, 255]), &logo(600, [0, 0, 60, 255])));
     }
 
     /// A contact sheet of station logos as the app shows them, to check them one by one:
