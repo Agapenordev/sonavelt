@@ -18,6 +18,8 @@ const MAX_DOWNLOAD: u64 = 200 << 20;
 fn asset() -> &'static str {
     if cfg!(windows) {
         "sonavelt-x86_64-windows.exe"
+    } else if cfg!(target_os = "macos") {
+        "sonavelt-aarch64-macos.zip"
     } else if appimage().is_some() {
         "sonavelt-x86_64.AppImage"
     } else {
@@ -27,8 +29,14 @@ fn asset() -> &'static str {
 /// The key releases are signed with (Ed25519, base64), made by packaging/release-key.sh. With one here, an update without
 /// its signature isn't installed: whoever could replace a file of the release doesn't have the key.
 const RELEASE_KEY: Option<&str> = Some("ss1EfSy/4co4xNihNekJ0PuJuY58SK+HvGHseq4oYzc=");
-/// How a valid executable for this system starts.
-const MAGIC: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+/// How a valid build for this system starts: an executable, or on macOS the app in a zip.
+const MAGIC: &[u8] = if cfg!(windows) {
+    b"MZ"
+} else if cfg!(target_os = "macos") {
+    b"PK\x03\x04"
+} else {
+    b"\x7fELF"
+};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 
@@ -104,9 +112,48 @@ pub fn install(r: &Release, exe: &Path) -> Result<(), String> {
             return Err("The update isn't signed by Sonavelt, so it wasn't installed".into());
         }
     }
-    let tmp = exe.with_extension("new");
-    write_synced(&tmp, &bytes).map_err(|e| format!("Couldn't write the update: {e}"))?;
-    replace(&tmp, exe)
+    #[cfg(target_os = "macos")]
+    return swap_app(&bytes, exe);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tmp = exe.with_extension("new");
+        write_synced(&tmp, &bytes).map_err(|e| format!("Couldn't write the update: {e}"))?;
+        replace(&tmp, exe)
+    }
+}
+
+/// On macOS the app is a folder, swapped whole: its signature covers every file in it. Unpacked beside the old one, so
+/// the swap is two renames, and a failed one puts the old app back.
+#[cfg(target_os = "macos")]
+fn swap_app(zip: &[u8], exe: &Path) -> Result<(), String> {
+    // macOS runs a downloaded app that was never moved from a read-only copy
+    if exe.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return Err("Move Sonavelt to your Applications folder and open it from there to update".into());
+    }
+    let app = exe.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")).ok_or("This copy isn't an app, so it can't update itself")?;
+    let work = app.with_extension("update");
+    let _ = std::fs::remove_dir_all(&work);
+    let swapped = (|| {
+        let couldnt = |e: std::io::Error| format!("Couldn't replace the app (is its folder writable?): {e}");
+        std::fs::create_dir(&work).map_err(couldnt)?;
+        let file = work.join("update.zip");
+        write_synced(&file, zip).map_err(|e| format!("Couldn't write the update: {e}"))?;
+        let unpacked = std::process::Command::new("/usr/bin/ditto").args(["-xk".as_ref(), file.as_os_str(), work.as_os_str()]).status();
+        let (new, old) = (work.join("Sonavelt.app"), work.join("old.app"));
+        if !unpacked.is_ok_and(|s| s.success()) || !new.join("Contents/MacOS/sonavelt").is_file() {
+            return Err("The download wasn't a valid Sonavelt build".to_string());
+        }
+        std::fs::rename(app, &old).map_err(couldnt)?;
+        std::fs::rename(&new, app).map_err(|e| {
+            let _ = std::fs::rename(&old, app); // put the working copy back
+            couldnt(e)
+        })
+    })();
+    // the old app goes with it, unless it couldn't be put back
+    if app.exists() {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    swapped
 }
 
 /// Whether `sums` is signed with `key`, and says that `bytes` is the file `name` of this version: an older release, or
@@ -228,6 +275,36 @@ mod tests {
         assert!(!ok(&BASE64.encode([7; 32]), &sums, sig, "9.9.9", linux, b"linux build"), "another key");
         // the key in this build, once there is one, is one that can be used
         assert!(RELEASE_KEY.is_none_or(|k| BASE64.decode(k).is_ok_and(|k| k.len() == 32)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_is_swapped_whole_or_left_alone() {
+        let dir = std::env::temp_dir().join(format!("sonavelt-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let build = |at: &Path, says: &str| {
+            let exe = at.join("Sonavelt.app/Contents/MacOS/sonavelt");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, says).unwrap();
+            exe
+        };
+        // renamed by whoever installed it
+        let exe = build(&dir, "old");
+        std::fs::rename(dir.join("Sonavelt.app"), dir.join("My Music.app")).unwrap();
+        let exe = dir.join("My Music.app").join(exe.strip_prefix(dir.join("Sonavelt.app")).unwrap());
+        build(&dir.join("new"), "new");
+        let zip = dir.join("new.zip");
+        assert!(std::process::Command::new("ditto").args(["-ck", "--keepParent"]).arg(dir.join("new/Sonavelt.app")).arg(&zip).status().unwrap().success());
+
+        assert!(swap_app(b"not a zip", &exe).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        swap_app(&std::fs::read(&zip).unwrap(), &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        assert!(!dir.join("My Music.update").exists());
+        assert!(
+            swap_app(b"", Path::new("/private/var/folders/x/AppTranslocation/y/d/Sonavelt.app/Contents/MacOS/sonavelt")).unwrap_err().contains("Applications")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

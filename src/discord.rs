@@ -148,7 +148,7 @@ fn connect(app: &str) -> Option<Box<dyn Pipe>> {
 
 #[cfg(unix)]
 fn open(i: u32) -> Option<Box<dyn Pipe>> {
-    let run = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()));
+    let run = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").or_else(|_| std::env::var("TMPDIR")).unwrap_or_else(|_| "/tmp".into()));
     // any client: Discord, Vesktop, arRPC... Flatpak and Snap ones put the socket in their own folder
     let sub = |dir: std::path::PathBuf, tail: &str| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path().join(tail)).collect()

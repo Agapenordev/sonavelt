@@ -34,6 +34,9 @@ fn search_dirs() -> Vec<PathBuf> {
         dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
         dirs.push(dirs::home_dir().unwrap_or_default().join("scoop").join("shims"));
     }
+    // an app opened from the Dock gets a bare PATH, without the folders of Homebrew and MacPorts
+    #[cfg(target_os = "macos")]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
     dirs
@@ -60,10 +63,23 @@ enum Pack {
     TarXz(&'static str),
 }
 
-/// Download address, checksum list and packaging, per tool and platform.
+/// Download address, checksum list and packaging, per tool and platform. A list that is only an ending stands beside
+/// the file the address leads to.
 fn source(name: &str) -> Option<(&'static str, &'static str, Pack)> {
-    let windows = cfg!(windows);
+    let (windows, mac) = (cfg!(windows), cfg!(target_os = "macos"));
     Some(match name {
+        "yt-dlp" if mac => (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            Pack::Bare,
+        ),
+        // ffmpeg.org links no build for Apple's own chips; these are static and signed
+        "ffmpeg" if mac => ("https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip", ".sha256", Pack::Zip("ffmpeg")),
+        "deno" if mac => (
+            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip",
+            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip.sha256sum",
+            Pack::Zip("deno"),
+        ),
         "yt-dlp" if windows => (
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
@@ -182,14 +198,21 @@ pub fn install(name: &str, progress: &AtomicU32) -> Result<(), String> {
     let (url, sums, pack) = source(name).ok_or(format!("No download of {name} for this computer"))?;
     let file = url.rsplit('/').next().unwrap_or(url);
     let get = |u: &str| crate::updater::download(u).call().map_err(|e| format!("Couldn't download {name}: {e}"));
-    let list = published(name, sums)?;
+    let (url, sums) = if sums.starts_with('.') {
+        let found = get(url)?.get_url().to_string();
+        let sums = format!("{found}{sums}");
+        (found, sums)
+    } else {
+        (url.to_string(), sums.to_string())
+    };
+    let list = published(name, &sums)?;
     let want = expected_hash(&list, file).ok_or(format!("No checksum published for {file}"))?;
 
     let dir = bin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let part = dir.join(format!("{file}.part"));
     let _part = Leftover(part.clone());
-    let resp = get(url)?;
+    let resp = get(&url)?;
     let total: u64 = resp.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
     let (mut body, mut out) = (resp.into_reader(), std::fs::File::create(&part).map_err(|e| e.to_string())?);
     let (mut hash, mut buf, mut done) = (Sha256::new(), vec![0u8; 1 << 16], 0u64);
@@ -579,6 +602,11 @@ mod tests {
             let out = std::process::Command::new(&path).arg(if name == "ffmpeg" { "-version" } else { "--version" }).output().unwrap();
             assert!(out.status.success(), "{name} doesn't run");
         }
+        let https = crate::sources::tool("ffmpeg")
+            .args(["-v", "error", "-t", "1", "-i", "https://ice1.somafm.com/groovesalad-128-mp3", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(https.status.success(), "ffmpeg can't open https: {}", String::from_utf8_lossy(&https.stderr));
     }
 
     // Downloads yt-dlp into Sonavelt's folder: only with a scratch one,
@@ -658,11 +686,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_program_that_hangs_or_fails_does_not_pass_the_probe() {
-        assert!(runs_within(Path::new("/bin/true"), &[], Duration::from_secs(5)));
-        assert!(!runs_within(Path::new("/bin/false"), &[], Duration::from_secs(5)));
+        assert!(runs_within(Path::new("true"), &[], Duration::from_secs(5)));
+        assert!(!runs_within(Path::new("false"), &[], Duration::from_secs(5)));
         assert!(!runs_within(Path::new("/no/such/program"), &[], Duration::from_secs(5)));
         let started = Instant::now();
-        assert!(!runs_within(Path::new("/bin/sleep"), &["30"], Duration::from_millis(200)));
+        assert!(!runs_within(Path::new("sleep"), &["30"], Duration::from_millis(200)));
         assert!(started.elapsed() < Duration::from_secs(10), "a hung program is killed at the limit");
     }
 }

@@ -97,7 +97,7 @@ fn main() -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Sonavelt")
                 .with_app_id("sonavelt")
-                .with_icon(std::sync::Arc::new(egui::IconData { rgba: logo::rgba(256), width: 256, height: 256 }))
+                .with_icon(std::sync::Arc::new(window_icon()))
                 .with_decorations(!edge::OWN)
                 .with_inner_size([1320.0, 860.0])
                 .with_min_inner_size([980.0, 640.0]),
@@ -123,14 +123,15 @@ fn main() -> eframe::Result {
             break;
         }
     }
-    if let Some(a) = app.as_mut() {
-        a.save_position();
-    }
-    library::flush();
-    if let Some(a) = app.as_mut() {
-        a.share_leaving();
+    if let Some(a) = app.as_mut().filter(|_| !cfg!(target_os = "macos")) {
+        a.leave();
     }
     Ok(())
+}
+
+/// macOS shows the app's own icon, square like its others, when given an empty one.
+fn window_icon() -> egui::IconData {
+    if cfg!(target_os = "macos") { egui::IconData::default() } else { egui::IconData { rgba: logo::rgba(256), width: 256, height: 256 } }
 }
 
 /// glibc keeps what a thread frees for that thread, and large blocks after a few of them: a dozen picture loaders and a
@@ -166,6 +167,11 @@ impl eframe::App for Window<'_> {
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         edge::resize(ctx, raw);
+    }
+    /// Quitting with Cmd-Q ends the program here, without going back to `main`.
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.0.leave();
     }
 }
 
@@ -1218,6 +1224,13 @@ impl App {
             self.qpos -= 1;
             self.start();
         }
+    }
+
+    /// The last things to do before the program ends.
+    fn leave(&mut self) {
+        self.save_position();
+        library::flush();
+        self.share_leaving();
     }
 
     /// On quit: remember how far into the last song you were, so the next launch picks up there.
@@ -7205,7 +7218,9 @@ impl App {
                                 let s = &mut self.lib.settings;
                                 let desc = if tray { "" } else { "No tray found, so closing quits" };
                                 group(ui, "Desktop", |ui| {
-                                    row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+                                    if !cfg!(target_os = "macos") {
+                                        row(ui, "Close to tray", desc, |ui| toggle(ui, &mut s.close_to_tray));
+                                    }
                                     row(ui, "Show on Discord", "", |ui| toggle(ui, &mut s.discord));
                                 });
                                 group(ui, "About", |ui| {

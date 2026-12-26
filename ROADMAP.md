@@ -129,7 +129,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Maybe someday
 
-- macOS builds.
+- macOS: media keys and a menu bar icon.
 - Last.fm scrobbling.
 - Podcasts.
 

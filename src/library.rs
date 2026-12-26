@@ -131,6 +131,10 @@ pub struct Binding {
     pub key: String,
 }
 
+/// What the keys for shortcuts are called.
+const CTRL: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+const ALT: &str = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+
 impl Binding {
     pub fn plain(key: &str) -> Self {
         Self { ctrl: false, alt: false, shift: false, key: key.to_owned() }
@@ -159,10 +163,10 @@ impl Binding {
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
-            parts.push("Ctrl");
+            parts.push(CTRL);
         }
         if self.alt {
-            parts.push("Alt");
+            parts.push(ALT);
         }
         if self.shift && self.key != "Questionmark" {
             parts.push("Shift");
@@ -1645,7 +1649,7 @@ mod tests {
     fn shortcuts_move_conflicts_and_default_missing_fields() {
         let mut s = Shortcuts::default();
         assert!(s.is_default());
-        assert_eq!(s.label(Action::Search), "Ctrl K");
+        assert_eq!(s.label(Action::Search), format!("{CTRL} K"));
         assert_eq!(s.label(Action::SeekBack), "←");
         assert_eq!(s.label(Action::Help), "?");
         assert!(!s.uses_plain_key("Slash"));
@@ -1660,7 +1664,7 @@ mod tests {
         assert_eq!(s.label(Action::Mute), "M");
 
         let partial: Shortcuts = serde_json::from_str(r#"{"mute":{"ctrl":true,"alt":false,"shift":true,"key":"M"}}"#).unwrap();
-        assert_eq!(partial.label(Action::Mute), "Ctrl Shift M");
+        assert_eq!(partial.label(Action::Mute), format!("{CTRL} Shift M"));
         assert_eq!(partial.label(Action::PlayPause), "Space");
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().shortcuts, Shortcuts::default());
 
@@ -1669,7 +1673,7 @@ mod tests {
         assert!(q.matches_mods(false, false, false));
         q.ctrl = true;
         assert!(!q.matches_mods(false, false, true));
-        assert_eq!(q.label(), "Ctrl ?");
+        assert_eq!(q.label(), format!("{CTRL} ?"));
     }
 
     #[test]

@@ -60,6 +60,10 @@ pub fn system_fonts() -> &'static [(String, Vec<u8>, u32)] {
         for name in ["malgun.ttf", "YuGothM.ttc", "msyh.ttc", "segoeui.ttf", "Nirmala.ttf", "Nirmala.ttc", "LeelawUI.ttf", "mmrtext.ttf", "ebrima.ttf"] {
             files.push(format!(r"C:\Windows\Fonts\{name}"));
         }
+        #[cfg(target_os = "macos")]
+        for name in ["AppleSDGothicNeo.ttc", "ヒラギノ角ゴシック W3.ttc", "PingFang.ttc", "Hiragino Sans GB.ttc"] {
+            files.push(format!("/System/Library/Fonts/{name}"));
+        }
         let mut seen = std::collections::HashSet::new();
         files.into_iter().filter(|f| seen.insert(f.clone())).filter_map(|f| Some((format!("system:{f}"), std::fs::read(&f).ok()?, 0))).collect()
     })

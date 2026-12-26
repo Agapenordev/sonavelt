@@ -67,7 +67,14 @@ impl Playing {
 
 /// What this device is called where the others name it.
 fn device_name() -> String {
-    let name = if cfg!(windows) { std::env::var("COMPUTERNAME").ok() } else { std::fs::read_to_string("/proc/sys/kernel/hostname").ok() };
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else if cfg!(target_os = "macos") {
+        let said = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output();
+        said.ok().and_then(|o| String::from_utf8(o.stdout).ok())
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+    };
     name.map(|n| n.trim().split('.').next().unwrap_or_default().to_string()).filter(|n| is_name(n)).unwrap_or_else(|| "your computer".into())
 }
 

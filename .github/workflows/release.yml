@@ -1,4 +1,4 @@
-# Bump `version` in Cargo.toml and push to main: this builds Sonavelt for Linux, Windows and Android and
+# Bump `version` in Cargo.toml and push to main: this builds Sonavelt for Linux, Windows, macOS and Android and
 # publishes the GitHub release vX.Y.Z, which installed copies then offer as an in-app update.
 # The release is created only after every platform has built, so it never goes out missing a file.
 # Run it by hand with "dry run" on to build and package without publishing; a dry run uses no secrets.
@@ -145,6 +145,40 @@ jobs:
             dist/sonavelt-x86_64-windows.exe
             dist/SHA256SUMS-windows
 
+  macos:
+    # builds the app for Macs with Apple's own chips; publish adds it to the release once every platform has built.
+    # On an Intel Mac: GitHub often has none of the others free
+    needs: release
+    if: needs.release.outputs.exists == 'false' || inputs.dry_run
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch at this commit
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test and build
+        run: |
+          cargo test
+          cargo build --release --target aarch64-apple-darwin
+
+      - name: Package
+        run: |
+          packaging/macos.sh
+          cd dist && shasum -a 256 sonavelt-aarch64-macos.zip > SHA256SUMS-macos
+
+      - name: Keep build as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-dist
+          path: |
+            dist/sonavelt-aarch64-macos.zip
+            dist/SHA256SUMS-macos
+
   android:
     # builds the Android APK; publish adds it to the release once every platform has built
     needs: release
@@ -236,9 +270,10 @@ jobs:
             SHA256SUMS-android
 
   publish:
-    # one release with every platform's files: a failed build leaves no partial release, and a re-run can finish it
-    needs: [release, windows, sign-android]
-    if: ${{ needs.release.outputs.exists == 'false' && !inputs.dry_run && github.ref == 'refs/heads/main' }}
+    # one release with every platform's files: a failed build leaves no partial release, and a re-run can finish it.
+    # Only macOS, still a beta, can be missing: GitHub's Macs are sometimes all taken, and that shouldn't hold up the others
+    needs: [release, windows, macos, sign-android]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.sign-android.result == 'success' && needs.release.outputs.exists == 'false' && !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -255,6 +290,11 @@ jobs:
           name: windows-dist
           path: release/windows
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.macos.result == 'success'
+        with:
+          name: macos-dist
+          path: release/macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: android-dist
           path: release/android
@@ -270,7 +310,8 @@ jobs:
           fi
           (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release-key.pem")
           packaging/sign-update.sh "${{ needs.release.outputs.version }}" "$RUNNER_TEMP/release-key.pem" "$public" release/signed \
-            release/linux/sonavelt-x86_64-linux release/linux/sonavelt-x86_64.AppImage release/windows/sonavelt-x86_64-windows.exe
+            release/linux/sonavelt-x86_64-linux release/linux/sonavelt-x86_64.AppImage release/windows/sonavelt-x86_64-windows.exe \
+            $(ls release/macos/*.zip 2>/dev/null)
           rm "$RUNNER_TEMP/release-key.pem"
         env:
           RELEASE_KEY: ${{ secrets.SONAVELT_RELEASE_KEY }}
@@ -287,6 +328,7 @@ jobs:
             release/linux/sonavelt-x86_64.AppImage release/linux/SHA256SUMS \
             release/windows/sonavelt-$v-x86_64-windows.zip release/windows/sonavelt-x86_64-windows.exe \
             release/windows/SHA256SUMS-windows \
+            $(ls release/macos/* 2>/dev/null) \
             release/android/sonavelt-android.apk release/android/SHA256SUMS-android "${signed[@]}"
         env:
           GH_TOKEN: ${{ github.token }}

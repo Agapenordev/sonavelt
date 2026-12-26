@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <strong>YouTube and your music in one free, open-source app for Windows, Linux and Android.</strong><br>
+  <strong>YouTube and your music in one free, open-source app for Windows, Linux and Android, with a beta for Mac.</strong><br>
   Watch videos without signing in. Play songs, internet radio and your own files. Keep it all in sync.<br>
   Native and fast, built in Rust. No account, ads or telemetry.
 </p>
@@ -27,6 +27,7 @@
 | [**Windows** · EXE](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-windows.exe) | On 64-bit Windows, save the file in a folder you own and run it. |
 | [**Linux** · x86_64](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64-linux) | Make the file executable, then run it. Requires glibc 2.35 or newer. |
 | [**Linux** · AppImage](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-x86_64.AppImage) | The same app as an AppImage, for AppImage managers. Make it executable, then run it. Requires glibc 2.35 or newer. |
+| [**macOS** · Beta](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-aarch64-macos.zip) | For Macs with an M1 or newer. See [the first launch](#macos-beta) below. |
 | [**Android** · APK](https://github.com/Agapenordev/sonavelt/releases/latest/download/sonavelt-android.apk) | On Android 9 or newer, open the APK and allow installs from your browser if prompted. |
 
 On desktop, Sonavelt offers to install **FFmpeg**, **yt-dlp** and **Deno** if they're missing.
@@ -151,6 +152,19 @@ unlisted playlist, or a channel (such as `@name`) for all its public playlists. 
 
 </details>
 
+<a id="macos-beta"></a>
+<details>
+<summary><strong>macOS beta</strong></summary>
+
+Open the zip, move Sonavelt to **Applications** and open it. The app isn't registered with Apple, which costs
+$99 a year, so macOS blocks it the first time: open **System Settings**, **Privacy & Security**, scroll down and
+choose **Open Anyway**. The button stays there for about an hour after you tried to open the app.
+
+There's no menu bar icon and no media keys yet, and closing the window quits. Shortcuts use <kbd>Cmd</kbd> instead
+of <kbd>Ctrl</kbd>. If something doesn't work, please [open an issue](https://github.com/Agapenordev/sonavelt/issues).
+
+</details>
+
 ## Privacy and independence
 
 **Sonavelt is an independent project.** It is not affiliated with, endorsed by, sponsored by
@@ -175,7 +189,7 @@ cd sonavelt
 cargo build --release
 ```
 
-Run `target/release/sonavelt` on Linux or `target\release\sonavelt.exe` on Windows.
+Run `target/release/sonavelt` on Linux or macOS, or `target\release\sonavelt.exe` on Windows.
 
 **Android** uses Kotlin, Jetpack Compose and Media3. See the [Android build guide](android/README.md)
 for SDK requirements, Gradle commands and signing.

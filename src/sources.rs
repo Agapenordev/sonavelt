@@ -20,6 +20,11 @@ const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", 
 pub fn tool(program: &str) -> Command {
     // wherever it's installed, even after Sonavelt started; yt-dlp finds deno and ffmpeg the same way
     let mut cmd = Command::new(crate::tools::find(program).unwrap_or_else(|| program.into()));
+    // the ffmpeg Sonavelt downloads there only looks for certificates where it was built, and refuses every https address
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SSL_CERT_FILE").is_none() {
+        cmd.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
     cmd.env("PATH", crate::tools::child_path());
     // the downloaded static ffmpeg has its own OpenSSL, which rejects distro configs it doesn't know (every https input fails)
     #[cfg(unix)]

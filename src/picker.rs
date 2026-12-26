@@ -1,4 +1,4 @@
-//! The desktop's own "open file" dialog: the XDG portal on Linux, the common dialog on Windows.
+//! The desktop's own "open file" dialog: the XDG portal on Linux, the common dialog on Windows, "choose file" on macOS.
 
 use std::path::PathBuf;
 
@@ -62,10 +62,19 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// macOS asks through its own script runner. The words go in as arguments, never as script.
+#[cfg(target_os = "macos")]
 mod imp {
-    pub fn file(_: &str, _: &str, _: &[&str]) -> Option<std::path::PathBuf> {
-        None
+    const ASK: &str = "on run {title, kinds}
+        set AppleScript's text item delimiters to {\",\"}
+        tell me to activate
+        POSIX path of (choose file with prompt title of type (text items of kinds))
+    end run";
+
+    pub fn file(title: &str, _: &str, extensions: &[&str]) -> Option<std::path::PathBuf> {
+        let out = std::process::Command::new("/usr/bin/osascript").args(["-e", ASK, title, &extensions.join(",")]).output().ok()?;
+        let path = String::from_utf8(out.stdout).ok()?;
+        out.status.success().then(|| path.trim_end_matches('\n').into())
     }
 }
 

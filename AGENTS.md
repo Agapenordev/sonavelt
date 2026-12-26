@@ -6,7 +6,7 @@ with more context.
 
 ## The project
 
-Sonavelt is a native app for YouTube and music on Linux and Windows, in Rust, with two sides that never mix. The music side
+Sonavelt is a native app for YouTube and music on Linux, Windows and macOS (a beta, for Apple's own chips), in Rust, with two sides that never mix. The music side
 plays songs from YouTube (through `yt-dlp`), internet radio (radio-browser.info) and local files, with synced lyrics (LRCLIB).
 The YouTube side is for watching videos, with pages, history and a player of its own. Both sync between devices, encrypted, without an account. The UI is immediate-mode
 [egui](https://github.com/emilk/egui) 0.36 on eframe with the OpenGL (`glow`) backend. Audio is
@@ -76,6 +76,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/tools.rs` | Finding ffmpeg, yt-dlp and deno (also when installed after launch), and downloading them, SHA-256 checked (yt-dlp's list by its signature too), on request; the downloaded yt-dlp is kept current once a day |
 | `src/updater.rs` | GitHub release check, download, validation and swap; release notes and this build's `CHANGELOG.md` lines for Notifications |
 | `packaging/appimage.sh` | Packs the release build into the AppImage; the Release workflow runs it |
+| `packaging/macos.sh` | Packs the release build into `Sonavelt.app`, on a Mac; the Release workflow runs it |
 | `build.rs` | Writes the Windows .exe icon from `logo.rs` and embeds it (winresource) |
 | `bucket/sonavelt.json` | The Scoop manifest (Windows installs). The Release workflow updates its version, URL and hash |
 | `winget/` | The first winget manifests, for the one-time submission to `microsoft/winget-pkgs`; later versions are submitted by the Release workflow's `winget` job |
@@ -116,6 +117,11 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 - Start ffmpeg and yt-dlp with `sources::tool()`, never `Command::new`: it keeps a console window
   from flashing up on Windows.
 - Paths come from `dirs`; never hard-code `~/.config` or `/`.
+
+**macOS**
+- A beta, built and tested only on GitHub's Macs. No tray or media keys, so closing the window quits. Cmd-Q ends the program without going back
+  to `main()`: what has to happen before it ends goes in `App::leave()`.
+- The app is a folder signed as a whole (`packaging/macos.sh`), without an Apple account, so an update swaps all of it (`updater::swap_app`).
 
 **Data and compatibility**
 - `Library` and `Settings` use `#[serde(default)]`. New fields need a default so existing
@@ -182,6 +188,7 @@ tests, builds on Ubuntu 22.04 (glibc 2.35, so the binary runs on older distros t
 - the version's `CHANGELOG.md` section as the release text, which installed copies show before updating
 - `sonavelt-X.Y.Z-x86_64-windows.zip`, `sonavelt-x86_64-windows.exe` and `SHA256SUMS-windows`, from the
   Windows job
+- `sonavelt-aarch64-macos.zip` and `SHA256SUMS-macos`, from the macOS job; a release goes out without them when GitHub has no Mac free
 - `sonavelt-android.apk` and `SHA256SUMS-android`: built by the Android job, which gets no secrets, and signed with the release
   keystore by `sign-android`, on a computer that never ran Gradle (a dry run signs with a throwaway key)
 - `SIGNED-SUMS` and its `.sig`, once `RELEASE_KEY` in `src/updater.rs` is set: the version and the hash of each file the in-app

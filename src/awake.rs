@@ -33,5 +33,11 @@ fn hold(until: &Receiver<()>) {
     let _ = until.recv();
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn hold(_: &Receiver<()>) {}
+/// macOS has a program for it, which also ends if Sonavelt does.
+#[cfg(target_os = "macos")]
+fn hold(until: &Receiver<()>) {
+    let Ok(mut held) = std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-w", &std::process::id().to_string()]).spawn() else { return };
+    let _ = until.recv();
+    let _ = held.kill();
+    let _ = held.wait();
+}
