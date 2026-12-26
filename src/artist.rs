@@ -47,7 +47,6 @@ pub(crate) struct Opened {
     since: f64,
     /// Whether its cover has yet to be brought into view on the shelf
     seek: bool,
-    asked: bool,
     /// Why it has no songs, once they were looked up
     problem: Option<String>,
 }
@@ -55,6 +54,10 @@ pub(crate) struct Opened {
 impl Opened {
     fn new(artist: &str, album: Option<&Shelved>, since: f64) -> Opened {
         Opened { artist: artist.to_owned(), album: album.map(|a| a.name.clone()), since, seek: true, ..Default::default() }
+    }
+
+    pub(crate) fn shows(&self, artist: &str, album: &str) -> bool {
+        self.artist == artist && self.album.as_deref() == Some(album)
     }
 
     /// The answer about an album's songs: whether there are none, or why it isn't known.
@@ -156,10 +159,41 @@ fn ghost_lines(ui: &Ui, n: usize, row_h: f32) {
 }
 
 impl App {
+    /// The pointer rests on an artist: their page is looked up before it's opened.
+    pub(crate) fn expect_artist(&mut self, name: &str) {
+        let key = library::artist_key(name);
+        if !self.offline && !sources::refused_lately() && !(self.artist_tracks.contains_key(&key) && self.artist_albums.contains_key(&key)) {
+            self.find_artist(name);
+        }
+    }
+
+    /// The songs of an album on an artist's page.
+    fn find_artist_album(&mut self, key: &str, pick: &sources::AlbumPick) {
+        if pick.tracks.is_empty() && self.finding.insert(format!("{key}/{}", pick.title)) {
+            let (key, pick) = (key.to_owned(), pick.clone());
+            self.spawn("artist album", move || Msg::ArtistAlbum(key, pick.title.clone(), sources::album_tracks(&pick)));
+        }
+    }
+
+    /// The first songs on an artist's page, once there are any.
+    pub(crate) fn warm_artist(&mut self, key: &str) {
+        let page = self.artist_songs(key);
+        let songs = if page.yours() { &page.albums[0].songs } else { &page.all };
+        self.warm_first(songs);
+    }
+
+    /// Gets the start of a list ready, which is what's played first.
+    pub(crate) fn warm_first(&mut self, songs: &[Track]) {
+        self.warm_up(songs.iter().take(2));
+        if let Some(t) = songs.first() {
+            self.prepare(t);
+        }
+    }
+
     /// Looks up an artist's songs and albums, unless they are known.
     pub(crate) fn find_artist(&mut self, name: &str) {
         let key = library::artist_key(name);
-        if self.artist_tracks.get(&key).is_none_or(Vec::is_empty) {
+        if self.artist_tracks.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(key.clone()) {
             self.artist_tracks.remove(&key);
             let (name, key, tx, ctx) = (name.to_owned(), key.clone(), self.tx.clone(), self.ctx.clone());
             self.spawn("artist", move || {
@@ -171,7 +205,7 @@ impl App {
                 Msg::ArtistTracks(key, all)
             });
         }
-        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) {
+        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(format!("{key}/")) {
             self.artist_albums.remove(&key);
             let name = name.to_owned();
             self.spawn("artist albums", move || Msg::ArtistAlbums(key, sources::artist_albums(&name)));
@@ -213,15 +247,9 @@ impl App {
             self.opened = Opened::new(&key, playing.or(page.albums.first().filter(|_| page.yours())), 0.0);
         }
         let open = page.albums.iter().position(|a| self.opened.artist == key && self.opened.album.as_ref() == Some(&a.name));
-        if let Some(pick) = open.and_then(|i| page.albums[i].online.as_ref()).filter(|a| a.tracks.is_empty())
-            && !std::mem::replace(&mut self.opened.asked, true)
-        {
-            let (key, pick) = (key.clone(), pick.clone());
-            self.spawn("artist album", move || Msg::ArtistAlbum(key, pick.title.clone(), sources::album_tracks(&pick)));
+        if let Some(pick) = open.and_then(|i| page.albums[i].online.as_ref()).filter(|_| self.opened.problem.is_none()) {
+            self.find_artist_album(&key, pick);
         }
-        let albums = (!page.albums.is_empty()).then(|| count(page.albums.len(), "album"));
-        let songs = (page.owned > 0).then(|| format!("{} in your library", count(page.owned, "song")));
-        let meta = albums.into_iter().chain(songs).collect::<Vec<_>>().join(" · ");
         let Some((slot, whole)) = self.backdrop.take() else { return };
         // the page scrolls as one, with the photo and the open album's color going to the edges behind it
         let above = ui.cursor().top() - whole.top();
@@ -232,7 +260,7 @@ impl App {
             let top = ui.cursor().top() - above;
             // how far the photo reaches into the page: a third of the window, so the whole face is in it
             let hero = (whole.height() * 0.36 - above).clamp(170.0, 320.0);
-            self.artist_hero(ui, &mut wash, Rect::from_x_y_ranges(whole.x_range(), top..=top + above + hero), &title, &meta, photo.as_ref());
+            self.artist_hero(ui, &mut wash, Rect::from_x_y_ranges(whole.x_range(), top..=top + above + hero), &title, photo.as_ref());
             if page.all.is_empty() && page.albums.is_empty() && !looking && !coming && self.opened.problem.is_none() {
                 return self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
             }
@@ -254,7 +282,7 @@ impl App {
     }
 
     /// The artist's name over their photo, which takes the page's color and fades into the page.
-    fn artist_hero(&mut self, ui: &mut Ui, wash: &mut Vec<egui::Shape>, band: Rect, title: &str, meta: &str, photo: Option<&Track>) {
+    fn artist_hero(&mut self, ui: &mut Ui, wash: &mut Vec<egui::Shape>, band: Rect, title: &str, photo: Option<&Track>) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), band.bottom() - ui.cursor().top() - 6.0), Sense::hover());
         let tint = lerp(Color32::BLACK, self.aura.accent, 0.66);
         let down = |y: f32| 1.0 - smooth((y - 0.45) / 0.55);
@@ -298,8 +326,7 @@ impl App {
         let room = (face - r.left()).clamp(240.0, r.width().max(240.0));
         let wide = |s: f32| p.layout_no_wrap(title.to_owned(), FontId::new(s, semibold()), TEXT).size().x;
         let big = [72.0, 60.0, 48.0, 40.0].into_iter().find(|&s| wide(s) <= room).unwrap_or(40.0);
-        text(p, pos2(r.left() - big * 0.04, r.bottom() - 58.0 - big * 1.15), title, big, TEXT, room, semibold());
-        text(p, pos2(r.left() + 1.0, r.bottom() - 56.0), meta, 15.0, white(205), room, FontFamily::Proportional);
+        text(p, pos2(r.left() - big * 0.04, r.bottom() - 32.0 - big * 1.15), title, big, TEXT, room, semibold());
     }
 
     /// All songs, then the albums, in one row that slides when they don't fit; returns the middle of the open one.
@@ -337,7 +364,7 @@ impl App {
                         ui.scroll_to_rect(tile.expand2(vec2(margin + 8.0, 0.0)), None);
                     }
                 }
-                let clicked = match album {
+                let (clicked, rests) = match album {
                     Some(a) => {
                         let meta = a.year.map_or_else(|| count(a.songs.len(), "song"), |y| y.to_string());
                         self.album_tile(ui, tile, &a.name, &meta, a.cover().as_slice(), here)
@@ -349,7 +376,12 @@ impl App {
                         self.album_tile(ui, tile, name, meta, &covers, here)
                     }
                 };
+                // the pointer rests on it, so it's likely opened next
+                if let Some(pick) = album.and_then(|a| a.online.as_ref()).filter(|_| rests && !sources::refused_lately()) {
+                    self.find_artist_album(&page.as_of.1, pick);
+                }
                 if clicked {
+                    self.warm_first(album.map_or(&page.all, |a| &a.songs));
                     self.opened = Opened::new(&page.as_of.1, album, ui.input(|i| i.time));
                 }
             }
@@ -370,10 +402,10 @@ impl App {
         shelf.inner
     }
 
-    /// A cover on the shelf; true when it is clicked.
-    fn album_tile(&mut self, ui: &mut Ui, r: Rect, name: &str, meta: &str, covers: &[Track], open: bool) -> bool {
+    /// A cover on the shelf: whether it is clicked, and whether the pointer rests on it.
+    fn album_tile(&mut self, ui: &mut Ui, r: Rect, name: &str, meta: &str, covers: &[Track], open: bool) -> (bool, bool) {
         if !ui.is_rect_visible(r) {
-            return false;
+            return (false, false);
         }
         let resp = ui.interact(r, ui.id().with(("tile", name)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, name));
@@ -387,7 +419,13 @@ impl App {
         if resp.has_focus() {
             p.rect_stroke(cover, 10, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
         }
-        resp.clicked()
+        // once each time it comes to rest
+        let rested = egui::Id::new("rested");
+        let rests = resp.hovered() && on >= 1.0 && ui.data(|d| d.get_temp::<egui::Id>(rested)) != Some(resp.id);
+        if rests {
+            ui.data_mut(|d| d.insert_temp(rested, resp.id));
+        }
+        (resp.clicked(), rests)
     }
 
     /// The color behind an open album, its cover's, or behind all songs, the photo's.
@@ -473,7 +511,7 @@ impl App {
                 return self.empty_state(&mut ui, empty::Ghost::Look, &why, &[]);
             }
             if empty::trouble(&mut ui, &why, self.aura.accent, self.lib.settings.motion) {
-                (self.opened.asked, self.opened.problem) = (false, None);
+                self.opened.problem = None;
                 if album.is_none() {
                     self.find_artist(&page.as_of.1);
                 }

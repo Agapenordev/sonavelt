@@ -470,6 +470,8 @@ struct App {
     /// Songs you played before the ones in your history, by key; none for one that is gone
     heard: HashMap<String, Option<Track>>,
     artist_search: discover::ArtistSearch,
+    /// What is being looked up for artists' pages: "artist", "artist/" for the albums, "artist/album"
+    finding: HashSet<String>,
     /// The artists whose photo was asked for since this page was opened
     photos_asked: HashSet<String>,
     /// Songs suggested under each playlist, how many sets have been asked for (each from another of its songs)
@@ -696,6 +698,7 @@ impl App {
             artist_albums: HashMap::new(),
             heard: HashMap::new(),
             artist_search: Default::default(),
+            finding: HashSet::new(),
             photos_asked: HashSet::new(),
             suggest: HashMap::new(),
             import_modal: None,
@@ -1432,6 +1435,7 @@ impl App {
             self.find_artist_photos(vec![name.clone()]);
             self.find_heard();
             self.find_artist(&name);
+            self.warm_artist(&library::artist_key(&name));
         }
         if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent | View::Album(_) | View::OwnAlbum(_)) {
             let list = track_source(&self.view, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
@@ -2142,20 +2146,29 @@ impl App {
                 Msg::ArtistTracks(key, r) => {
                     self.busy.remove("artist");
                     self.opened.found(&key, None, r.as_ref().map(|t| t.is_empty()));
-                    self.artist_tracks.insert(key, r.unwrap_or_default());
+                    self.finding.remove(&key);
+                    self.artist_tracks.insert(key.clone(), r.unwrap_or_default());
                     library::changed();
+                    if matches!(&self.view, View::Artist(name) if library::artist_key(name) == key) {
+                        self.warm_artist(&key);
+                    }
                 }
                 Msg::ArtistAlbums(key, r) => {
                     self.busy.remove("artist albums");
+                    self.finding.remove(&format!("{key}/"));
                     self.artist_albums.insert(key, r.unwrap_or_default());
                     library::changed();
                 }
                 Msg::ArtistAlbum(key, title, r) => {
                     self.busy.remove("artist album");
+                    self.finding.remove(&format!("{key}/{title}"));
                     self.opened.found(&key, Some(&title), r.as_ref().map(|t| t.is_empty()));
                     if let (Ok(tracks), Some(a)) = (r, self.artist_albums.get_mut(&key).and_then(|all| all.iter_mut().find(|a| a.title == title))) {
-                        a.tracks = tracks;
+                        a.tracks = tracks.clone();
                         library::changed();
+                        if self.opened.shows(&key, &title) {
+                            self.warm_first(&tracks);
+                        }
                     }
                 }
                 Msg::ArtistsFound(words, found) => {
@@ -3493,6 +3506,9 @@ impl App {
         let f = self.filter.to_lowercase();
         let idx: Vec<usize> =
             (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect();
+        if idx.is_empty() {
+            return self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
+        }
         let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
         let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
         if !grid && !self.selected.is_empty() {
@@ -4489,7 +4505,12 @@ impl App {
             View::Album(name) => self.album_page(ui, &name),
             View::OwnAlbum(first) => self.own_album_page(ui, &first),
             View::Recent => {
+                let top = ui.cursor().min;
                 self.cover_header(ui, (icon::CLOCK_COUNTER_CLOCKWISE, white(24)), &[], "History", "Recently played", "");
+                if !self.lib.recent.is_empty() {
+                    corner_box(ui, top, &mut self.filter, "Filter");
+                    ui.add_space(12.0);
+                }
                 self.list(ui, View::Recent);
             }
             View::Heard => self.heard_page(ui),
@@ -4516,12 +4537,15 @@ impl App {
                 let kind = if self.lib.pinned.contains(&name) { "Pinned playlist" } else { "Playlist" };
                 let head = self.cover_header(ui, (icon::PLAYLIST, white(24)), &covers, kind, &name, &meta);
                 self.playlist_menu(&head, &name);
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.play_buttons(ui, View::Playlist(name.clone()));
                     if icon_btn(ui, icon::PLUS, None, 36.0).on_hover_text("Add songs").clicked() {
                         self.picker = Some(name.clone());
                         self.pick_query.clear();
+                    }
+                    if count > 0 {
+                        filter_box(ui, &mut self.filter);
                     }
                 });
                 ui.add_space(20.0);
@@ -4535,6 +4559,7 @@ impl App {
                 ui.horizontal(|ui| {
                     self.play_buttons(ui, View::Mix(i));
                     self.keep_button(ui, &mix.title, &mix.tracks);
+                    filter_box(ui, &mut self.filter);
                 });
                 ui.add_space(20.0);
                 self.list(ui, View::Mix(i));
@@ -5672,6 +5697,12 @@ fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit
 
 fn filter_box(ui: &mut Ui, s: &mut String) {
     find_box(ui, s, "Filter");
+}
+
+/// A search beside a page's title, which began at `top`: lower than it, clear of the buttons in the corner.
+fn corner_box(ui: &mut Ui, top: egui::Pos2, s: &mut String, hint: &str) {
+    let line = Rect::from_min_max(top + vec2(0.0, 28.0), pos2(ui.max_rect().right() - 12.0, top.y + 70.0));
+    find_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(line)), s, hint);
 }
 
 fn find_box(ui: &mut Ui, s: &mut String, hint: &str) {

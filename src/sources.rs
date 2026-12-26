@@ -146,7 +146,8 @@ pub struct SpotifyList {
 
 pub fn spotify_list(url: &str) -> Result<SpotifyList, String> {
     let (kind, id) = spotify_link(url).ok_or("Not a Spotify playlist or album link")?;
-    let html = ureq::get(&format!("https://open.spotify.com/embed/{kind}/{id}"))
+    let html = WEB
+        .get(&format!("https://open.spotify.com/embed/{kind}/{id}"))
         .set("User-Agent", PLAYER_UA)
         .timeout(std::time::Duration::from_secs(10))
         .call()
@@ -272,7 +273,7 @@ pub fn albums_for(artists: &[String]) -> Vec<AlbumPick> {
 /// found" unless told apart: that is waited out.
 fn deezer(path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
     for wait in [2, 4, 0] {
-        let ask = query.iter().fold(ureq::get(&format!("https://api.deezer.com/{path}")), |r, (k, v)| r.query(k, v));
+        let ask = query.iter().fold(WEB.get(&format!("https://api.deezer.com/{path}")), |r, (k, v)| r.query(k, v));
         let answer = ask.timeout(std::time::Duration::from_secs(10)).call().map_err(|_| "Couldn't reach Deezer")?;
         let body: Value = answer.into_json().map_err(|_| "Deezer's answer couldn't be read")?;
         if body["data"].is_array() {
@@ -666,7 +667,8 @@ pub fn album_cover(artist: &str, album: &str) -> Result<Option<String>, ()> {
         return Ok(url.clone());
     }
     let quoted = |t: &str| t.replace('"', " ");
-    let body: Value = ureq::get("https://api.deezer.com/search/album")
+    let body: Value = WEB
+        .get("https://api.deezer.com/search/album")
         .query("q", &format!("artist:\"{}\" album:\"{}\"", quoted(artist), quoted(&without_edition(album))))
         .query("limit", "25")
         .timeout(std::time::Duration::from_secs(10))
@@ -712,7 +714,7 @@ pub fn related_artists(yours: Vec<(u64, String)>) -> Vec<(ArtistInfo, String)> {
                 s.spawn(move || {
                     let url = format!("https://api.deezer.com/artist/{id}/related");
                     let body: Option<Value> =
-                        ureq::get(&url).query("limit", "12").timeout(std::time::Duration::from_secs(10)).call().ok().and_then(|r| r.into_json().ok());
+                        WEB.get(&url).query("limit", "12").timeout(std::time::Duration::from_secs(10)).call().ok().and_then(|r| r.into_json().ok());
                     body.and_then(|b| b["data"].as_array().map(|d| d.iter().filter_map(artist_info).collect())).unwrap_or_default()
                 })
             })
@@ -854,6 +856,10 @@ impl Stream {
 pub const PLAYER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub static PLAYER: std::sync::LazyLock<ureq::Agent> =
     std::sync::LazyLock::new(|| ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout(std::time::Duration::from_secs(3)).resolver(resolve).build());
+
+/// For pictures, lyrics, stations and the catalogs. Kept, as a new agent would make a new connection for each request.
+pub static WEB: std::sync::LazyLock<ureq::Agent> =
+    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().max_idle_connections(48).max_idle_connections_per_host(12).build());
 
 /// For a video's bytes, which take as long as they take: only a silent server is given up on.
 pub static MEDIA: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
@@ -1141,15 +1147,21 @@ fn ask_player(id: &str) -> Option<Value> {
         .ok()?;
     let answer: Value = response.into_json().ok()?;
     if answer["playabilityStatus"]["status"] == "LOGIN_REQUIRED" {
-        *REFUSED.lock().ok()? = Some(std::time::Instant::now());
+        refused();
     }
     Some(answer)
 }
 
 static REFUSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
-/// YouTube just asked to confirm you're not a bot, which it does after many questions in a short time: nothing is looked
-/// up ahead for a while, so what you pick has the better chance.
+pub fn refused() {
+    if let Ok(mut at) = REFUSED.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// YouTube just refused, which it does after many questions in a short time: nothing is looked up ahead for a while,
+/// so what you pick has the better chance.
 pub fn refused_lately() -> bool {
     REFUSED.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed().as_secs() < 300))
 }
@@ -1286,7 +1298,8 @@ pub fn remove_download(id: &str) -> Result<(), String> {
 /// the first metadata block (a few KB), so it's cheap to call every so often.
 pub fn radio_now(url: &str) -> Option<String> {
     use std::io::Read;
-    let resp = ureq::get(url)
+    let resp = WEB
+        .get(url)
         .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1")
         .set("Icy-MetaData", "1")
         .timeout(std::time::Duration::from_secs(10))
@@ -1393,9 +1406,9 @@ pub fn radio_cached(query: &str, by_tag: bool) -> Option<Vec<Track>> {
 pub fn radio_search(query: &str, by_tag: bool) -> Result<Vec<Track>, String> {
     let base = "https://de1.api.radio-browser.info/json/stations";
     let req = if query.is_empty() {
-        ureq::get(&format!("{base}/topvote/80")).query("hidebroken", "true")
+        WEB.get(&format!("{base}/topvote/80")).query("hidebroken", "true")
     } else {
-        ureq::get(&format!("{base}/search"))
+        WEB.get(&format!("{base}/search"))
             .query(if by_tag { "tag" } else { "name" }, query)
             .query("order", "votes")
             .query("reverse", "true")
@@ -1482,7 +1495,8 @@ fn stream_alive(source: &Source) -> Option<bool> {
 /// A working stream for a station whose address stopped answering: radio-browser often lists
 /// the same station more than once, under its old and new addresses.
 pub fn station_moved(name: &str, dead: &str) -> Option<Track> {
-    let list: Vec<Value> = ureq::get("https://de1.api.radio-browser.info/json/stations/search")
+    let list: Vec<Value> = WEB
+        .get("https://de1.api.radio-browser.info/json/stations/search")
         .set("User-Agent", UA)
         .query("name", name)
         .query("name_exact", "true")
@@ -1515,7 +1529,7 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     }
     let (mut artist, mut title) = clean_title(t);
     let search = |query: &[(&str, &str)]| -> Result<Vec<Value>, String> {
-        let mut req = ureq::get("https://lrclib.net/api/search").set("User-Agent", UA);
+        let mut req = WEB.get("https://lrclib.net/api/search").set("User-Agent", UA);
         for (k, v) in query {
             req = req.query(k, v);
         }
@@ -1710,7 +1724,7 @@ pub fn offtopic(id: &str) -> Vec<(f64, f64)> {
     h.update(id.as_bytes());
     let url = format!("https://sponsor.ajay.app/api/skipSegments/{}", &h.hex()[..4]);
     // a 404 means no video with this prefix has any
-    let list = ureq::get(&url).set("User-Agent", UA).query("categories", r#"["music_offtopic"]"#).timeout(std::time::Duration::from_secs(5)).call();
+    let list = WEB.get(&url).set("User-Agent", UA).query("categories", r#"["music_offtopic"]"#).timeout(std::time::Duration::from_secs(5)).call();
     list.ok().and_then(|r| r.into_json::<Value>().ok()).map_or(vec![], |v| segments_of(&v, id))
 }
 
@@ -1974,7 +1988,7 @@ mod tests {
         let t = std::time::Instant::now();
         let photo = artist_photos(vec!["Lady Gaga".into()]);
         let gaga = photo[0].1.clone().unwrap();
-        let body: Value = ureq::get(&format!("https://api.deezer.com/artist/{}/albums", gaga.id)).query("limit", "100").call().unwrap().into_json().unwrap();
+        let body: Value = WEB.get(&format!("https://api.deezer.com/artist/{}/albums", gaga.id)).query("limit", "100").call().unwrap().into_json().unwrap();
         let albums = releases_from(&body, &gaga.name, 10);
         for a in &albums {
             println!("{} ({}, {}) {:?}", a.title, a.kind, a.year, a.cover);

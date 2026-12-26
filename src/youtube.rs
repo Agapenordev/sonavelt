@@ -271,7 +271,12 @@ fn ask_site(site: &str, client: &str, version: &str, endpoint: &str, mut body: V
         .post(&format!("https://{site}.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
         .timeout(std::time::Duration::from_secs(12))
         .send_json(body)
-        .map_err(|_| "Couldn't reach YouTube")?
+        .map_err(|e| {
+            if matches!(e, ureq::Error::Status(403 | 429, _)) {
+                sources::refused();
+            }
+            "Couldn't reach YouTube"
+        })?
         .into_json()
         .map_err(|_| "YouTube's answer couldn't be read".into())
 }
@@ -423,7 +428,7 @@ fn blend(own: Vec<Clip>, mut related: Vec<Vec<Clip>>, close: &HashMap<String, f6
 /// How many disliked a video, by the estimate of Return YouTube Dislike: YouTube itself no longer says.
 pub fn dislikes(id: &str) -> Option<String> {
     let url = format!("https://returnyoutubedislikeapi.com/votes?videoId={id}");
-    let answer: Value = ureq::get(&url).timeout(std::time::Duration::from_secs(10)).call().ok()?.into_json().ok()?;
+    let answer: Value = sources::WEB.get(&url).timeout(std::time::Duration::from_secs(10)).call().ok()?.into_json().ok()?;
     answer["dislikes"].as_u64().map(short)
 }
 

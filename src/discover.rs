@@ -336,7 +336,7 @@ impl App {
                 .into_iter()
                 .filter_map(|(key, _, tracks)| {
                     let (proper, pic) = self.artist_photo(&key)?;
-                    Some(Group { meta: count(tracks.len(), "song"), name: proper, year: None, tracks, pic: Some(pic) })
+                    Some(Group { meta: String::new(), name: proper, year: None, tracks, pic: Some(pic) })
                 })
                 .collect();
             self.yours = Rc::new(Yours { as_of: library::changes(), songs, by, artists });
@@ -348,8 +348,7 @@ impl App {
         let yours = self.yours();
         let top = ui.cursor().min;
         self.header(ui, "Artists", "");
-        let line = Rect::from_min_max(top, pos2(ui.max_rect().right() - 12.0, top.y + 42.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| find_box(ui, &mut self.filter, "Search artists"));
+        corner_box(ui, top, &mut self.filter, "Search artists");
         let words = self.filter.trim().to_lowercase();
         self.search_artists(ui, &words);
         let fits = |g: &Group| words.is_empty() || g.name.to_lowercase().contains(&words);
@@ -674,20 +673,24 @@ impl App {
         };
         {
             let gap = 20.0;
+            let under = if groups.iter().all(|g| g.meta.is_empty()) { 44.0 } else { 64.0 };
             let width = ui.available_width() - 12.0;
             let (cols, cw) = card_columns(width, 168.0, gap);
             let rows = groups.len().div_ceil(cols);
             let id = ui.next_auto_id();
-            let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (cw + 64.0 + gap)), Sense::hover());
+            let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (cw + under + gap)), Sense::hover());
             let accent = self.aura.accent;
             for (i, g) in groups.iter().enumerate() {
-                let min = area.min + vec2((i % cols) as f32 * (cw + gap), (i / cols) as f32 * (cw + 64.0 + gap));
-                let rect = Rect::from_min_size(min, vec2(cw, cw + 64.0));
+                let min = area.min + vec2((i % cols) as f32 * (cw + gap), (i / cols) as f32 * (cw + under + gap));
+                let rect = Rect::from_min_size(min, vec2(cw, cw + under));
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
                 let resp = ui.interact(rect, id.with(i), Sense::click());
                 let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+                if round && hover >= 1.0 {
+                    self.expect_artist(&g.name);
+                }
                 let img = Rect::from_min_size(rect.min, Vec2::splat(cw)).translate(vec2(0.0, -4.0 * hover));
                 let radius = if round { (cw / 2.0).min(255.0) as u8 } else { 10 };
                 // the photo once it has loaded, the first song's cover until then

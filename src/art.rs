@@ -547,7 +547,7 @@ fn load(key: &str, t: &Track, size: u32) -> Option<image::RgbaImage> {
 fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
     let get = |url: &str| -> Option<image::DynamicImage> {
         // some logo servers are slow but fine; give them time before falling back
-        let resp = ureq::get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call().ok()?;
+        let resp = crate::sources::WEB.get(url).set("User-Agent", "Mozilla/5.0 sonavelt/0.1").timeout(std::time::Duration::from_secs(10)).call().ok()?;
         let mut v = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), 8 << 20), &mut v).ok()?;
         // some servers answer 200 with an HTML error page
@@ -653,7 +653,7 @@ fn laut_fm_logo(stream: &str) -> Option<String> {
     }
     let name = path.split(['?', '/']).next().filter(|n| !n.is_empty())?;
     let info: serde_json::Value =
-        ureq::get(&format!("https://api.laut.fm/station/{name}")).timeout(std::time::Duration::from_secs(6)).call().ok()?.into_json().ok()?;
+        crate::sources::WEB.get(&format!("https://api.laut.fm/station/{name}")).timeout(std::time::Duration::from_secs(6)).call().ok()?.into_json().ok()?;
     info["images"]["station_640x640"].as_str().map(str::to_string)
 }
 
@@ -785,11 +785,12 @@ fn listed_elsewhere(name: &str) -> Vec<String> {
     }
     let get = |req: ureq::Request| -> Option<serde_json::Value> { req.timeout(std::time::Duration::from_secs(6)).call().ok()?.into_json().ok() };
     let mut out: Vec<String> = vec![];
-    let rb = ureq::get("https://de1.api.radio-browser.info/json/stations/search").query("name", name).query("nameExact", "true").query("limit", "20");
+    let rb =
+        crate::sources::WEB.get("https://de1.api.radio-browser.info/json/stations/search").query("name", name).query("nameExact", "true").query("limit", "20");
     if let Some(list) = get(rb.set("User-Agent", "sonavelt/0.1")).and_then(|v| v.as_array().cloned()) {
         out.extend(list.iter().filter_map(|s| s["favicon"].as_str()).filter(|f| f.starts_with("http")).map(str::to_string));
     }
-    let tunein = ureq::get("https://opml.radiotime.com/Search.ashx").query("query", name).query("render", "json");
+    let tunein = crate::sources::WEB.get("https://opml.radiotime.com/Search.ashx").query("query", name).query("render", "json");
     if let Some(list) = get(tunein).and_then(|v| v["body"].as_array().cloned()) {
         for s in list.iter().filter(|s| s["item"] == "station" && s["text"].as_str().is_some_and(|n| same_name(n) == want)) {
             if let Some(img) = s["image"].as_str() {
