@@ -101,6 +101,8 @@ struct Watch {
     talk: Talk,
     /// When where you stopped was last kept
     kept: Instant,
+    /// Since when it's paused
+    paused: Instant,
     /// The subtitles asked for, by their language; no cues until they're here
     subtitles: Option<(String, Vec<Cue>)>,
 }
@@ -111,6 +113,11 @@ impl Watch {
     }
     fn loading(&self) -> bool {
         self.playing() && self.engine.as_ref().is_some_and(|e| e.elapsed_audio() < 0.05)
+    }
+    /// It's happening now: no length, and no place to go on from.
+    fn live(&self) -> bool {
+        // what the sound says counts: a list may be old, and a link says nothing
+        self.engine.as_ref().filter(|e| e.elapsed_audio() > 0.0).map_or(self.clip.live, |e| e.live())
     }
     fn chapters(&self) -> &[Chapter] {
         self.page.as_ref().and_then(|p| p.as_ref().ok()).map_or(&[], |p| &p.chapters)
@@ -433,10 +440,12 @@ impl App {
             if resp.on_hover_text("Open the video").clicked() {
                 act = Some(Do::Open(w.clip.clone()));
             }
-            let line = Rect::from_min_size(pic.left_bottom() + vec2(0.0, 4.0), vec2(pic.width(), 2.0));
-            ui.painter().rect_filled(line, 1, white(34));
-            let done = (w.position() / w.duration().max(1.0)).clamp(0.0, 1.0) as f32;
-            ui.painter().rect_filled(Rect::from_min_size(line.min, vec2(line.width() * done, 2.0)), 1, VIDEO_RED);
+            if !w.live() {
+                let line = Rect::from_min_size(pic.left_bottom() + vec2(0.0, 4.0), vec2(pic.width(), 2.0));
+                ui.painter().rect_filled(line, 1, white(34));
+                let done = (w.position() / w.duration().max(1.0)).clamp(0.0, 1.0) as f32;
+                ui.painter().rect_filled(Rect::from_min_size(line.min, vec2(line.width() * done, 2.0)), 1, VIDEO_RED);
+            }
             let at = pic.left_bottom() + vec2(4.0, 14.0);
             text(ui.painter(), at, &w.clip.title, 14.0, TEXT, 236.0, semibold());
             text(ui.painter(), at + vec2(0.0, 20.0), &w.clip.channel, 12.5, TEXT2, 236.0, FontFamily::Proportional);
@@ -483,7 +492,12 @@ impl App {
     /// The music starts: the video waits.
     pub(crate) fn pause_video(&mut self) {
         self.tube.lead = false;
-        if let Some(e) = self.tube.watch.as_ref().and_then(|w| w.engine.as_ref()) {
+        if let Some(w) = &mut self.tube.watch
+            && let Some(e) = &w.engine
+        {
+            if !e.paused() {
+                w.paused = Instant::now();
+            }
             e.set_paused(true);
         }
     }
@@ -521,7 +535,7 @@ impl App {
         let old = self.tube.watch.take().and_then(|w| w.engine);
         let (engine, error) = match old.map_or_else(audio::Engine::new, Ok) {
             Ok(mut e) => {
-                self.speed_of(&mut e);
+                self.speed_of(&mut e, clip.live);
                 e.set_volume(self.lib.volume);
                 e.start(audio::Input::YouTube(clip.id.clone(), address), from);
                 (Some(e), None)
@@ -544,6 +558,7 @@ impl App {
             up: false,
             talk: Talk::default(),
             kept: Instant::now(),
+            paused: Instant::now(),
             subtitles: None,
         });
         if self.lib.settings.dislikes {
@@ -558,6 +573,9 @@ impl App {
     fn keep_place(&mut self) {
         let Some(w) = &mut self.tube.watch else { return };
         w.kept = Instant::now();
+        if w.live() {
+            return;
+        }
         let (at, length) = (if w.ended { w.duration() } else { w.position() }, w.duration());
         if self.private || self.lib.settings.pause_history || w.engine.as_ref().is_none_or(|e| e.elapsed_audio() < 0.2) && !w.ended {
             return;
@@ -572,17 +590,21 @@ impl App {
         }
     }
 
-    fn speed_of(&self, e: &mut audio::Engine) {
-        e.speed = self.tube.speed;
+    fn speed_of(&self, e: &mut audio::Engine, live: bool) {
+        e.speed = if live { 1.0 } else { self.tube.speed };
         e.filter = (e.speed != 1.0).then(|| format!("atempo={}", e.speed));
     }
 
     pub(crate) fn toggle_video(&mut self) {
         let Some(w) = &mut self.tube.watch else { return };
-        let play = !w.playing();
+        let (play, live) = (!w.playing(), w.live());
         if let Some(e) = &mut w.engine {
-            if w.ended {
+            // a live stream has moved on after a while, and goes on with what's happening now
+            if w.ended || live && play && w.paused.elapsed() > Duration::from_secs(10) {
                 e.restart(0.0);
+            }
+            if !play {
+                w.paused = Instant::now();
             }
             e.set_paused(!play);
         }
@@ -597,7 +619,7 @@ impl App {
     }
 
     pub(crate) fn seek_video(&mut self, to: f64) {
-        let Some(w) = &mut self.tube.watch else { return };
+        let Some(w) = self.tube.watch.as_mut().filter(|w| !w.live()) else { return };
         let to = to.clamp(0.0, (w.duration() - 0.5).max(0.0));
         w.ended = false;
         if let Some(e) = &mut w.engine {
@@ -723,10 +745,10 @@ impl App {
             artist: w.clip.channel.clone(),
             album: String::new(),
             art: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", w.clip.id)),
-            length: Some(w.duration()),
+            length: (!w.live()).then(|| w.duration()),
             volume: self.lib.volume as f64,
         };
-        Some((now, w.position()))
+        Some((now, if w.live() { 0.0 } else { w.position() }))
     }
 
     /// F11 and Esc on a video's page.
@@ -814,7 +836,7 @@ impl App {
                 self.tube.speed = v;
                 if let Some(mut e) = self.tube.watch.as_mut().and_then(|w| w.engine.take()) {
                     let at = e.position();
-                    self.speed_of(&mut e);
+                    self.speed_of(&mut e, false);
                     e.restart(at);
                     if let Some(w) = &mut self.tube.watch {
                         w.engine = Some(e);
@@ -1160,8 +1182,10 @@ impl App {
                 ui.painter().rect_filled(foot, CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }, black(200));
                 ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                 ui.add_space(6.0);
-                let (at, length) = (w.position().min(w.duration()), w.duration());
-                if let Some(to) = seek_bar(ui, ui.available_width(), at, length, w.chapters()) {
+                let (at, length, live) = (w.position().min(w.duration()), w.duration(), w.live());
+                if live {
+                    ui.add_space(20.0);
+                } else if let Some(to) = seek_bar(ui, ui.available_width(), at, length, w.chapters()) {
                     act = Some(Do::Seek(to));
                 }
                 ui.add_space(4.0);
@@ -1171,7 +1195,7 @@ impl App {
                         act = Some(Do::Toggle);
                     }
                     for (ic, tip, by) in [(icon::REWIND, "Back 10 seconds", -10.0), (icon::FAST_FORWARD, "Forward 10 seconds", 10.0)] {
-                        if icon_btn(ui, ic, None, 36.0).on_hover_text(tip).clicked() {
+                        if !live && icon_btn(ui, ic, None, 36.0).on_hover_text(tip).clicked() {
                             act = Some(Do::Seek(at + by));
                         }
                     }
@@ -1184,7 +1208,8 @@ impl App {
                         }
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new(format!("{}  /  {}", fmt_time(at), fmt_time(length))).size(13.0).color(TEXT));
+                    let times = if live { "Live".into() } else { format!("{}  /  {}", fmt_time(at), fmt_time(length)) };
+                    ui.label(RichText::new(times).size(13.0).color(TEXT));
                     let aside = chapter_at(w.chapters(), at).map(|c| &c.title).or(full.then_some(&w.clip.title));
                     if let Some(words) = aside {
                         ui.add_space(12.0);
@@ -1198,15 +1223,17 @@ impl App {
                         if icon_btn(ui, ic, None, 36.0).on_hover_text(tip).clicked() {
                             act = Some(Do::Full(!full));
                         }
-                        let speed = self.tube.speed;
-                        let gauge = icon_btn(ui, icon::GAUGE, (speed != 1.0).then_some(self.aura.accent), 36.0).on_hover_text(format!("Speed  {speed}×"));
-                        egui::Popup::menu(&gauge).show(|ui| {
-                            for v in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                                if ui.button(if v == speed { format!("{v}×  {}", icon::CHECK) } else { format!("{v}×") }).clicked() {
-                                    act = Some(Do::Speed(v));
+                        if !live {
+                            let speed = self.tube.speed;
+                            let gauge = icon_btn(ui, icon::GAUGE, (speed != 1.0).then_some(self.aura.accent), 36.0).on_hover_text(format!("Speed  {speed}×"));
+                            egui::Popup::menu(&gauge).show(|ui| {
+                                for v in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                                    if ui.button(if v == speed { format!("{v}×  {}", icon::CHECK) } else { format!("{v}×") }).clicked() {
+                                        act = Some(Do::Speed(v));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                         self.picture_menus(ui, &w, &mut act);
                         ui.add_space(4.0);
                         self.volume(ui);
@@ -1320,7 +1347,8 @@ impl App {
             h if h <= 800.0 => 720,
             _ => 1080,
         };
-        let length = w.duration();
+        // without an end, a picture that stops has always broken off
+        let length = if w.live() { f64::INFINITY } else { w.duration() };
         let v = w.picture.get_or_insert_with(|| video::Video::new(&w.clip.id, height, at));
         if v.gave_up() {
             self.toast("Couldn't load the picture");
@@ -1360,6 +1388,7 @@ impl App {
     pub(crate) fn video_dock(&mut self, ui: &mut Ui, left: Rect, center: Rect, right: Rect) {
         let Some(w) = &self.tube.watch else { return };
         let (clip, playing, loading, at, length) = (w.clip.clone(), w.playing(), w.loading(), w.position(), w.duration());
+        let live = w.live();
         let mut act = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             let r = Rect::from_center_size(pos2(left.left() + 44.0, left.center().y), vec2(88.0, 50.0));
@@ -1376,17 +1405,21 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.add_space((ui.available_width() - 132.0) / 2.0);
-                if icon_btn(ui, icon::REWIND, None, 32.0).on_hover_text("Back 10 seconds").clicked() {
+                ui.add_space((ui.available_width() - if live { 44.0 } else { 132.0 }) / 2.0);
+                if !live && icon_btn(ui, icon::REWIND, None, 32.0).on_hover_text("Back 10 seconds").clicked() {
                     act = Some(Do::Seek(at - 10.0));
                 }
                 if play_btn(ui, playing, loading).clicked() {
                     act = Some(Do::Toggle);
                 }
-                if icon_btn(ui, icon::FAST_FORWARD, None, 32.0).on_hover_text("Forward 10 seconds").clicked() {
+                if !live && icon_btn(ui, icon::FAST_FORWARD, None, 32.0).on_hover_text("Forward 10 seconds").clicked() {
                     act = Some(Do::Seek(at + 10.0));
                 }
             });
+            if live {
+                ui.vertical_centered(|ui| ui.label(RichText::new("Live").size(12.0).color(MUTED)));
+                return;
+            }
             ui.horizontal(|ui| {
                 let time = |s| egui::Label::new(RichText::new(fmt_time(s)).size(12.0).color(MUTED));
                 ui.add_sized([40.0, 16.0], time(at));

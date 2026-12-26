@@ -28,6 +28,11 @@ struct Shared {
     reader_done: AtomicBool,
     cancelled: AtomicBool,
     duration_ms: AtomicU64,
+    /// Samples decoded so far, played or not.
+    queued: AtomicU64,
+    /// A live stream's own clock: from the first second of sound the broadcast's time in the second, until the next entry.
+    /// There's more than one when some of it was missed.
+    broadcast: Mutex<Vec<(f64, f64)>>,
     error: Mutex<Option<String>>,
     /// The last `SCOPE` samples played, mixed to mono.
     scope: Mutex<VecDeque<f32>>,
@@ -234,7 +239,16 @@ impl Engine {
             let result = match input {
                 Input::FileOrUrl(path) => play(&path, None),
                 Input::YouTube(id, address) => {
-                    if crate::sources::play_stream(&id, &address, |url| play(url, None).is_ok(), || sh.cancelled.load(Relaxed)) {
+                    let stream = |address: &crate::sources::Address| {
+                        crate::sources::play_stream(&id, address, |url| play(url, None).is_ok(), || sh.cancelled.load(Relaxed))
+                    };
+                    if stream(&address) {
+                        // a live stream breaks off now and then, and its addresses run out after some hours
+                        let mut before = 0;
+                        while sh.goes_on(&id, before) {
+                            before = sh.queued.load(Relaxed);
+                            stream(&Default::default());
+                        }
                         Ok(())
                     } else if !sh.cancelled.load(Relaxed) {
                         crate::sources::youtube_pipe(&id).and_then(|mut child| {
@@ -309,8 +323,13 @@ impl Engine {
     pub fn elapsed_audio(&self) -> f64 {
         self.shared.frames_played.load(Relaxed) as f64 / self.rate as f64
     }
+    /// Where it is in the song, in seconds; in a live stream the broadcast's own time, which its picture has too.
     pub fn position(&self) -> f64 {
-        self.offset + self.elapsed_audio() * self.speed
+        let played = self.elapsed_audio();
+        self.shared.on_air(played).unwrap_or(self.offset + played * self.speed)
+    }
+    pub fn live(&self) -> bool {
+        self.shared.on_air(0.0).is_some()
     }
     /// `position` between two blocks too: it moves a block at a time, which a picture following it would show.
     pub fn clock(&self) -> f64 {
@@ -348,6 +367,34 @@ impl Engine {
     /// RMS of the last audio block, left and right.
     pub fn levels(&self) -> [f32; 2] {
         self.shared.levels.each_ref().map(|l| f32::from_bits(l.load(Relaxed)))
+    }
+}
+
+impl Shared {
+    fn on_air(&self, played: f64) -> Option<f64> {
+        let marks = self.broadcast.lock().unwrap();
+        let (from, time) = marks.iter().rev().find(|m| m.0 <= played).or(marks.first())?;
+        Some(time + played - from)
+    }
+
+    /// Sound of a live stream from second `at` on is from the broadcast's `time`.
+    fn aired(&self, at: f64, time: f64) {
+        // times are rounded a little differently each time
+        if self.on_air(at).is_none_or(|t| (t - time).abs() > 0.1) {
+            self.broadcast.lock().unwrap().push((at, time));
+        }
+    }
+
+    /// Whether a live stream that stopped is worth asking for again: not when it's over, or gave nothing since `before`.
+    fn goes_on(&self, id: &str, before: u64) -> bool {
+        self.on_air(0.0).is_some()
+            && self.queued.load(Relaxed) > before + 100_000
+            && (0..4)
+                .find_map(|n| {
+                    thread::sleep(Duration::from_secs(n));
+                    if self.cancelled.load(Relaxed) { Some(false) } else { crate::sources::still_live(id) }
+                })
+                .unwrap_or(false)
     }
 }
 
@@ -458,7 +505,8 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     if pipe.is_some() || input.contains(".googlevideo.com/") {
         cmd.args(["-probesize", "32768", "-analyzeduration", "100000"]);
     }
-    if seek > 0.0 && pipe.is_none() {
+    let live = crate::sources::is_live(input);
+    if seek > 0.0 && pipe.is_none() && !live {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     }
     cmd.args(["-i", input, "-vn"]);
@@ -466,7 +514,10 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     if seek > 0.0 && pipe.is_some() {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     }
-    if let Some(f) = filter {
+    if live {
+        // it says when each piece of sound was broadcast
+        cmd.args(["-copyts", "-af", "ashowinfo"]);
+    } else if let Some(f) = filter {
         cmd.args(["-af", f]);
     }
     cmd.args(["-f", "f32le", "-ac", &ch.to_string(), "-ar", &rate.to_string(), "pipe:1"]);
@@ -477,7 +528,13 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     let last_err = Arc::new(Mutex::new(String::new()));
     let (sh2, last_err2, stderr) = (sh.clone(), last_err.clone(), child.stderr.take().unwrap());
     let words = thread::spawn(move || {
+        let mut at = sh2.queued.load(Relaxed) as f64 / ch as f64 / rate as f64;
         read_stderr(BufReader::new(stderr), |line| {
+            if live && let Some((time, long)) = parse_aired(line) {
+                sh2.aired(at, time);
+                at += long;
+                return;
+            }
             if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
                 && let Some(secs) = parse_hms(d)
             {
@@ -526,6 +583,7 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
         let whole = carry.len() / 4 * 4;
         let samples = carry[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         sh.buf.lock().unwrap().extend(samples);
+        sh.queued.fetch_add(whole as u64 / 4, Relaxed);
         carry.drain(..whole);
     }
     finished.store(true, Relaxed);
@@ -585,6 +643,13 @@ fn emit(line: &mut Vec<u8>, on_line: &mut impl FnMut(&str)) {
     line.clear();
 }
 
+/// When a piece of sound was broadcast and how long it is, in seconds, from the line ffmpeg writes about it.
+fn parse_aired(line: &str) -> Option<(f64, f64)> {
+    let said = |key| line.split_once(key)?.1.split_whitespace().next()?.parse::<f64>().ok();
+    let (time, samples, rate) = (said(" pts_time:")?, said(" nb_samples:")?, said(" rate:")?);
+    (rate > 0.0).then_some((time, samples / rate))
+}
+
 fn parse_hms(s: &str) -> Option<f64> {
     let mut parts = s.split(':');
     let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
@@ -623,6 +688,21 @@ mod tests {
         // one that ends with its block
         let mut o = Output { now: song(1..5, true), next: Some(song(5..20, false)) };
         assert_eq!((block(&mut o, 4), block(&mut o, 2)), (vec![1, 2, 3, 4], vec![5, 6]));
+    }
+
+    #[test]
+    fn a_live_stream_keeps_the_broadcast_s_time_over_what_was_missed() {
+        let sh = Shared::default();
+        assert_eq!(sh.on_air(3.0), None);
+        for (at, time) in [(0.0, 500.0), (0.5, 500.52), (1.0, 501.0), (1.5, 511.5), (2.0, 512.0)] {
+            sh.aired(at, time);
+        }
+        assert_eq!(sh.broadcast.lock().unwrap().len(), 2, "one for the start and one for the gap");
+        assert_eq!((sh.on_air(0.0), sh.on_air(1.25), sh.on_air(1.75)), (Some(500.0), Some(501.25), Some(511.75)));
+        let line =
+            "[Parsed_ashowinfo_0 @ 0x7ade] n:0 pts:3066391101 pts_time:69532.678027 fmt:fltp channels:2 chlayout:stereo rate:44100 nb_samples:1024 checksum:0";
+        assert_eq!(super::parse_aired(line), Some((69532.678027, 1024.0 / 44100.0)));
+        assert_eq!(super::parse_aired("  Duration: N/A, start: 69507.653033, bitrate: 132 kb/s"), None);
     }
 
     #[test]

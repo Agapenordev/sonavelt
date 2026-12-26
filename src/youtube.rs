@@ -31,6 +31,9 @@ pub struct Clip {
     /// YouTube says it's a Short
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub short: bool,
+    /// It's live as it was listed. Not saved: by the next start it may be over
+    #[serde(skip)]
+    pub live: bool,
 }
 
 pub fn is_zero(n: &u64) -> bool {
@@ -282,7 +285,7 @@ fn ask_site(site: &str, client: &str, version: &str, endpoint: &str, mut body: V
 }
 
 /// What a video can have, and its place in YouTube's filter.
-pub const FEATURES: [(&str, u8); 6] = [("4K", 14), ("HD", 4), ("HDR", 25), ("Subtitles", 5), ("Creative Commons", 6), ("360°", 15)];
+pub const FEATURES: [(&str, u8); 7] = [("Live", 8), ("4K", 14), ("HD", 4), ("HDR", 25), ("Subtitles", 5), ("Creative Commons", 6), ("360°", 15)];
 pub const DATES: [&str; 5] = ["Any time", "Today", "This week", "This month", "This year"];
 pub const LENGTHS: [&str; 5] = ["Any length", "Under 3 min", "3 to 20 min", "Over 20 min", "Over an hour"];
 
@@ -967,8 +970,9 @@ fn unique(clips: impl Iterator<Item = Clip>) -> Vec<Clip> {
     clips.filter(|c| seen.insert(c.id.clone())).collect()
 }
 
-/// A search result. Live streams and premieres have no length, and are left out: they can't be played yet.
+/// A search result. One without a length that isn't live hasn't begun yet, and is left out.
 fn from_search(v: &Value) -> Option<Clip> {
+    let live = v["badges"].as_array().is_some_and(|b| b.iter().any(|b| b["metadataBadgeRenderer"]["style"] == "BADGE_STYLE_TYPE_LIVE_NOW"));
     Some(Clip {
         id: v["videoId"].as_str().filter(|id| is_id(id))?.to_owned(),
         title: words(&v["title"]),
@@ -977,7 +981,8 @@ fn from_search(v: &Value) -> Option<Clip> {
         avatar: picture(&v["channelThumbnailSupportedRenderers"]["channelThumbnailWithLinkRenderer"]["thumbnail"]["thumbnails"]),
         views: words(&v["shortViewCountText"]),
         age: words(&v["publishedTimeText"]),
-        length: seconds(&words(&v["lengthText"]))?,
+        length: if live { 0.0 } else { seconds(&words(&v["lengthText"]))? },
+        live,
         ..Default::default()
     })
 }
@@ -987,7 +992,9 @@ fn from_lockup(v: &Value) -> Option<Clip> {
     if v["contentType"] != "LOCKUP_CONTENT_TYPE_VIDEO" {
         return None;
     }
-    let length = under(&v["contentImage"], "thumbnailBadgeViewModel").iter().find_map(|b| seconds(b["text"].as_str()?))?;
+    let badges = under(&v["contentImage"], "thumbnailBadgeViewModel");
+    let live = badges.iter().any(|b| b["badgeStyle"] == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE");
+    let length = if live { 0.0 } else { badges.iter().find_map(|b| seconds(b["text"].as_str()?))? };
     let meta = &v["metadata"]["lockupMetadataViewModel"];
     let mut clip = Clip {
         id: v["contentId"].as_str().filter(|id| is_id(id))?.to_owned(),
@@ -995,6 +1002,7 @@ fn from_lockup(v: &Value) -> Option<Clip> {
         channel_id: channel_id(meta),
         avatar: under(&meta["image"], "sources").first().and_then(|s| picture(s)),
         length,
+        live,
         // the still of a Short has bars at its sides, and its address says so
         short: under(&v["contentImage"], "url").iter().filter_map(|u| u.as_str()).any(|u| u.contains("sqp=-oaymwF")),
         ..Default::default()
@@ -1004,6 +1012,8 @@ fn from_lockup(v: &Value) -> Option<Clip> {
         let label = part["accessibilityLabel"].as_str().unwrap_or(&text).to_owned();
         if label.ends_with(" ago") {
             clip.age = label;
+        } else if live && text.ends_with(" watching") {
+            clip.views = text;
         } else if label.contains(" view") || text.contains(" view") {
             clip.views = if text.contains(" view") { text } else { format!("{text} views") };
         } else if clip.channel.is_empty() {
@@ -1204,7 +1214,7 @@ mod tests {
         assert_eq!(Filter::default().params(), "EgIQAQ==");
         assert_eq!(Filter { date: 3, ..Default::default() }.params(), NEW_VIDEOS);
         // 4K and HDR, most viewed first
-        let all = Filter { length: 3, popular: true, features: 0b101, ..Default::default() }.params();
+        let all = Filter { length: 3, popular: true, features: 0b1010, ..Default::default() }.params();
         assert_eq!(all, "CAMSCRABGAJwAcgBAQ==");
     }
 
@@ -1242,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn search_results_become_clips_once_and_without_live_ones() {
+    fn search_results_become_clips_once_and_without_those_to_come() {
         let video = |id: &str, length: &str| {
             json!({ "videoRenderer": {
                 "videoId": id, "title": { "runs": [{ "text": "A " }, { "text": "title" }] }, "lengthText": { "simpleText": length },
@@ -1256,6 +1266,25 @@ mod tests {
         let c = &found.clips[0];
         assert_eq!((c.title.as_str(), c.channel.as_str(), c.channel_id.as_str(), c.length), ("A title", "Someone", "UCx", 60.0));
         assert_eq!(found.more.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_live_stream_is_listed_with_who_is_watching() {
+        let c = from_search(&json!({
+            "videoId": "aaaaaaaaaaa", "title": { "simpleText": "News" }, "shortViewCountText": { "runs": [{ "text": "622" }, { "text": " watching" }] },
+            "badges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }],
+        }));
+        let c = c.unwrap();
+        assert_eq!((c.live, c.length, c.views.as_str()), (true, 0.0, "622 watching"));
+        let c = from_lockup(&json!({
+            "contentId": "aaaaaaaaaaa", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": { "x": [{ "thumbnailBadgeViewModel": { "text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" } }] },
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "News" }, "metadata": { "rows": [
+                { "metadataParts": [{ "text": { "content": "Someone" } }, { "text": { "content": "2.9K watching" }, "accessibilityLabel": "2.9 thousand watching" }] },
+            ]}}},
+        }));
+        let c = c.unwrap();
+        assert_eq!((c.live, c.channel.as_str(), c.views.as_str()), (true, "Someone", "2.9K watching"));
     }
 
     #[test]

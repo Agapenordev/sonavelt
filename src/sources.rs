@@ -979,7 +979,10 @@ fn player_urls(data: &Value, id: &str) -> Vec<String> {
 
 /// Only direct HTTPS links to YouTube's media servers go to ffmpeg.
 fn media_url(format: &Value) -> Option<String> {
-    let url = format["url"].as_str()?;
+    media(format["url"].as_str()?)
+}
+
+fn media(url: &str) -> Option<String> {
     let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
     (host.ends_with(".googlevideo.com") && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) && !url.contains(char::is_whitespace))
         .then(|| url.to_owned())
@@ -997,6 +1000,57 @@ pub struct VideoFormat {
     pub pieces: bool,
 }
 
+/// Whether an address of YouTube's is the list of a stream that's live, which grows while it's read.
+pub fn is_live(url: &str) -> bool {
+    url.contains(".googlevideo.com/") && url.contains("/hls_playlist/") && url.contains("/live/1/")
+}
+
+/// What a stream that's live comes in: its sound, best first, and its pictures. The usual formats hold only a few seconds
+/// of it each.
+fn live(data: &Value, id: &str) -> Option<(Vec<String>, Vec<VideoFormat>)> {
+    if data["playabilityStatus"]["status"] != "OK" || data["videoDetails"]["videoId"] != id || data["videoDetails"]["isLive"] != true {
+        return None;
+    }
+    let list = data["streamingData"]["hlsManifestUrl"].as_str().and_then(media)?;
+    Some(parse_live(&PLAYER.get(&list).call().ok()?.into_string().ok()?))
+}
+
+fn parse_live(list: &str) -> (Vec<String>, Vec<VideoFormat>) {
+    let said = |line: &str, key: &str| Some(line.split_once(&format!("{key}="))?.1.split([',', '"']).next()?.to_owned());
+    let (mut sound, mut pictures) = (vec![], vec![]);
+    let mut lines = list.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            sound.extend(line.split_once("URI=\"").and_then(|(_, u)| media(u.split('"').next()?)));
+        } else if line.starts_with("#EXT-X-STREAM-INF:") && line.contains("\"avc1") && !line.contains("VIDEO-RANGE=PQ") && !line.contains("VIDEO-RANGE=HLG") {
+            let picture = || {
+                let (w, h) = said(line, "RESOLUTION")?.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))?;
+                let fps = said(line, "FRAME-RATE").and_then(|f| f.parse::<f64>().ok()).unwrap_or(30.0).round().clamp(1.0, 60.0) as u32;
+                let fits = (16..=8192).contains(&w) && (16..=8192).contains(&h);
+                fits.then_some(VideoFormat { url: media(lines.next()?)?, width: w, height: h, fps, vp9: false, pieces: true })
+            };
+            pictures.extend({ picture }());
+        }
+    }
+    // the one with the most bits comes last
+    sound.reverse();
+    // each comes once for every quality of the sound
+    pictures.dedup_by(|a, b| a.url == b.url);
+    (sound, pictures)
+}
+
+/// Whether a stream that broke off is still going, asked anew. None when YouTube doesn't say.
+pub fn still_live(id: &str) -> Option<bool> {
+    ANSWERS.lock().ok()?.retain(|(of, ..)| of != id);
+    let answer = player_answer(id)?;
+    if answer["videoDetails"]["isLive"] != true {
+        return Some(false);
+    }
+    // it's called live a little longer than it is, and its last seconds would play again
+    let list = PLAYER.get(live(&answer, id)?.0.first()?).call().ok()?.into_string().ok()?;
+    Some(!list.contains("#EXT-X-ENDLIST"))
+}
+
 impl VideoFormat {
     /// What YouTube calls 720p: the short side, so an upright video counts the same.
     pub fn quality(&self) -> usize {
@@ -1012,7 +1066,10 @@ pub struct Looks {
 }
 
 pub fn video_looks(id: &str) -> Looks {
-    player_answer(id).map(|a| Looks { formats: parse_video_formats(&a, id), captions: parse_captions(&a) }).unwrap_or_default()
+    let Some(a) = player_answer(id) else { return Looks::default() };
+    // the subtitles of a live stream come in pieces too, which `subtitles` doesn't read
+    live(&a, id)
+        .map_or_else(|| Looks { formats: parse_video_formats(&a, id), captions: parse_captions(&a) }, |(_, formats)| Looks { formats, captions: vec![] })
 }
 
 fn parse_captions(data: &Value) -> Vec<Caption> {
@@ -1110,7 +1167,8 @@ pub fn video_choices(formats: &[VideoFormat], height: u32) -> Vec<&VideoFormat> 
 }
 
 fn player(id: &str) -> Option<Vec<String>> {
-    Some(player_urls(&player_answer(id)?, id))
+    let answer = player_answer(id)?;
+    Some(live(&answer, id).map_or_else(|| player_urls(&answer, id), |(sound, _)| sound))
 }
 
 /// The audio address of a video, looked up now.
@@ -1155,14 +1213,14 @@ pub fn recording(artist: &str, title: &str, length: f64) -> Result<Option<(Strin
     }
 }
 
+type Answer = std::sync::Arc<std::sync::OnceLock<Option<Value>>>;
+static ANSWERS: std::sync::Mutex<Vec<(String, std::time::Instant, Answer)>> = std::sync::Mutex::new(Vec::new());
+
 /// What YouTube's player says of a video. Its sound, its picture and a look ahead share one answer: asked too often,
 /// YouTube refuses.
 fn player_answer(id: &str) -> Option<Value> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    type Answer = Arc<OnceLock<Option<Value>>>;
-    static LAST: Mutex<Vec<(String, std::time::Instant, Answer)>> = Mutex::new(Vec::new());
     let answer = {
-        let mut last = LAST.lock().ok()?;
+        let mut last = ANSWERS.lock().ok()?;
         // a refusal isn't kept: the next try may do better
         last.retain(|(_, at, a)| at.elapsed().as_secs() < 600 && a.get().is_none_or(|a| a.as_ref().is_some_and(|a| a["streamingData"].is_object())));
         match last.iter().find(|(of, ..)| of == id) {
@@ -2511,5 +2569,32 @@ mod net_tests {
         let _ = std::fs::remove_file(p);
         result.unwrap();
         assert!(out.stdout.len() > 100_000, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_live_stream_s_sound_and_pictures_are_read_from_its_list() {
+        let at = |itag: u32| format!("https://manifest.googlevideo.com/api/manifest/hls_playlist/live/1/itag/{itag}/index.m3u8");
+        let sound = |itag: u32| format!("#EXT-X-MEDIA:URI=\"{}\",TYPE=AUDIO,GROUP-ID=\"{itag}\",NAME=\"Default\",DEFAULT=YES\n", at(itag));
+        let picture = |itag: u32, codec: &str, size: &str, fps: &str| {
+            format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"{codec},mp4a.40.2\",RESOLUTION={size},FRAME-RATE={fps},VIDEO-RANGE=SDR,AUDIO=\"234\"\n{}\n",
+                at(itag)
+            )
+        };
+        let list = [
+            "#EXTM3U\n".into(),
+            sound(233),
+            sound(234),
+            picture(229, "avc1.4D4015", "426x240", "30"),
+            picture(229, "avc1.4D4015", "426x240", "30"),
+            picture(312, "avc1.64002A", "1920x1080", "59.94"),
+            picture(700, "vp09.02.51", "3840x2160", "60"),
+        ];
+        let (sound, pictures) = super::parse_live(&list.concat());
+        assert_eq!(sound, [at(234), at(233)]);
+        let of: Vec<_> = pictures.iter().map(|f| (f.url.clone(), f.width, f.height, f.fps)).collect();
+        assert_eq!(of, [(at(229), 426, 240, 30), (at(312), 1920, 1080, 60)]);
+        assert!(super::is_live(&at(312)) && !super::is_live("https://rr1.googlevideo.com/videoplayback?live=0"));
+        assert!(super::parse_live("#EXT-X-MEDIA:URI=\"https://example.com/a\",TYPE=AUDIO").0.is_empty(), "only from YouTube");
     }
 }

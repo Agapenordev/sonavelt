@@ -109,11 +109,11 @@ impl News {
             }
         }
         // the feeds don't say how long a video is
-        let mut lengths: HashMap<String, f64> = self.known().filter(|c| c.length > 0.0).map(|c| (c.id.clone(), c.length)).collect();
+        let mut lengths: HashMap<String, (f64, bool)> = self.known().filter(|c| c.length > 0.0).map(|c| (c.id.clone(), (c.length, false))).collect();
         let times: HashMap<&str, u64> = self.known().map(|c| (c.id.as_str(), c.published)).collect();
         for (id, mut clips) in side_by_side(self.instead(failed), 3, |id| Some((id.clone(), youtube::latest(&id, crate::unix_now()).ok()?))) {
             for c in &mut clips {
-                lengths.insert(c.id.clone(), c.length);
+                lengths.insert(c.id.clone(), (c.length, c.live));
                 c.published = times.get(c.id.as_str()).copied().unwrap_or(c.published);
             }
             found.push((id, clips));
@@ -122,10 +122,10 @@ impl News {
         new.sort_by_key(|c| std::cmp::Reverse(c.published));
         let ids: Vec<String> = new.iter().take(SHOWN).map(|c| c.id.clone()).collect();
         for some in ids.chunks(50) {
-            lengths.extend(youtube::named(some).unwrap_or_default().into_iter().map(|c| (c.id, c.length)));
+            lengths.extend(youtube::named(some).unwrap_or_default().into_iter().map(|c| (c.id, (c.length, c.live))));
         }
         for c in found.iter_mut().flat_map(|(_, v)| v) {
-            c.length = lengths.get(&c.id).copied().unwrap_or(0.0);
+            (c.length, c.live) = lengths.get(&c.id).copied().unwrap_or_default();
         }
         found
     }

@@ -105,6 +105,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
   channels, playlists of your own, comments to read, likes and dislikes, Watch later, a history by day that goes on where you
   stopped, subtitles, quality and chapters, on desktop and Android, synced between them. What you have on YouTube comes
   along from a Google Takeout file, and a channel's public playlists by its link.
+- **Live streams** on the YouTube side, in search with a filter of their own, sound and picture together.
 - **Keep playing.** Similar songs follow when the queue ends, and any song can start a run of songs like it.
 - **Media keys on Windows.** Play, pause and skip from the keyboard, the media flyout and the lock screen, also from the tray.
 - **Gapless playback.** With crossfade off, the next song begins on the very next sample, for albums that run together.
@@ -119,7 +120,6 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Next
 
-- **Live streams** on the YouTube side.
 - **Packages.** AUR, Flatpak, and a `.deb`/`.rpm`.
 - **Albums and artists views** for local libraries, now that tags are read.
 

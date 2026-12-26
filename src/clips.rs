@@ -121,8 +121,8 @@ fn still(p: &egui::Painter, art: &mut ArtCache, lib: &Library, c: &Clip, r: Rect
         p.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * done, line.height())), 2, VIDEO_RED);
         corner.y -= 9.0;
     }
-    if c.length > 0.0 {
-        let g = p.layout_no_wrap(fmt_time(c.length), FontId::new(12.0, semibold()), TEXT);
+    if c.length > 0.0 || c.live {
+        let g = p.layout_no_wrap(if c.live { "Live".into() } else { fmt_time(c.length) }, FontId::new(12.0, semibold()), TEXT);
         let tag = Rect::from_min_max(corner - g.size() - vec2(12.0, 5.0), corner);
         p.rect_filled(tag, 5, black(200));
         p.galley(tag.center() - g.size() / 2.0, g, TEXT);

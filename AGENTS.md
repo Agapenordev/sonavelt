@@ -103,6 +103,8 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
   change yt-dlp arguments, re-run `cargo test -- --ignored stream` and check the time it prints.
 - Asked too often, YouTube refuses for a while ("confirm you're not a bot"). Ask less, share answers (`player_answer`),
   fall back to yt-dlp, and say it plainly. Don't disguise the app or change its session to get around it.
+- A live stream comes in pieces (HLS), its sound and picture apart. Both carry the broadcast's clock: `Engine::position` is that time while it's
+  live, and the picture is decoded from there. No seeking, speed or kept place; `Watch::live` tells.
 - Videos are never mixed into the music: no video in Home, the queue or the picks, and no song in the feed.
 - yt-dlp always runs with its working directory set to the cache folder; interrupted downloads
   leave fragment files behind otherwise.

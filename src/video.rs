@@ -19,6 +19,8 @@ const AHEAD: usize = 3;
 const JUMP: f64 = 10.0;
 /// Decoders started for one video before giving up on its picture.
 const TRIES: u32 = 4;
+/// Seconds after which a broadcast's clock starts over: 33 bits of 90,000 a second.
+const CLOCK: f64 = 95443.717689;
 
 #[derive(Default)]
 struct Shared {
@@ -123,11 +125,22 @@ static PIECES: LazyLock<bool> = LazyLock::new(|| {
 
 /// Decode one address from `from` seconds until it ends or is cancelled. False when it gave no picture or broke off.
 fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
+    let live = sources::is_live(&f.url);
+    if live && from <= 0.0 {
+        // the sound tells what time it is in the broadcast; then `jumped` starts a decoder that knows it
+        while !sh.cancelled.load(Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        return true;
+    }
     let mut cmd = sources::tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-user_agent", sources::PLAYER_UA]);
     cmd.args(["-rw_timeout", "8000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
     let mut local = None;
-    if *PIECES {
+    if live {
+        // one piece before those the sound began with, so nothing is missing; what comes before `from` is dropped
+        cmd.args(["-live_start_index", "-4", "-copyts"]);
+    } else if *PIECES {
         cmd.args(["-request_size", &PIECE.to_string()]);
     } else if !f.pieces {
         local = Pieces::of(&f.url);
@@ -139,8 +152,12 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     // 1440p at 60 frames a second four times over
     cmd.args(["-threads", "3", "-filter_threads", "1"]);
     // raw frames carry no times: a steady rate makes frame n belong to second n / fps
-    let filter = format!("fps={}:start_time=0,scale={}:{}:out_color_matrix=bt709:out_range=tv", f.fps, f.width, f.height);
-    cmd.args(["-ss", &format!("{from:.3}"), "-i", &url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
+    let start = if live { from % CLOCK } else { 0.0 };
+    let filter = format!("fps={}:start_time={start:.3},scale={}:{}:out_color_matrix=bt709:out_range=tv", f.fps, f.width, f.height);
+    if !live {
+        cmd.args(["-ss", &format!("{from:.3}")]);
+    }
+    cmd.args(["-i", &url, "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
     let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
     let mut out = child.stdout.take().unwrap();
     let mut bytes = vec![0u8; f.width * f.height + 2 * f.width.div_ceil(2) * f.height.div_ceil(2)];
@@ -423,5 +440,38 @@ mod tests {
             assert!(shown > 80);
             assert!(!slow || looks.slow.as_ref().and_then(|l| l.get()).is_some_and(|l| !l.captions.is_empty()));
         }
+    }
+
+    // Network + sound device; run with `cargo test -- --ignored live_picture --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_live_picture_joins_its_sound() {
+        let found = crate::youtube::search("news live", crate::youtube::Filter { features: 1, ..Default::default() }).unwrap().clips;
+        let id = found.iter().find(|c| c.live).expect("somebody is always live").id.clone();
+        let mut e = crate::audio::Engine::new().unwrap();
+        e.set_volume(0.0);
+        let t0 = Instant::now();
+        e.start(crate::audio::Input::YouTube(id.clone(), Default::default()), 0.0);
+        while e.elapsed_audio() < 0.2 {
+            assert!(e.take_error().is_none() && t0.elapsed().as_secs() < 20, "no sound");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(e.live());
+        eprintln!("sound of {id} after {:?}, at {}", t0.elapsed(), e.position());
+        let looks = Sources::default();
+        let d = Decoder::start(&id, &looks, 720, e.clock());
+        let mut shown = 0;
+        let mut first = None;
+        while t0.elapsed().as_secs() < 30 {
+            if d.frame(e.clock()).is_some() {
+                shown += 1;
+                first.get_or_insert_with(|| t0.elapsed());
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        let behind = e.clock() - f64::from_bits(d.shared.decoded.load(Relaxed));
+        eprintln!("picture after {first:?}, {shown} frames, {behind:.2} s behind, sound {:.1} s", e.elapsed_audio());
+        assert!(e.elapsed_audio() > 20.0 && !e.ended());
+        assert!(shown > 100 && behind < 0.2, "a build without optimizations skips many");
     }
 }

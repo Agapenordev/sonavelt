@@ -9,6 +9,10 @@ with `- `.
 - Sonavelt for Mac, as a beta: for Macs with an M1 or newer, from the releases page or sonavelt.org. There's no menu bar icon and no media keys yet
 - When YouTube refuses to send a song or a video, the app says so instead of an unclear error
 - The Artists page can list your artists A to Z
+- Live streams on the YouTube side: they're in search, with a filter of their own, and play with sound and picture together
+- Sharper pictures: the covers on Home, and the logos of many radio stations
+- Now playing opens with the sharp cover right away, instead of swapping it in while you look
+- A video its channel blocks in your country says so
 
 ## 0.10.0
 
