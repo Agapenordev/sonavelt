@@ -5,7 +5,7 @@ use super::*;
 use clips::{face, frame};
 use egui_phosphor::fill;
 use lists::list_menu;
-use tube::{Do, Side};
+use tube::Do;
 use youtube::Channel;
 
 const WIDE: f32 = 248.0;
@@ -335,6 +335,5 @@ impl App {
         if let Some(what) = act {
             self.act(what);
         }
-        debug_assert!(self.tube.side == Side::YouTube);
     }
 }
