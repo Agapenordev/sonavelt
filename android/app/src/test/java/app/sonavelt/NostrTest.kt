@@ -135,6 +135,14 @@ class NostrTest {
         assertFalse("nsec" in Identity.generate().toString())
     }
 
+    @Test fun everyDocumentComesBack() {
+        val id = Nostr.Identity.generate()
+        fun index(pid: String) = """{"v":1,"set":{"items":[{"id":"$pid","at":5,"name":"Mix","pinned":false,"cover":null}],"gone":[]}}"""
+        val plain = listOf("favorites", "feedback", "profile", "recent", "channels", "videos", "watched", "playlist:a", "video-playlist:b")
+        val sent = plain.associateWith { """{"v":1}""" } + mapOf("playlists" to index("a"), "video-playlists" to index("b"))
+        assertEquals(sent, Nostr.open(id, sent.flatMap { (name, json) -> Nostr.seal(id, name, json, 1766400000) }))
+    }
+
     @Test fun sealOpenRoundtrip() {
         val id = Identity.generate()
         val doc = favorites(3)

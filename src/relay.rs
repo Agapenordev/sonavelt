@@ -123,16 +123,20 @@ fn open(id: &Identity, events: &[Event]) -> BTreeMap<String, String> {
         }
     }
     let mut docs = BTreeMap::new();
-    for name in ["favorites", "feedback", "playlists", "profile", "recent"] {
+    for name in ["favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists"] {
         if let Some(json) = open_doc(id, &newest, name) {
             docs.insert(name.to_string(), json);
         }
     }
-    let mut index = Docs::default();
-    if docs.get("playlists").is_some_and(|j| index.put_doc("playlists", j).is_ok()) {
-        let ids = index.index.items.iter().map(|e| &e.id).chain(index.index.gone.iter().map(|g| &g.id));
-        for pid in ids {
-            let name = format!("playlist:{pid}");
+    // each playlist is a document of its own, named in the list of them
+    for (list, one) in [("playlists", "playlist"), ("video-playlists", "video-playlist")] {
+        let mut read = Docs::default();
+        if !docs.get(list).is_some_and(|json| read.put_doc(list, json).is_ok()) {
+            continue;
+        }
+        let index = if list == "playlists" { read.index } else { read.video_index };
+        for pid in index.items.into_iter().map(|e| e.id).chain(index.gone.into_iter().map(|g| g.id)) {
+            let name = format!("{one}:{pid}");
             if let Some(json) = open_doc(id, &newest, &name) {
                 docs.insert(name, json);
             }
@@ -403,7 +407,7 @@ pub fn publish(relays: &[String], events: &[Event]) -> Vec<String> {
     publish_within(relays, events, RELAY_TIMEOUT)
 }
 
-fn publish_within(relays: &[String], events: &[Event], timeout: Duration) -> Vec<String> {
+pub fn publish_within(relays: &[String], events: &[Event], timeout: Duration) -> Vec<String> {
     if events.is_empty() {
         return Vec::new();
     }
@@ -446,6 +450,18 @@ mod tests {
         let again = Identity::from_nsec(&id.nsec()).unwrap();
         assert_eq!(d_tag(&again, "favorites"), d_tag(&id, "favorites"));
         assert!(Identity::from_nsec("nsec1nope").is_err());
+    }
+
+    #[test]
+    fn every_document_comes_back() {
+        let id = Identity::generate();
+        let index = |pid: &str| format!(r#"{{"v":1,"set":{{"items":[{{"id":"{pid}","at":5,"name":"Mix","pinned":false,"cover":null}}],"gone":[]}}}}"#);
+        let mut sent: BTreeMap<String, String> =
+            ["favorites", "feedback", "profile", "recent", "channels", "videos", "watched"].map(|n| (n.into(), r#"{"v":1}"#.into())).into();
+        sent.extend([("playlists".into(), index("a")), ("video-playlists".into(), index("b"))]);
+        sent.extend(["playlist:a", "video-playlist:b"].map(|n| (n.into(), r#"{"v":1}"#.into())));
+        let events: Vec<Event> = sent.iter().flat_map(|(name, json)| seal(&id, name, json, 1766400000)).collect();
+        assert_eq!(open(&id, &events), sent);
     }
 
     #[test]

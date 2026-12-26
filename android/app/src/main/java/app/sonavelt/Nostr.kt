@@ -348,13 +348,13 @@ object Nostr {
             if (slot == null || e.createdAt > slot.createdAt || e.createdAt == slot.createdAt && e.id < slot.id) newest[d] = e
         }
         val docs = sortedMapOf<String, String>()
-        for (name in listOf("favorites", "feedback", "playlists", "profile", "recent")) openDoc(id, newest, name)?.let { docs[name] = it }
-        val index = Docs()
-        if (docs["playlists"]?.let { index.putDoc("playlists", it) == null } == true) {
-            for (pid in index.index.items.map { it.id } + index.index.gone.map { it.id }) {
-                val name = "playlist:$pid"
-                openDoc(id, newest, name)?.let { docs[name] = it }
-            }
+        for (name in listOf("favorites", "feedback", "playlists", "profile", "recent", "channels", "videos", "watched", "video-playlists")) openDoc(id, newest, name)?.let { docs[name] = it }
+        // each playlist is a document of its own, named in the list of them
+        for ((list, one) in listOf("playlists" to "playlist", "video-playlists" to "video-playlist")) {
+            val read = Docs()
+            if (docs[list]?.let { read.putDoc(list, it) == null } != true) continue
+            val index = if (list == "playlists") read.index else read.videoIndex
+            for (pid in index.items.map { it.id } + index.gone.map { it.id }) openDoc(id, newest, "$one:$pid")?.let { docs["$one:$pid"] = it }
         }
         return docs
     }
