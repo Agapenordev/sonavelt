@@ -3,7 +3,7 @@
 The same app on your phone, with both sides. **YouTube**: a home feed, your channels, playlists, history, comments and
 subtitles, and what you have on YouTube brought along from a Google Takeout file or a channel's link. **Music**: songs,
 internet radio and your own files, with synced lyrics, picks that learn from what you play, Discover (your artists, new
-songs and albums) and playlists imported from Spotify, YouTube or a file. Both sync with the desktop. Kotlin and Jetpack Compose; playback through Media3
+songs and albums) and playlists imported from Spotify, YouTube or a file. Both sync with the desktop. In the car, Android Auto shows your picks, library and stations. Kotlin and Jetpack Compose; playback through Media3
 (ExoPlayer), YouTube through [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor).
 
 Download `sonavelt-android.apk` from the [latest release](https://github.com/Agapenordev/sonavelt/releases/latest).
@@ -29,6 +29,11 @@ write the list again from an empty cache (a full one hides files from it), and l
 ```bash
 GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 --rerun-tasks :app:testDebugUnitTest :app:assembleRelease
 ```
+
+## In a car
+
+Android Auto lists only apps from Google Play until you allow others: in its settings, tap the version ten times,
+then turn on *Unknown sources* in the developer settings, and choose Sonavelt under *Customize launcher*.
 
 ## License
 

@@ -35,8 +35,16 @@
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="androidx.media3.session.MediaLibraryService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+        <!-- Android Auto: the car browses through the service above and reads covers here -->
+        <meta-data android:name="com.google.android.gms.car.application" android:resource="@xml/automotive_app_desc" />
+        <provider
+            android:name=".CarCovers"
+            android:authorities="${applicationId}.covers"
+            android:exported="true" />
         <!-- the pairing-code scanner turns with the phone, like the rest of the app -->
         <activity
             android:name="com.journeyapps.barcodescanner.CaptureActivity"

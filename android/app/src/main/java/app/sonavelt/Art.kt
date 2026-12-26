@@ -101,6 +101,9 @@ object ArtCache {
         }.await()
     }
 
+    /** The artwork as a file, fetched first when it isn't there yet; null when it can't be had. */
+    suspend fun onDisk(t: Track): File? = file(t.key).let { f -> if (!f.exists()) get(t); f.takeIf { it.exists() } }
+
     /** Let go of the pictures in memory; they're on disk. */
     fun free() = mem.evictAll()
 

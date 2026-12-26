@@ -42,8 +42,8 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import java.io.File
@@ -230,18 +230,22 @@ private class Covers(private val other: BitmapLoader) : BitmapLoader by other {
 }
 
 @OptIn(UnstableApi::class)
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
     companion object {
-        private var session: MediaSession? = null
+        private var session: MediaLibrarySession? = null
 
         /** The notification and the lock screen show this player from now on. */
         fun follow(p: Player) { session?.let { if (it.player !== p) it.player = p } }
+
+        /** New picks are in: a car showing the old ones reads them again. */
+        fun newPicks() { session?.notifyChildrenChanged(CarTab.Home.id, Int.MAX_VALUE, null) }
     }
 
     override fun onCreate() {
         super.onCreate()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        session = MediaSession.Builder(this, SonaveltApp.state.leading).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(Covers(DataSourceBitmapLoader.Builder(this).build()))).build()
+        val app = SonaveltApp.state
+        session = MediaLibrarySession.Builder(this, app.leading, CarLibrary(app)).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(Covers(DataSourceBitmapLoader.Builder(this).build()))).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

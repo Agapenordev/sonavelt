@@ -2,11 +2,14 @@
 // long as the process, so playback, listening stats and the queue survive the screen closing.
 package app.sonavelt
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -44,6 +47,9 @@ import kotlin.math.log10
 import kotlin.math.max
 
 val VERSION: String = BuildConfig.VERSION_NAME
+
+/** What reading your own music needs. */
+val FILES = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
 
 fun unixNow() = System.currentTimeMillis() / 1000
 val GENRES = listOf("lofi", "jazz", "house", "techno", "synthwave", "chillout", "hiphop", "rock", "classical", "ambient", "reggae", "kpop", "metal", "afrobeat")
@@ -719,7 +725,17 @@ class AppState(val ctx: Context) {
 
     // ---------- sources ----------
 
-    fun scan() = task("local") { io { scanMusic(ctx) }.onSuccess { local = it } }
+    fun scan() = task("local") { readFiles() }
+
+    suspend fun readFiles() {
+        if (ctx.checkSelfPermission(FILES) == PackageManager.PERMISSION_GRANTED) io { scanMusic(ctx) }.onSuccess { local = it }
+    }
+
+    /** For the car: your own songs with these words, then YouTube's. */
+    suspend fun lookFor(words: String): List<Track> {
+        val own = findIn(sequenceOf<List<Track>>(raw.favorites, raw.recent, local) + raw.playlists.values.asSequence(), words).take(10)
+        return (own + io { YouTube.search(words, 24) }.getOrDefault(emptyList())).distinctBy { it.key }
+    }
 
     fun searchYouTube() {
         val q = ytQuery.trim()
@@ -1029,6 +1045,7 @@ class AppState(val ctx: Context) {
             changed()
             withContext(Dispatchers.IO) { built.save(homeFile) }
             home = built
+            PlaybackService.newPicks()
             warmHome()
         }
     }
@@ -1096,19 +1113,30 @@ class AppState(val ctx: Context) {
         findSimilar()
     }
 
-    private fun setQueue(list: List<Track>, i: Int, startMs: Long = 0) {
+    private fun setQueue(list: List<Track>, i: Int, startMs: Long = 0) = player.setMediaItems(items(list), i, startMs)
+
+    /** A list as the player takes it, in place of the queue. */
+    private fun items(list: List<Track>): List<MediaItem> {
         added = emptySet()
         list.forEach { registry[it.key] = it }
-        player.setMediaItems(list.map(::mediaItem), i, startMs)
+        return list.map(::mediaItem)
+    }
+
+    /** With shuffle on, a list plays in random order after the one you picked. */
+    private fun inOrder(list: List<Track>, i: Int): Pair<List<Track>, Int> =
+        if (shuffle && !list[i].isRadio) listOf(list[i]) + list.filterIndexed { k, _ -> k != i }.shuffled() to 0 else list to i
+
+    /** `playList` for the car, whose controller puts the songs in the player itself. */
+    fun lineUp(list: List<Track>, i: Int): Pair<List<MediaItem>, Int> {
+        lead(video = false)
+        waiting = false
+        return inOrder(list, i).let { (line, first) -> items(line) to first }
     }
 
     /** Play a whole list (library, favorites, playlist) starting at `i`. */
     fun playList(list: List<Track>, i: Int) {
         if (list.isEmpty()) return
-        if (shuffle && !list[i].isRadio) {
-            val rest = list.filterIndexed { k, _ -> k != i }.shuffled()
-            setQueue(listOf(list[i]) + rest, 0)
-        } else setQueue(list, i)
+        inOrder(list, i).let { (line, first) -> setQueue(line, first) }
         start()
     }
 

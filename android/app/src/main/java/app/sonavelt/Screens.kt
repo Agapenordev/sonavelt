@@ -468,15 +468,14 @@ private fun ImportCard(job: Importing) {
 @Composable
 fun LocalPage(app: AppState) {
     val ctx = LocalContext.current
-    val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
-    var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED) }
+    var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, FILES) == PackageManager.PERMISSION_GRANTED) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it; if (it) app.scan() }
-    LaunchedEffect(granted) { if (granted && app.local.isEmpty()) app.scan() else if (!granted) ask.launch(perm) }
+    LaunchedEffect(granted) { if (granted && app.local.isEmpty()) app.scan() else if (!granted) ask.launch(FILES) }
     Page {
         item {
             Header("Your files", count(app.local.size, "song"))
             if (!granted) {
-                Pill("Allow access to your music", app.accent, INK, Ic.FOLDER_SIMPLE) { ask.launch(perm) }
+                Pill("Allow access to your music", app.accent, INK, Ic.FOLDER_SIMPLE) { ask.launch(FILES) }
                 return@item
             }
             if (app.local.isNotEmpty()) PlayButtons(app, { app.local })
