@@ -627,9 +627,13 @@ pub fn artist_photos(names: Vec<String>) -> Vec<(String, ArtistPhoto)> {
 }
 
 fn deezer_artist(name: &str) -> Result<ArtistPhoto, String> {
+    let find = |name: &str| Ok::<_, String>(artist_match(&deezer("search/artist", &[("q", name), ("limit", "5")])?, name));
     // as the channel calls itself Deezer finds nothing: "LanaDelReyVEVO"
-    let name = crate::library::artist_key(name);
-    Ok(artist_match(&deezer("search/artist", &[("q", &name), ("limit", "5")])?, &name))
+    let key = crate::library::artist_key(name);
+    match find(name)? {
+        None if key != name.to_lowercase() => find(&key),
+        found => Ok(found),
+    }
 }
 
 /// The best-known artist of exactly that name with a real photo; a stranger with the same name

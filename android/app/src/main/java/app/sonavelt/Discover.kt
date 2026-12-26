@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 private val SEPARATORS = listOf(" x ", " & ", ", ", " feat. ", " feat ", " ft. ", " ft ", " vs ")
 
@@ -81,17 +82,29 @@ data class ArtistInfo(val name: String, val photo: String, val id: Long, val fan
 
 fun ArtistInfo.photoTrack() = picture(photo, name, name)
 
-private fun deezer(url: String): JSONObject? = fetchBytes(url, 10_000)?.let { runCatching { JSONObject(String(it)) }.getOrNull() }
+/** Asks Deezer's public catalog; null when it didn't answer. Asked too often it says so for a few seconds, which must
+ *  not pass for "nothing found". */
+private fun deezer(url: String): JSONObject? {
+    for (wait in listOf(2_000L, 4_000L, 0L)) {
+        val body = fetchBytes(url, 10_000)?.let { runCatching { JSONObject(String(it)) }.getOrNull() } ?: return null
+        if (body.optJSONArray("data") != null) return body
+        if (body.optJSONObject("error")?.optInt("code") != 4) return null
+        Thread.sleep(wait)
+    }
+    return null
+}
 
 /** Photos for these artists, by `artistKey`; null for a name that isn't a known artist (a channel, an
  *  uploader). Kept in the cache folder; a failed lookup is tried again next time. */
 fun artistPhotos(cache: File, names: List<String>): Map<String, ArtistInfo?> {
-    val file = File(cache, "artists-v2.json")
-    val saved: MutableMap<String, ArtistInfo?> = runCatching { Library.json.decodeFromString<Map<String, ArtistInfo?>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
+    fun read(name: String) = runCatching { Library.json.decodeFromString<Map<String, ArtistInfo?>>(File(cache, name).readText()) }.getOrNull()
+    val file = File(cache, "artists-v3.json")
+    // v2 also kept artists as unknown when Deezer had only been asked too often: those are asked for again
+    val saved = (read(file.name) ?: read("artists-v2.json").orEmpty().filterValues { it != null }).toMutableMap()
     val missing = names.filter { artistKey(it) !in saved }.distinctBy(::artistKey)
     val found = runBlocking(Dispatchers.IO) {
         missing.chunked(6).flatMap { batch ->
-            batch.map { name -> async { deezer(query("https://api.deezer.com/search/artist", "q" to name, "limit" to "5"))?.let { artistKey(name) to artistMatch(it, name) } } }.awaitAll()
+            batch.map { name -> async { runCatching { artistKey(name) to findArtist(name) }.getOrNull() } }.awaitAll()
         }.filterNotNull()
     }
     if (found.isNotEmpty()) {
@@ -99,6 +112,13 @@ fun artistPhotos(cache: File, names: List<String>): Map<String, ArtistInfo?> {
         runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString(saved)) }
     }
     return names.map(::artistKey).filter { it in saved }.associateWith { saved[it] }
+}
+
+/** Null for a name Deezer doesn't know; throws when it didn't answer. */
+private fun findArtist(name: String): ArtistInfo? {
+    fun find(q: String) = artistMatch(deezer(query("https://api.deezer.com/search/artist", "q" to q, "limit" to "5")) ?: throw IOException("Deezer didn't answer"), q)
+    // as the channel calls itself Deezer finds nothing: "LanaDelReyVEVO"
+    return find(name) ?: artistKey(name).takeIf { it != name.lowercase() }?.let(::find)
 }
 
 /** The best-known artist of exactly that name with a real photo; a stranger with the same name
