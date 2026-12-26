@@ -19,6 +19,7 @@ mod home;
 mod library;
 mod listens;
 mod lists;
+mod live;
 mod logo;
 mod mpris;
 mod outside;

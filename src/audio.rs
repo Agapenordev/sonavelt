@@ -491,7 +491,8 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     let mut cmd = crate::sources::tool("ffmpeg");
     // -nostats: no progress lines, so the last stderr line is the error
     cmd.args(["-hide_banner", "-nostats", "-loglevel", "info"]);
-    if input.starts_with("http") {
+    let live = crate::sources::is_live(input);
+    if input.starts_with("http") && !live {
         // some stations and CDNs refuse ffmpeg's default "Lavf" agent with 403
         let youtube = input.contains(".googlevideo.com/");
         cmd.args(["-user_agent", if youtube { "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1" } else { crate::sources::RADIO_UA }]);
@@ -505,43 +506,46 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     if pipe.is_some() || input.contains(".googlevideo.com/") {
         cmd.args(["-probesize", "32768", "-analyzeduration", "100000"]);
     }
-    let live = crate::sources::is_live(input);
     if seek > 0.0 && pipe.is_none() && !live {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     }
-    cmd.args(["-i", input, "-vn"]);
+    if live {
+        cmd.args(["-f", "aac", "-i", "pipe:0", "-vn"]);
+    } else {
+        cmd.args(["-i", input, "-vn"]);
+    }
     // A pipe can only seek by decoding up to the requested point.
     if seek > 0.0 && pipe.is_some() {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     }
-    if live {
-        // it says when each piece of sound was broadcast
-        cmd.args(["-copyts", "-af", "ashowinfo"]);
-    } else if let Some(f) = filter {
+    if let Some(f) = filter.filter(|_| !live) {
         cmd.args(["-af", f]);
     }
     cmd.args(["-f", "f32le", "-ac", &ch.to_string(), "-ar", &rate.to_string(), "pipe:1"]);
-    let stdin = pipe.map_or_else(Stdio::null, Stdio::from);
+    let stdin = if live { Stdio::piped() } else { pipe.map_or_else(Stdio::null, Stdio::from) };
     let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("can't start ffmpeg: {e}"))?;
 
     // ffmpeg's stderr carries the duration ("Duration: 00:03:21.05") and the last error line.
     let last_err = Arc::new(Mutex::new(String::new()));
     let (sh2, last_err2, stderr) = (sh.clone(), last_err.clone(), child.stderr.take().unwrap());
     let words = thread::spawn(move || {
-        let mut at = sh2.queued.load(Relaxed) as f64 / ch as f64 / rate as f64;
         read_stderr(BufReader::new(stderr), |line| {
-            if live && let Some((time, long)) = parse_aired(line) {
-                sh2.aired(at, time);
-                at += long;
-                return;
-            }
-            if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
+            if !live
+                && let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|s| s.split(',').next())
                 && let Some(secs) = parse_hms(d)
             {
                 sh2.duration_ms.store((secs * 1000.0) as u64, Relaxed);
             }
             *last_err2.lock().unwrap() = line.to_string();
         });
+    });
+
+    let _feed = child.stdin.take().map(|to| {
+        let (sh, mut at) = (sh.clone(), sh.queued.load(Relaxed) as f64 / ch as f64 / rate as f64);
+        crate::live::feed(input, None, to, move |time, long| {
+            sh.aired(at, time);
+            at += long;
+        })
     });
 
     // A read blocked on a silent server never looks at `cancelled`, so a watcher kills the child instead.
@@ -643,13 +647,6 @@ fn emit(line: &mut Vec<u8>, on_line: &mut impl FnMut(&str)) {
     line.clear();
 }
 
-/// When a piece of sound was broadcast and how long it is, in seconds, from the line ffmpeg writes about it.
-fn parse_aired(line: &str) -> Option<(f64, f64)> {
-    let said = |key| line.split_once(key)?.1.split_whitespace().next()?.parse::<f64>().ok();
-    let (time, samples, rate) = (said(" pts_time:")?, said(" nb_samples:")?, said(" rate:")?);
-    (rate > 0.0).then_some((time, samples / rate))
-}
-
 fn parse_hms(s: &str) -> Option<f64> {
     let mut parts = s.split(':');
     let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
@@ -699,10 +696,6 @@ mod tests {
         }
         assert_eq!(sh.broadcast.lock().unwrap().len(), 2, "one for the start and one for the gap");
         assert_eq!((sh.on_air(0.0), sh.on_air(1.25), sh.on_air(1.75)), (Some(500.0), Some(501.25), Some(511.75)));
-        let line =
-            "[Parsed_ashowinfo_0 @ 0x7ade] n:0 pts:3066391101 pts_time:69532.678027 fmt:fltp channels:2 chlayout:stereo rate:44100 nb_samples:1024 checksum:0";
-        assert_eq!(super::parse_aired(line), Some((69532.678027, 1024.0 / 44100.0)));
-        assert_eq!(super::parse_aired("  Duration: N/A, start: 69507.653033, bitrate: 132 kb/s"), None);
     }
 
     #[test]

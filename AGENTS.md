@@ -61,6 +61,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/takeout.rs` | Reading what you kept elsewhere: Google Takeout, FreeTube, NewPipe, LibreTube, Invidious and OPML files |
 | `src/channels.rs` | New videos of the channels you subscribed to (`~/.cache/sonavelt/new-videos.json`) |
 | `src/comments.rs` | The comments under a video, to read |
+| `src/live.rs` | A live stream fetched piece by piece for ffmpeg, which would ask for its whole list, up to an hour of it, again every second |
 | `src/subtitles.rs` | A video's subtitles: reading them, and which belong to a moment |
 | `src/video.rs` | The picture of a video: a second ffmpeg decodes it, and the sound is the clock |
 | `src/outside.rs` | Addresses others chose (a station's stream, logo and website): web addresses only, and never into the user's own network |
@@ -104,7 +105,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 - Asked too often, YouTube refuses for a while ("confirm you're not a bot"). Ask less, share answers (`player_answer`),
   fall back to yt-dlp, and say it plainly. Don't disguise the app or change its session to get around it.
 - A live stream comes in pieces (HLS), its sound and picture apart. Both carry the broadcast's clock: `Engine::position` is that time while it's
-  live, and the picture is decoded from there. No seeking, speed or kept place; `Watch::live` tells.
+  live, and the picture is decoded from there. No seeking, speed or kept place, but it can be paused and go back to live; `Watch::live` tells.
 - Videos are never mixed into the music: no video in Home, the queue or the picks, and no song in the feed.
 - yt-dlp always runs with its working directory set to the cache folder; interrupted downloads
   leave fragment files behind otherwise.

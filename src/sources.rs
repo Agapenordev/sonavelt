@@ -903,7 +903,8 @@ pub static WEB: std::sync::LazyLock<ureq::Agent> =
 /// For a video's bytes, which take as long as they take: only a silent server is given up on.
 pub static MEDIA: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
     let wait = std::time::Duration::from_secs(8);
-    ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout_connect(wait).timeout_read(wait).resolver(resolve).build()
+    // a live stream's sound and picture come from the same server, a piece of each at a time
+    ureq::AgentBuilder::new().user_agent(PLAYER_UA).timeout_connect(wait).timeout_read(wait).max_idle_connections_per_host(4).resolver(resolve).build()
 });
 
 /// Remembers addresses: where a DNS server is down each lookup takes many seconds, longer than a request may.
@@ -982,7 +983,7 @@ fn media_url(format: &Value) -> Option<String> {
     media(format["url"].as_str()?)
 }
 
-fn media(url: &str) -> Option<String> {
+pub fn media(url: &str) -> Option<String> {
     let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
     (host.ends_with(".googlevideo.com") && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) && !url.contains(char::is_whitespace))
         .then(|| url.to_owned())

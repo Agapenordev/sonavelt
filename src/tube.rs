@@ -101,8 +101,8 @@ struct Watch {
     talk: Talk,
     /// When where you stopped was last kept
     kept: Instant,
-    /// Since when it's paused
-    paused: Instant,
+    /// When a live stream's sound began here, and where the broadcast was then
+    began: Option<(Instant, f64)>,
     /// The subtitles asked for, by their language; no cues until they're here
     subtitles: Option<(String, Vec<Cue>)>,
 }
@@ -118,6 +118,10 @@ impl Watch {
     fn live(&self) -> bool {
         // what the sound says counts: a list may be old, and a link says nothing
         self.engine.as_ref().filter(|e| e.elapsed_audio() > 0.0).map_or(self.clip.live, |e| e.live())
+    }
+    /// What's playing of a live stream was a while ago: it was paused.
+    fn behind(&self) -> bool {
+        self.live() && self.began.is_some_and(|(since, at)| since.elapsed().as_secs_f64() - (self.position() - at) > 5.0)
     }
     fn chapters(&self) -> &[Chapter] {
         self.page.as_ref().and_then(|p| p.as_ref().ok()).map_or(&[], |p| &p.chapters)
@@ -142,6 +146,8 @@ impl Tube {
 /// What a click on a page asks for, done once it's drawn.
 pub(crate) enum Do {
     Toggle,
+    /// What's happening now in a live stream
+    Live,
     Seek(f64),
     /// A time read on the page: there, with the picture in view
     Show(f64),
@@ -212,6 +218,19 @@ fn seek_bar(ui: &mut Ui, w: f32, at: f64, length: f64, chapters: &[Chapter]) -> 
         }
     }
     jump.map(|f| f as f64 * length)
+}
+
+/// "Live", or the way back there once it was paused. True when that was clicked.
+fn live_label(ui: &mut Ui, behind: bool, size: f32, color: Color32) -> bool {
+    if !behind {
+        ui.label(RichText::new("Live").size(size).color(color));
+        // paused, nothing else brings the moment it's behind
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        return false;
+    }
+    let label = |color| RichText::new(format!("Back to live  {}", icon::SKIP_FORWARD)).size(size).color(color);
+    let hovered = ui.ctx().read_response(ui.next_auto_id()).is_some_and(|r| r.hovered());
+    ui.add(egui::Label::new(label(if hovered { TEXT } else { TEXT2 })).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Where to go on with a video: from the start after a few seconds of it, or once it was nearly over.
@@ -492,12 +511,7 @@ impl App {
     /// The music starts: the video waits.
     pub(crate) fn pause_video(&mut self) {
         self.tube.lead = false;
-        if let Some(w) = &mut self.tube.watch
-            && let Some(e) = &w.engine
-        {
-            if !e.paused() {
-                w.paused = Instant::now();
-            }
+        if let Some(e) = self.tube.watch.as_ref().and_then(|w| w.engine.as_ref()) {
             e.set_paused(true);
         }
     }
@@ -558,7 +572,7 @@ impl App {
             up: false,
             talk: Talk::default(),
             kept: Instant::now(),
-            paused: Instant::now(),
+            began: None,
             subtitles: None,
         });
         if self.lib.settings.dislikes {
@@ -597,14 +611,10 @@ impl App {
 
     pub(crate) fn toggle_video(&mut self) {
         let Some(w) = &mut self.tube.watch else { return };
-        let (play, live) = (!w.playing(), w.live());
+        let play = !w.playing();
         if let Some(e) = &mut w.engine {
-            // a live stream has moved on after a while, and goes on with what's happening now
-            if w.ended || live && play && w.paused.elapsed() > Duration::from_secs(10) {
+            if w.ended {
                 e.restart(0.0);
-            }
-            if !play {
-                w.paused = Instant::now();
             }
             e.set_paused(!play);
         }
@@ -625,6 +635,17 @@ impl App {
         if let Some(e) = &mut w.engine {
             e.seek(to);
         }
+    }
+
+    /// To what's happening now in a live stream.
+    fn go_live(&mut self) {
+        let Some(w) = &mut self.tube.watch else { return };
+        (w.ended, w.began) = (false, None);
+        if let Some(e) = &mut w.engine {
+            e.restart(0.0);
+            e.set_paused(false);
+        }
+        self.pause_music();
     }
 
     pub(crate) fn skip_video(&mut self, by: f64) {
@@ -701,6 +722,9 @@ impl App {
                 w.clip.length = e.duration().unwrap_or(0.0);
             }
         }
+        if w.began.is_none() && w.live() && w.engine.as_ref().is_some_and(|e| e.elapsed_audio() > 0.0) {
+            w.began = Some((Instant::now(), w.position()));
+        }
         // its page is off the screen: the sound goes on alone
         if w.picture.is_some() && w.seen.elapsed() > Duration::from_secs(5) {
             w.picture = None;
@@ -765,6 +789,7 @@ impl App {
     pub(crate) fn act(&mut self, what: Do) {
         match what {
             Do::Toggle => self.toggle_video(),
+            Do::Live => self.go_live(),
             Do::Seek(to) => self.seek_video(to),
             Do::Show(at) => {
                 self.seek_video(at);
@@ -1208,8 +1233,13 @@ impl App {
                         }
                     }
                     ui.add_space(8.0);
-                    let times = if live { "Live".into() } else { format!("{}  /  {}", fmt_time(at), fmt_time(length)) };
-                    ui.label(RichText::new(times).size(13.0).color(TEXT));
+                    if live {
+                        if live_label(ui, w.behind(), 13.0, TEXT) {
+                            act = Some(Do::Live);
+                        }
+                    } else {
+                        ui.label(RichText::new(format!("{}  /  {}", fmt_time(at), fmt_time(length))).size(13.0).color(TEXT));
+                    }
                     let aside = chapter_at(w.chapters(), at).map(|c| &c.title).or(full.then_some(&w.clip.title));
                     if let Some(words) = aside {
                         ui.add_space(12.0);
@@ -1388,7 +1418,7 @@ impl App {
     pub(crate) fn video_dock(&mut self, ui: &mut Ui, left: Rect, center: Rect, right: Rect) {
         let Some(w) = &self.tube.watch else { return };
         let (clip, playing, loading, at, length) = (w.clip.clone(), w.playing(), w.loading(), w.position(), w.duration());
-        let live = w.live();
+        let (live, behind) = (w.live(), w.behind());
         let mut act = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             let r = Rect::from_center_size(pos2(left.left() + 44.0, left.center().y), vec2(88.0, 50.0));
@@ -1417,7 +1447,9 @@ impl App {
                 }
             });
             if live {
-                ui.vertical_centered(|ui| ui.label(RichText::new("Live").size(12.0).color(MUTED)));
+                if ui.vertical_centered(|ui| live_label(ui, behind, 12.0, MUTED)).inner {
+                    act = Some(Do::Live);
+                }
                 return;
             }
             ui.horizontal(|ui| {
