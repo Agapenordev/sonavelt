@@ -563,7 +563,12 @@ impl App {
                 let mut open = None;
                 if !own.is_empty() {
                     let top = ui.cursor().top() + 28.0;
-                    home::section(ui, "Your albums", "From your music folder", rise(ui, since, 0));
+                    home::section(
+                        ui,
+                        "Your albums",
+                        if subsonic::connected() { "From your music folder and server" } else { "From your music folder" },
+                        rise(ui, since, 0),
+                    );
                     if own.len() > 1 {
                         let line = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right() - 12.0, top + 40.0));
                         let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));

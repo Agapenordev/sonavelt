@@ -349,7 +349,7 @@ fn after(now: u64, t: u64) -> u64 {
 }
 
 fn is_local(key: &str) -> bool {
-    key.starts_with("l:")
+    key.starts_with("l:") || key.starts_with("s:")
 }
 
 pub fn entry_of(t: &Track, id: String) -> TrackEntry {
@@ -790,7 +790,7 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
     let mut plays: Vec<&TrackEntry> = merged.recent.items.iter().collect();
     plays.sort_by(|a, b| newest_first((a.at, &a.id), (b.at, &b.id)));
     let mut recent: Vec<Track> = plays.into_iter().filter_map(whole).collect();
-    for (i, t) in lib.recent.iter().enumerate().filter(|(_, t)| matches!(t.source, Source::Local(_))) {
+    for (i, t) in lib.recent.iter().enumerate().filter(|(_, t)| t.source.own()) {
         recent.insert(i.min(recent.len()), t.clone());
     }
     // the saved place belongs to the last song played here
@@ -814,7 +814,7 @@ pub fn apply(merged: &Docs, lib: &mut Library) {
             let by_id: HashMap<&str, &TrackEntry> = l.set.items.iter().map(|t| (t.id.as_str(), t)).collect();
             l.order.iter().filter_map(|id| track(by_id.get(id.as_str())?, base(id))).collect()
         });
-        for (i, t) in old.iter().enumerate().filter(|(_, t)| matches!(t.source, Source::Local(_))) {
+        for (i, t) in old.iter().enumerate().filter(|(_, t)| t.source.own()) {
             tracks.insert(i.min(tracks.len()), t.clone());
         }
         playlists.insert(e.name.clone(), tracks);
@@ -1518,7 +1518,8 @@ mod tests {
     fn local_files_never_sent_and_stay_put() {
         let mut lib = Library::default();
         lib.playlists.insert("P".into(), vec![local("/a"), yt("b")]);
-        lib.favorites = vec![local("/f"), yt("f")];
+        let served = Track { source: Source::Server("s1".into()), ..local("") };
+        lib.favorites = vec![local("/f"), yt("f"), served.clone()];
         lib.feedback.hidden = vec!["l:/h".into(), "y:h".into()];
         lib.feedback.hidden_artists.push("l:artist".into());
         lib.feedback.hidden_genres.push("l:genre".into());
@@ -1534,7 +1535,7 @@ mod tests {
         l.set.items.push(t("y:c", 6));
         apply(&merged, &mut lib);
         assert_eq!(lib.playlists["P"], vec![local("/a"), yt("b"), yt("c")]);
-        assert_eq!(lib.favorites, vec![local("/f"), yt("f")]);
+        assert_eq!(lib.favorites, vec![local("/f"), yt("f"), served]);
         assert_eq!(lib.feedback.hidden, ["l:/h", "y:h"]);
         assert_eq!(lib.feedback.hidden_artists, ["l:artist"]);
         assert_eq!(lib.feedback.hidden_genres, ["l:genre"]);

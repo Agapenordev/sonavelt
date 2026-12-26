@@ -570,6 +570,7 @@ fn fetch(t: &Track, size: u32) -> Option<(image::DynamicImage, bool)> {
             names.iter().find_map(|n| get(&format!("https://i.ytimg.com/vi/{id}/{n}.jpg"))).map(real)
         }
         Source::Radio(stream) => station_logo(t, stream),
+        Source::Server(_) => get(&crate::subsonic::cover(t.art.as_deref()?, size)?).map(real),
         Source::Local(p) => {
             let out = crate::sources::tool("ffmpeg")
                 .args(["-v", "error", "-i"])

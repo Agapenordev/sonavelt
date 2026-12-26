@@ -32,7 +32,7 @@ impl Playing {
     /// Nothing for a file: the other device doesn't have it.
     pub fn of(queue: &[Track], qpos: usize, position: f64) -> Option<Self> {
         let from = qpos.saturating_sub(BEFORE);
-        let shared = |t: &&Track| !matches!(t.source, Source::Local(_));
+        let shared = |t: &&Track| !t.source.own();
         queue.get(qpos).filter(shared)?;
         let index = queue[from..qpos].iter().filter(shared).count();
         let queue = queue[from..].iter().filter(shared).take(QUEUE).map(|t| entry_of(t, t.key())).collect();

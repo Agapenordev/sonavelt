@@ -11,6 +11,15 @@ pub enum Source {
     Local(#[serde(serialize_with = "lossy_path")] PathBuf),
     YouTube(String),
     Radio(String),
+    /// A song on your music server, by its id there (`subsonic.rs`).
+    Server(String),
+}
+
+impl Source {
+    /// Your own music, which only this device knows where to find: it isn't synced.
+    pub fn own(&self) -> bool {
+        matches!(self, Source::Local(_) | Source::Server(_))
+    }
 }
 
 fn lossy_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
@@ -74,6 +83,7 @@ impl Track {
             Source::Local(p) => format!("l:{}", p.display()),
             Source::YouTube(id) => format!("y:{id}"),
             Source::Radio(u) => format!("r:{u}"),
+            Source::Server(id) => format!("s:{id}"),
         }
     }
     pub fn is_radio(&self) -> bool {
@@ -976,7 +986,8 @@ impl Library {
     /// Whether a song plays without a connection: your files and downloaded songs.
     pub fn offline_ok(&self, t: &Track) -> bool {
         match &t.source {
-            Source::Local(_) => true,
+            // a server at home plays without the internet
+            Source::Local(_) | Source::Server(_) => true,
             Source::YouTube(_) => self.downloads.iter().any(|d| d.source == t.source),
             Source::Radio(_) => false,
         }
@@ -1049,7 +1060,7 @@ impl Library {
         // your files count apart: they don't sync, and shouldn't push out what does
         let mut kept = [0, 0];
         self.recent.retain(|r| {
-            let n = &mut kept[matches!(r.source, Source::Local(_)) as usize];
+            let n = &mut kept[r.source.own() as usize];
             *n += 1;
             *n <= RECENT
         });
@@ -1151,6 +1162,7 @@ pub fn to_m3u(tracks: &[Track]) -> String {
             Source::Local(p) => p.display().to_string(),
             Source::YouTube(id) => format!("https://www.youtube.com/watch?v={id}"),
             Source::Radio(url) => url.clone(),
+            Source::Server(id) => format!("s:{id}"),
         };
         let secs = t.duration.map_or(-1, |d| d.round() as i64); // -1: unknown length, per the format
         out += &format!("#EXTINF:{secs},{} - {}\n{at}\n", t.artist, t.title);
@@ -1182,6 +1194,8 @@ pub fn from_m3u(text: &str) -> Vec<Track> {
             Source::YouTube(id.to_owned())
         } else if line.starts_with("http://") || line.starts_with("https://") {
             Source::Radio(line.to_owned())
+        } else if let Some(id) = line.strip_prefix("s:") {
+            Source::Server(id.to_owned())
         } else {
             Source::Local(PathBuf::from(line))
         };

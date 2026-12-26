@@ -30,6 +30,7 @@ mod rtl;
 mod side;
 mod single;
 mod sources;
+mod subsonic;
 mod subtitles;
 mod sync;
 mod takeout;
@@ -247,6 +248,9 @@ enum Msg {
     /// Songs sent to ListenBrainz and whose token was checked there, with the token.
     Listens(String, listens::Sent),
     ListensJoined(String, Result<String, String>),
+    /// The music server was read, and whether its songs changed; one was connected.
+    Server(Result<bool, String>),
+    ServerJoined(Result<(), String>),
     /// Videos for a list, and whether they go after the ones already shown.
     Videos(tube::List, bool, Result<youtube::Found, String>),
     VideoPage(String, Result<youtube::Page, String>),
@@ -580,6 +584,7 @@ struct App {
     sync: Option<sync::SyncState>,
     elsewhere: elsewhere::Elsewhere,
     listens: listens::Listens,
+    server: subsonic::Form,
     sync_status: SyncStatus,
     /// When the next sync starts.
     sync_due: Instant,
@@ -669,6 +674,7 @@ impl App {
             sync,
             elsewhere: Default::default(),
             listens: listens::Listens::load(),
+            server: Default::default(),
             sync_status,
             sync_due: Instant::now() + Duration::from_secs(3),
             sync_confirm: None,
@@ -811,7 +817,9 @@ impl App {
         if let Some(note) = aside_note.or(sync_note) {
             app.toast(note);
         }
+        subsonic::load();
         app.scan();
+        app.server_refresh();
         if !app.lib.downloads.is_empty() {
             let saved = app.lib.downloads.clone();
             app.spawn("check-downloads", move || check_downloads(saved));
@@ -903,7 +911,8 @@ impl App {
     fn scan(&mut self) {
         let dir = self.lib.music_dir.clone();
         self.spawn("local", move || {
-            let files = sources::scan_folder(&dir);
+            let mut files = sources::scan_folder(&dir);
+            files.extend(subsonic::songs());
             let albums = discover::own_albums(&files);
             Msg::Local(files.into_iter().map(|f| f.track).collect(), albums)
         });
@@ -1068,10 +1077,10 @@ impl App {
         let input = song_input(&self.lib, &mut self.warm, &t);
         match input {
             Some(input) => engine.start(input, if t.is_radio() { 0.0 } else { at }),
-            // saved before stations had to be on the web
             None => {
                 engine.stop();
-                self.toast("This station has no web address");
+                // saved before stations had to be on the web
+                self.toast(if t.is_radio() { "This station has no web address" } else { "Your music server isn't connected" });
             }
         }
         self.station_retried = false;
@@ -2290,6 +2299,8 @@ impl App {
                     }
                 }
                 Msg::Listens(token, sent) => self.listens_sent(&token, sent),
+                Msg::Server(changed) => self.server_read(changed),
+                Msg::ServerJoined(joined) => self.server_joined(joined),
                 Msg::ListensJoined(token, user) => self.listens_joined(token, user),
                 Msg::SyncPublished(accepted) => {
                     self.busy.remove("sync");
@@ -2358,6 +2369,9 @@ impl App {
                 self.session_heard.1 = true;
                 let t = t.clone();
                 self.lib.listened_to(&t);
+                if let Source::Server(id) = &t.source {
+                    subsonic::played(id);
+                }
             }
             if let Some(t) = self.current.clone() {
                 self.listen_tick(&t, self.session_heard.0);
@@ -2396,7 +2410,9 @@ impl App {
             if let Some(err) = e.take_error() {
                 e.stop();
                 if !self.station_fallback() {
-                    self.toast(format!("Can't play: {err}"));
+                    // what ffmpeg says of a server has its address in it, with the sign-in
+                    let server = matches!(self.current.as_ref().map(|t| &t.source), Some(Source::Server(_)));
+                    self.toast(if server { "Your music server didn't play it".into() } else { format!("Can't play: {err}") });
                 }
             } else if e.ended() && !self.tube.lead {
                 let station = self.current.as_ref().is_some_and(Track::is_radio);
@@ -4769,6 +4785,7 @@ fn song_input(lib: &Library, warm: &mut HashMap<String, (sources::Address, Insta
     Some(match &t.source {
         Source::Local(p) => audio::Input::FileOrUrl(p.display().to_string()),
         Source::Radio(u) => audio::Input::FileOrUrl(outside::is_web(u).then(|| u.clone())?),
+        Source::Server(id) => audio::Input::FileOrUrl(subsonic::stream(id)?),
         Source::YouTube(id) => {
             if let Some(path) = lib.download_path(t) {
                 return Some(audio::Input::FileOrUrl(path.to_string_lossy().into()));
@@ -6415,7 +6432,7 @@ impl App {
                         let path = first.split(['?', '#']).next().unwrap_or(first).to_lowercase();
                         [".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico"].iter().any(|e| path.ends_with(e)).then(|| first.to_string())
                     }),
-                    Source::Local(_) => None,
+                    Source::Local(_) | Source::Server(_) => None,
                 };
                 let length = if t.is_radio() { None } else { self.duration() };
                 mpris::Now { status, id: self.play_gen, title, artist, album, art, length, volume: self.lib.volume as f64 }
@@ -7070,6 +7087,7 @@ impl App {
                                     };
                                     if music {
                                         row(ui, "Music folder", "", &mut folder);
+                                        self.server_row(ui);
                                         row(ui, "Find missing covers", "By artist and album, from Deezer", |ui| toggle(ui, &mut self.lib.settings.find_covers));
                                     }
                                     if rescan {

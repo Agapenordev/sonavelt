@@ -29,7 +29,7 @@ impl Listen {
         let (artist, title) = match t.source {
             Source::Radio(_) => return None,
             Source::YouTube(_) => sources::clean_title(t),
-            Source::Local(_) => (t.artist.clone(), t.title.clone()),
+            Source::Local(_) | Source::Server(_) => (t.artist.clone(), t.title.clone()),
         };
         let named = !artist.trim().is_empty() && !title.trim().is_empty();
         named.then(|| Self { at, title, artist, album: t.album.clone().filter(|a| !a.is_empty()), length: t.duration })

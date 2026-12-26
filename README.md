@@ -87,7 +87,7 @@ engine inside. The Android app is Kotlin.
 
 <img src="docs/sonavelt-desktop.webp" width="100%" alt="The music side of Sonavelt: playlists on the left, two rows of personalized picks and the play queue on the right">
 
-- **Songs, radio and your own files in one queue.** Search YouTube for a song, tune in to thousands of stations or point Sonavelt at your music folder.
+- **Songs, radio and your own files in one queue.** Search YouTube for a song, tune in to thousands of stations or point Sonavelt at your music folder or your own Navidrome server.
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.

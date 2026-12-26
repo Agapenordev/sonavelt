@@ -104,7 +104,7 @@ fn by_album(songs: &[Track], own: &[Group]) -> Vec<Shelved> {
 fn shelve(songs: &[Track], own: &[Group], theirs: Option<&Vec<sources::AlbumPick>>) -> Vec<Shelved> {
     let plain = |t: &str| sources::without_edition(t).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let mut albums = by_album(songs, own);
-    let filed = |a: &Shelved| a.songs.iter().any(|t| matches!(t.source, Source::Local(_)));
+    let filed = |a: &Shelved| a.songs.iter().any(|t| t.source.own());
     albums.retain(|a| filed(a) || a.songs.len() > 1 && theirs.is_some_and(|all| !all.iter().any(|b| plain(&b.title) == plain(&a.name))));
     let have: HashSet<String> = albums.iter().map(|a| plain(&a.name)).collect();
     let others = theirs.into_iter().flatten().filter(|a| !have.contains(&plain(&a.title)));

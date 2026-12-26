@@ -112,6 +112,8 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - **Continue on another device.** With sync on, Home offers what your other device was playing: the same queue, at the same
   place in the song.
 - **ListenBrainz.** Keep a listening history there, if you connect it.
+- **Your music server.** Navidrome, or another that speaks the Subsonic API: its songs join your own in Albums, Artists and
+  search.
 - **A song goes on after a dropped connection,** and so does a station.
 - **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out and its checksum list carries yt-dlp's own signature.
 
