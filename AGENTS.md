@@ -156,7 +156,8 @@ The look is deliberate. Keep it.
   sight and does nothing: ask `music()` or `youtube()` before showing, loading or playing anything of it.
 - A heart keeps an album, a mix or a playlist; a plus adds songs or makes something new. Both are icons without words.
 - Other scripts and newer emoji have fonts of their own in `assets/fonts`, only the characters the main ones lack: Arabic, European
-  (Greek, Cyrillic), Hebrew, Thai, Devanagari, EastAsian, Emoji and Symbols.
+  (Greek, Cyrillic), Hebrew, Thai, Devanagari, Emoji and Symbols, and on Linux, where the system may have none, also EastAsian and one each for
+  Bengali, Gujarati, Gurmukhi, Tamil, Telugu, Kannada, Malayalam, Sinhala, Khmer, Lao, Myanmar, Georgian, Armenian and Ethiopic.
 - Spacing on a 4 px grid. Hover and press feedback through `animate_bool_with_time`, about 0.15 s.
 - No line of explanation under a setting or a title that says it all; longer help belongs in the wiki.
 - An empty place never says so in text ("No videos yet"): it shows a scene from `empty.rs` (`Empty.kt` on Android) that acts out what belongs

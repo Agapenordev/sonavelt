@@ -57,7 +57,7 @@ pub fn system_fonts() -> &'static [(String, Vec<u8>, u32)] {
             }
         }
         #[cfg(windows)]
-        for name in ["malgun.ttf", "YuGothM.ttc", "msyh.ttc", "segoeui.ttf", "Nirmala.ttf", "Nirmala.ttc", "LeelawUI.ttf"] {
+        for name in ["malgun.ttf", "YuGothM.ttc", "msyh.ttc", "segoeui.ttf", "Nirmala.ttf", "Nirmala.ttc", "LeelawUI.ttf", "mmrtext.ttf", "ebrima.ttf"] {
             files.push(format!(r"C:\Windows\Fonts\{name}"));
         }
         let mut seen = std::collections::HashSet::new();

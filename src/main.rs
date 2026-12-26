@@ -6143,9 +6143,6 @@ fn style(ctx: &egui::Context) {
         // the ones egui's own don't have
         ("emoji", &include_bytes!("../assets/fonts/Emoji.ttf")[..]),
         ("symbols", &include_bytes!("../assets/fonts/Symbols.ttf")[..]),
-        // Windows always has fonts for these
-        #[cfg(not(windows))]
-        ("east-asian", &include_bytes!("../assets/fonts/EastAsian.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
     }
@@ -6154,8 +6151,28 @@ fn style(ctx: &egui::Context) {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.clone());
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().extend(["hebrew", "thai", "devanagari", "emoji", "symbols", "Hack"].map(String::from));
-    if cfg!(not(windows)) {
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("east-asian".into());
+    // Windows always has fonts for these
+    #[cfg(not(windows))]
+    for (name, bytes) in [
+        // version 2 of Noto's: egui doesn't join all the letters of version 3
+        ("bengali", &include_bytes!("../assets/fonts/Bengali.ttf")[..]),
+        ("gujarati", &include_bytes!("../assets/fonts/Gujarati.ttf")[..]),
+        ("gurmukhi", &include_bytes!("../assets/fonts/Gurmukhi.ttf")[..]),
+        ("tamil", &include_bytes!("../assets/fonts/Tamil.ttf")[..]),
+        ("telugu", &include_bytes!("../assets/fonts/Telugu.ttf")[..]),
+        ("kannada", &include_bytes!("../assets/fonts/Kannada.ttf")[..]),
+        ("malayalam", &include_bytes!("../assets/fonts/Malayalam.ttf")[..]),
+        ("sinhala", &include_bytes!("../assets/fonts/Sinhala.ttf")[..]),
+        ("khmer", &include_bytes!("../assets/fonts/Khmer.ttf")[..]),
+        ("lao", &include_bytes!("../assets/fonts/Lao.ttf")[..]),
+        ("myanmar", &include_bytes!("../assets/fonts/Myanmar.ttf")[..]),
+        ("georgian", &include_bytes!("../assets/fonts/Georgian.ttf")[..]),
+        ("armenian", &include_bytes!("../assets/fonts/Armenian.ttf")[..]),
+        ("ethiopic", &include_bytes!("../assets/fonts/Ethiopic.ttf")[..]),
+        ("east-asian", &include_bytes!("../assets/fonts/EastAsian.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push(name.into());
     }
     // before egui's own, which is thin and has Greek and Cyrillic too
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -7812,6 +7829,44 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows has fonts of its own for most of these.
+    #[cfg(not(windows))]
+    #[test]
+    fn titles_in_other_scripts_have_letters() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for title in [
+            "আমার সোনার বাংলা",
+            "ગુજરાતી ગીત",
+            "ਪੰਜਾਬੀ ਗੀਤ",
+            "தமிழ் பாடல்",
+            "తెలుగు పాట",
+            "ಕನ್ನಡ ಹಾಡು",
+            "മലയാളം പാട്ട്",
+            "සිංහල ගීත",
+            "ចម្រៀងខ្មែរ",
+            "ເພງລາວ",
+            "မြန်မာသီချင်း",
+            "ქართული სიმღერა",
+            "Հայկական երգ",
+            "የአማርኛ ዘፈን",
+            "हिन्दी गाना",
+            "เพลงไทย",
+            "שיר עברי",
+            "أغنية",
+            "Песня",
+            "日本の歌",
+        ] {
+            for family in [FontFamily::Proportional, semibold(), serif()] {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&FontId::new(14.0, family.clone()), title)), "{title} in {family}");
+            }
+        }
+        // the র goes under the প. Noto's Bengali 3 leaves it beside, so the font is version 2
+        let width = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), FontId::proportional(40.0), TEXT).size().x);
+        assert!(width("প্র") < width("পর") - 10.0);
+    }
 
     #[test]
     fn sync_line_says_what_matters_most() {
