@@ -40,6 +40,29 @@ pub(crate) fn singers(songs: &[Track]) -> HashMap<String, usize> {
     known
 }
 
+/// The titles that have it the other way around, "Applause - Lady Gaga" on someone else's channel: nobody goes by the
+/// name before the dash, or hardly anyone does next to the one after it. Counts for `singer`, as `fans` has it.
+fn turned(songs: &[Track], known: &mut HashMap<String, usize>, fans: impl Fn(&str) -> u64) {
+    let channels: HashSet<String> = songs.iter().map(|t| library::artist_key(main_name(&shown(t).1))).collect();
+    for t in songs {
+        let title = shown(t).0;
+        let Some((a, b)) = dashed(&title).map(|(a, b)| (library::artist_key(main_name(a)), library::artist_key(main_name(b)))) else { continue };
+        if !channels.contains(&a) && fans(&b) > (fans(&a) * 100).max(50_000) {
+            let n = known.get(&a).copied().unwrap_or(0) + 1;
+            let b = known.entry(b).or_default();
+            *b = n.max(*b);
+        }
+    }
+}
+
+/// Which of these names, in small letters with their keys, a title has in it as whole words.
+fn named_in<'a>(title: &str, names: &'a [(String, String)]) -> Option<&'a str> {
+    let title = title.to_lowercase();
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    let has = |name: &str| title.match_indices(name).any(|(i, _)| edge(title[..i].chars().next_back()) && edge(title[i + name.len()..].chars().next()));
+    names.iter().filter(|(name, _)| has(name)).max_by_key(|(name, _)| name.len()).map(|(_, key)| key.as_str())
+}
+
 /// The two sides of "A - B (extra)", B without what follows it.
 fn dashed(title: &str) -> Option<(&str, &str)> {
     let (a, b) = [" - ", " – ", " — "].iter().find_map(|d| title.split_once(d))?;
@@ -73,7 +96,7 @@ fn photo_track(a: &sources::ArtistInfo) -> Track {
 }
 
 /// A release's cover, as a track the artwork cache can load.
-fn cover_track(a: &sources::AlbumPick) -> Option<Track> {
+pub(crate) fn cover_track(a: &sources::AlbumPick) -> Option<Track> {
     let url = a.cover.clone()?;
     Some(Track {
         title: a.title.clone(),
@@ -86,6 +109,7 @@ fn cover_track(a: &sources::AlbumPick) -> Option<Track> {
 }
 
 /// One artist or album on a Discover grid.
+#[derive(Clone)]
 pub(crate) struct Group {
     pub(crate) name: String,
     meta: String,
@@ -108,9 +132,31 @@ impl Group {
 pub(crate) struct Yours {
     as_of: u64,
     pub(crate) songs: Vec<Track>,
-    /// How often each name turns up, for `singer`
-    pub(crate) known: HashMap<String, usize>,
+    /// Whose each of the songs is, by the artist's key
+    pub(crate) by: Vec<String>,
     artists: Vec<Group>,
+}
+
+/// The search on the Artists page.
+#[derive(Default)]
+pub(crate) struct ArtistSearch {
+    typed: String,
+    since: f64,
+    asked: String,
+    /// The words `found` is for
+    pub(crate) of: String,
+    pub(crate) found: Vec<sources::ArtistInfo>,
+}
+
+impl ArtistSearch {
+    fn waiting(&self) -> bool {
+        self.of != self.typed
+    }
+
+    /// Whether these words are still the ones looked for.
+    pub(crate) fn asked(&self, words: &str) -> bool {
+        self.asked == words
+    }
 }
 
 /// Group `songs` by `by`, biggest group first, keeping each group's songs in order.
@@ -179,6 +225,41 @@ impl App {
             .collect()
     }
 
+    /// Everything you listened to, also what is no longer in your history: that keeps the last fifty.
+    fn heard_songs(&self) -> Vec<Track> {
+        let mut songs = self.your_songs();
+        let seen: HashSet<String> = songs.iter().map(Track::key).collect();
+        let before = self.heard.iter().filter(|(key, _)| self.lib.plays.contains_key(*key) && !seen.contains(*key));
+        let mut before: Vec<&Track> = before.filter_map(|(_, t)| t.as_ref()).collect();
+        before.sort_by_cached_key(|t| (std::cmp::Reverse(self.lib.plays[&t.key()]), t.key()));
+        songs.extend(before.into_iter().cloned());
+        songs
+    }
+
+    /// Asks what the songs were that you played before the ones in your history: of those only the ids are kept.
+    pub(crate) fn find_heard(&mut self) {
+        let seen: HashSet<String> = self.your_songs().iter().map(Track::key).collect();
+        let mut ids: Vec<(&String, &u32)> = self.lib.plays.iter().filter(|(k, _)| k.starts_with("y:") && !seen.contains(*k)).collect();
+        if self.busy.contains("heard") || ids.iter().all(|(k, _)| self.heard.contains_key(*k)) {
+            return;
+        }
+        ids.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), *k));
+        let ids: Vec<String> = ids.into_iter().take(1000).map(|(k, _)| k[2..].to_owned()).collect();
+        self.spawn("heard", move || Msg::PlayedBefore(sources::heard(ids)));
+    }
+
+    /// `singers`, with the titles that have the artist last.
+    fn known_singers(&self, songs: &[Track]) -> HashMap<String, usize> {
+        let mut known = singers(songs);
+        turned(songs, &mut known, |key| self.artist_photos.get(key).and_then(|a| a.as_ref()).map_or(0, |a| a.fans));
+        known
+    }
+
+    /// An artist's key by the name they go by: "LanaDelReyVEVO" is Lana Del Rey.
+    pub(crate) fn proper_key(&self, name: &str) -> String {
+        self.artist_photo_info(name).map_or_else(|| library::artist_key(name), |a| library::artist_key(&a.name))
+    }
+
     /// Songs you haven't got yet, from the picks made for you: a song from each shelf in turn, so no one seed fills the top.
     pub(crate) fn new_songs(&self) -> Vec<Track> {
         let shelves: Vec<&[Track]> = self.home.shelves.iter().chain(&self.home.mixes).map(|s| s.tracks.as_slice()).collect();
@@ -187,7 +268,7 @@ impl App {
 
     /// The artists you play most, most first.
     pub(crate) fn top_artists(&self, n: usize) -> Vec<String> {
-        let known = singers(&self.your_songs());
+        let known = self.known_singers(&self.your_songs());
         let mut plays: HashMap<String, (String, usize)> = HashMap::new();
         for t in self.lib.recent.iter().chain(&self.lib.favorites).chain(self.lib.playlists.values().flatten()).filter(|t| !t.is_radio()) {
             let name = singer(t, &known);
@@ -234,33 +315,53 @@ impl App {
     /// Your library by artist, as it is now.
     pub(crate) fn yours(&mut self) -> Rc<Yours> {
         if self.yours.as_of != library::changes() {
-            let songs = self.your_songs();
-            let known = singers(&songs);
+            let songs = self.heard_songs();
+            let known = self.known_singers(&songs);
+            // a short name is also a word in other titles
+            let famous = self.artist_photos.values().flatten().filter(|a| a.fans >= 100_000 && a.name.chars().count() >= 6);
+            let famous: Vec<(String, String)> = famous.map(|a| (a.name.to_lowercase(), library::artist_key(&a.name))).collect();
+            let by: Vec<String> = songs
+                .iter()
+                .map(|t| {
+                    let name = singer(t, &known);
+                    // an uploader's "summertime sadness lana del rey slowed"
+                    let uploader = matches!(self.artist_photos.get(&library::artist_key(&name)), Some(None));
+                    let said = if uploader { named_in(&t.title, &famous) } else { None };
+                    said.map_or_else(|| self.proper_key(&name), str::to_owned)
+                })
+                .collect();
+            let whose: HashMap<String, &String> = songs.iter().map(Track::key).zip(&by).collect();
             // only names Deezer knows as artists: channels and uploaders aren't
-            let artists = group(&songs, |t| {
-                let name = singer(t, &known);
-                (!name.trim().is_empty()).then(|| (library::artist_key(&name), name))
-            })
-            .into_iter()
-            .filter_map(|(name, _, tracks)| {
-                let (proper, pic) = self.artist_photo(&name)?;
-                Some(Group { meta: count(tracks.len(), "song"), name: proper, year: None, tracks, pic: Some(pic) })
-            })
-            .collect();
-            self.yours = Rc::new(Yours { as_of: library::changes(), songs, known, artists });
+            let artists = group(&songs, |t| Some((whose[&t.key()].clone(), whose[&t.key()].clone())))
+                .into_iter()
+                .filter_map(|(key, _, tracks)| {
+                    let (proper, pic) = self.artist_photo(&key)?;
+                    Some(Group { meta: count(tracks.len(), "song"), name: proper, year: None, tracks, pic: Some(pic) })
+                })
+                .collect();
+            self.yours = Rc::new(Yours { as_of: library::changes(), songs, by, artists });
         }
         self.yours.clone()
     }
 
     pub(crate) fn artists_page(&mut self, ui: &mut Ui) {
         let yours = self.yours();
-        let yours = &yours.artists;
-        let ideas: Vec<Group> = self
-            .artist_ideas
-            .iter()
-            .map(|(a, because)| Group { name: a.name.clone(), meta: format!("Like {because}"), year: None, tracks: vec![], pic: Some(photo_track(a)) })
-            .collect();
+        let top = ui.cursor().min;
         self.header(ui, "Artists", "");
+        let line = Rect::from_min_max(top, pos2(ui.max_rect().right() - 12.0, top.y + 42.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| find_box(ui, &mut self.filter, "Search artists"));
+        let words = self.filter.trim().to_lowercase();
+        self.search_artists(ui, &words);
+        let fits = |g: &Group| words.is_empty() || g.name.to_lowercase().contains(&words);
+        let yours: Vec<&Group> = yours.artists.iter().filter(|g| fits(g)).collect();
+        let idea = |a: &sources::ArtistInfo, meta: String| Group { name: a.name.clone(), meta, year: None, tracks: vec![], pic: Some(photo_track(a)) };
+        let ideas: Vec<Group> = self.artist_ideas.iter().map(|(a, because)| idea(a, format!("Like {because}"))).filter(fits).collect();
+        if !words.is_empty() {
+            let have: HashSet<String> = yours.iter().copied().chain(&ideas).map(|g| library::artist_key(&g.name)).collect();
+            let more = self.artist_search.found.iter().filter(|a| !have.contains(&library::artist_key(&a.name)));
+            let more: Vec<Group> = more.map(|a| idea(a, String::new())).collect();
+            return self.artists_found(ui, &words, &yours, &[ideas, more].concat());
+        }
         let since = self.view_since;
         let open = egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -272,14 +373,14 @@ impl App {
                 } else if yours.is_empty() {
                     self.empty_state(ui, empty::Ghost::Faces, "No artists", &[empty::Go::Search, empty::Go::Import]);
                 } else {
-                    open = self.group_grid(ui, yours, true, "").map(|i| yours[i].name.clone());
+                    open = self.group_grid(ui, &yours, true, "").map(|i| yours[i].name.clone());
                 }
                 if !ideas.is_empty() || self.busy.contains("ideas") {
                     ui.add_space(8.0);
                     home::section(ui, "Artists for you", "Like the ones you play", rise(ui, since, 1));
                     if ideas.is_empty() {
                         ghost_cards(ui, 1, true);
-                    } else if let Some(i) = self.group_grid(ui, &ideas, true, "") {
+                    } else if let Some(i) = self.group_grid(ui, &ideas.iter().collect::<Vec<_>>(), true, "") {
                         open = Some(ideas[i].name.clone());
                     }
                 }
@@ -305,18 +406,93 @@ impl App {
 
     /// Ask for the photos of every artist on the Artists page that hasn't been looked up yet.
     pub(crate) fn find_artist_photos(&mut self, names: Vec<String>) {
-        let missing: Vec<String> = names.into_iter().filter(|n| !self.artist_photos.contains_key(&library::artist_key(n))).collect();
-        if !missing.is_empty() && !self.busy.contains("photos") {
+        if self.busy.contains("photos") {
+            return;
+        }
+        // each only once in a visit: one that couldn't be asked about is still missing after it
+        let missing = names.into_iter().filter(|n| !self.artist_photos.contains_key(&library::artist_key(n)));
+        let missing: Vec<String> = missing.filter(|n| self.photos_asked.insert(library::artist_key(n))).collect();
+        if !missing.is_empty() {
             self.spawn("photos", move || Msg::ArtistPhotos(sources::artist_photos(missing)));
         }
     }
 
-    /// Everyone on the Artists page.
+    /// The search on the Artists page: everyone else by that name, once you stop typing.
+    fn search_artists(&mut self, ui: &Ui, words: &str) {
+        let (now, s) = (ui.input(|i| i.time), &mut self.artist_search);
+        if s.typed != words {
+            (s.typed, s.since) = (words.to_owned(), now);
+            s.found.clear();
+        }
+        if words.is_empty() || s.asked == words {
+            return;
+        }
+        let left = s.since + 0.3 - now;
+        if left > 0.0 {
+            return ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
+        }
+        s.asked = words.to_owned();
+        let words = words.to_owned();
+        self.spawn("find artists", move || {
+            let found = sources::find_artists(&words);
+            Msg::ArtistsFound(words, found)
+        });
+    }
+
+    /// The Artists page while you search: yours, then others.
+    fn artists_found(&mut self, ui: &mut Ui, words: &str, yours: &[&Group], others: &[Group]) {
+        let waiting = self.artist_search.waiting();
+        let open = egui::ScrollArea::vertical().id_salt("found").auto_shrink(false).show(ui, |ui| {
+            let mut open = None;
+            if !yours.is_empty() {
+                home::section(ui, "Your artists", "", 1.0);
+                open = self.group_grid(ui, yours, true, "").map(|i| yours[i].name.clone());
+                ui.add_space(8.0);
+            }
+            if !others.is_empty() {
+                if !yours.is_empty() {
+                    home::section(ui, "More artists", "", 1.0);
+                }
+                open = self.group_grid(ui, &others.iter().collect::<Vec<_>>(), true, "").map(|i| others[i].name.clone()).or(open);
+            } else if waiting {
+                if !yours.is_empty() {
+                    ghost_heading(ui);
+                }
+                ghost_cards(ui, 1, true);
+            } else if yours.is_empty() {
+                self.empty_state(ui, empty::Ghost::Look, &format!("No artists called {words}"), &[]);
+            }
+            ui.add_space(24.0);
+            open
+        });
+        if let Some(name) = open.inner {
+            let key = library::artist_key(&name);
+            // so the page has the photo and the name as they write it
+            if let Some(a) = self.artist_search.found.iter().find(|a| a.name == name) {
+                self.artist_photos.entry(key).or_insert(None).get_or_insert_with(|| a.clone());
+            }
+            self.set_view(View::Artist(name));
+        }
+    }
+
+    /// Everyone on the Artists page, and who else a title may name: "Applause - Lady Gaga" is no song of Applause's.
     pub(crate) fn artist_names(&self) -> Vec<String> {
-        let songs = self.your_songs();
-        let known = singers(&songs);
+        let songs = self.heard_songs();
+        let known = self.known_singers(&songs);
         let mut seen = HashSet::new();
-        songs.iter().map(|t| singer(t, &known)).filter(|n| !n.trim().is_empty() && seen.insert(library::artist_key(n))).collect()
+        let mut names = vec![];
+        for t in &songs {
+            names.push(singer(t, &known));
+            let title = shown(t).0;
+            // the other side is only asked for when the first is hardly known, and then outweighs it or not
+            if let Some((a, b)) = dashed(&title)
+                && self.artist_photos.get(&library::artist_key(main_name(a))).is_some_and(|a| a.as_ref().is_none_or(|a| a.fans < 100_000))
+            {
+                names.push(main_name(b).to_owned());
+            }
+        }
+        names.retain(|n| !n.trim().is_empty() && seen.insert(library::artist_key(n)));
+        names
     }
 
     /// The artist's name as they write it and their photo, as a track the artwork cache can load.
@@ -394,7 +570,7 @@ impl App {
                         let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
                         segmented(&mut ui.new_child(right), &mut by_artist, &[(false, "By name"), (true, "By artist")]);
                     }
-                    let picked = self.group_grid(ui, &own, false, "");
+                    let picked = self.group_grid(ui, &own.iter().collect::<Vec<_>>(), false, "");
                     open = picked.and_then(|i| own[i].tracks.first()).map(|t| View::OwnAlbum(t.key()));
                     ui.add_space(8.0);
                 }
@@ -406,7 +582,7 @@ impl App {
                 }
                 for (i, (title, sub, groups)) in sections.iter().enumerate() {
                     home::section(ui, title, sub, rise(ui, since, i + !own.is_empty() as usize));
-                    if let Some(i) = self.group_grid(ui, groups, false, "") {
+                    if let Some(i) = self.group_grid(ui, &groups.iter().collect::<Vec<_>>(), false, "") {
                         open = Some(View::Album(groups[i].name.clone()));
                     }
                     ui.add_space(8.0);
@@ -479,7 +655,7 @@ impl App {
     }
 
     /// Artists (round) or albums (square) as a grid of cards; returns the place of the one clicked.
-    fn group_grid(&mut self, ui: &mut Ui, groups: &[Group], round: bool, empty: &str) -> Option<usize> {
+    fn group_grid(&mut self, ui: &mut Ui, groups: &[&Group], round: bool, empty: &str) -> Option<usize> {
         if groups.is_empty() {
             if !empty.is_empty() {
                 ui.label(RichText::new(empty).size(15.0).color(MUTED));
@@ -490,7 +666,10 @@ impl App {
         let mut play = None;
         let yours = self.yours();
         let playing = match (&self.current, round) {
-            (Some(c), true) => library::artist_key(&singer(c, &yours.known)),
+            (Some(c), true) => {
+                let i = yours.songs.iter().position(|t| t.source == c.source);
+                i.map_or_else(|| self.proper_key(&song_artist(c)), |i| yours.by[i].clone())
+            }
             _ => String::new(),
         };
         {
@@ -599,6 +778,36 @@ mod tests {
         let folder = |at: &str, f| sources::Filed { folder: Some(at.into()), ..f };
         let live = [folder("/a/Live", f("Ana", "Live", 0)), folder("/b/Live", f("Bo", "Live", 0))];
         assert_eq!(made(&live), [is("Live", "Ana", 1), is("Live", "Bo", 1)]);
+    }
+
+    #[test]
+    fn a_title_with_the_artist_last_is_theirs() {
+        let yt = |title: &str, by: &str| Track {
+            title: title.into(),
+            artist: by.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: None,
+        };
+        let songs = [yt("Applause - Lady Gaga (slowed)", "uploads"), yt("Timecop1983 - Cruise", "retro"), yt("Lana Del Rey - Radio", "LanaDelReyVEVO")];
+        let mut known = singers(&songs);
+        turned(&songs, &mut known, |key| match key {
+            "lady gaga" => 9_000_000,
+            "applause" | "timecop1983" | "cruise" => 9_000,
+            "radio" => 90_000,
+            "lana del rey" => 5_000_000,
+            _ => 0,
+        });
+        let whose: Vec<String> = songs.iter().map(|t| singer(t, &known)).collect();
+        assert_eq!(whose, ["Lady Gaga", "Timecop1983", "Lana Del Rey"]);
+    }
+
+    #[test]
+    fn an_artist_named_in_a_title() {
+        let names = [("lana del rey", "lana del rey"), ("del rey", "del rey")].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(named_in("Summertime sadness LANA DEL REY slowed", &names), Some("lana del rey"));
+        assert_eq!(named_in("Lana Del Reys", &names), None);
     }
 
     #[test]

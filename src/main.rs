@@ -202,6 +202,12 @@ enum Msg {
     /// Where the lyrics fall in this upload, by its sound.
     LyricFit(String, Option<align::Fit>),
     ArtistTracks(String, Result<Vec<Track>, String>),
+    ArtistAlbums(String, Result<Vec<sources::AlbumPick>, String>),
+    /// The songs of an album opened on an artist's page, by the artist's key and its name.
+    ArtistAlbum(String, String, Result<Vec<Track>, String>),
+    ArtistsFound(String, Vec<sources::ArtistInfo>),
+    /// Songs you played before the ones in your history.
+    PlayedBefore(Vec<(String, Option<Track>)>),
     /// Whose they are, and their releases
     Albums(Vec<String>, Vec<sources::AlbumPick>),
     AlbumTracks(String, Result<Vec<Track>, String>),
@@ -459,6 +465,13 @@ struct App {
     sel_anchor: Option<usize>,
     /// Artist page YouTube results cached by normalized artist key.
     artist_tracks: HashMap<String, Vec<Track>>,
+    /// Their albums as Deezer lists them, each with its songs once it was opened
+    artist_albums: HashMap<String, Vec<sources::AlbumPick>>,
+    /// Songs you played before the ones in your history, by key; none for one that is gone
+    heard: HashMap<String, Option<Track>>,
+    artist_search: discover::ArtistSearch,
+    /// The artists whose photo was asked for since this page was opened
+    photos_asked: HashSet<String>,
     /// Songs suggested under each playlist, how many sets have been asked for (each from another of its songs)
     /// and when the last set came.
     suggest: HashMap<String, (Vec<Track>, usize, f64)>,
@@ -680,6 +693,10 @@ impl App {
             selected: HashSet::new(),
             sel_anchor: None,
             artist_tracks: HashMap::new(),
+            artist_albums: HashMap::new(),
+            heard: HashMap::new(),
+            artist_search: Default::default(),
+            photos_asked: HashSet::new(),
             suggest: HashMap::new(),
             import_modal: None,
             restore_modal: None,
@@ -1402,6 +1419,8 @@ impl App {
             View::OwnAlbum(first) => self.songs = discover::own_album(&self.local_albums, &first).map(|a| a.tracks.clone()).unwrap_or_default(),
             View::Albums => self.find_albums(),
             View::Artists => {
+                self.photos_asked.clear();
+                self.find_heard();
                 let names = self.artist_names();
                 self.find_artist_photos(names);
                 self.find_artist_ideas();
@@ -1409,12 +1428,10 @@ impl App {
             _ => {}
         }
         if let View::Artist(name) = self.view.clone() {
+            self.photos_asked.clear();
             self.find_artist_photos(vec![name.clone()]);
-            let key = library::artist_key(&name);
-            if !self.artist_tracks.contains_key(&key) {
-                let query = format!("{name} official audio");
-                self.spawn("artist", move || Msg::ArtistTracks(key, sources::youtube_search(&query, 24)));
-            }
+            self.find_heard();
+            self.find_artist(&name);
         }
         if matches!(self.view, View::Playlist(_) | View::Mix(_) | View::Favorites | View::Recent | View::Album(_) | View::OwnAlbum(_)) {
             let list = track_source(&self.view, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
@@ -2067,7 +2084,11 @@ impl App {
                     self.artist_photos.extend(found);
                     library::changed();
                     if self.view == View::Artists {
+                        let names = self.artist_names();
+                        self.find_artist_photos(names);
                         self.find_artist_ideas();
+                    } else if let View::Artist(name) = self.view.clone() {
+                        self.find_artist_photos(vec![name]);
                     }
                 }
                 Msg::ArtistIdeas(ideas) => {
@@ -2120,9 +2141,36 @@ impl App {
                 }
                 Msg::ArtistTracks(key, r) => {
                     self.busy.remove("artist");
-                    if let Ok(v) = r {
-                        self.artist_tracks.insert(key, v);
+                    self.opened.found(&key, None, r.as_ref().map(|t| t.is_empty()));
+                    self.artist_tracks.insert(key, r.unwrap_or_default());
+                    library::changed();
+                }
+                Msg::ArtistAlbums(key, r) => {
+                    self.busy.remove("artist albums");
+                    self.artist_albums.insert(key, r.unwrap_or_default());
+                    library::changed();
+                }
+                Msg::ArtistAlbum(key, title, r) => {
+                    self.busy.remove("artist album");
+                    self.opened.found(&key, Some(&title), r.as_ref().map(|t| t.is_empty()));
+                    if let (Ok(tracks), Some(a)) = (r, self.artist_albums.get_mut(&key).and_then(|all| all.iter_mut().find(|a| a.title == title))) {
+                        a.tracks = tracks;
                         library::changed();
+                    }
+                }
+                Msg::ArtistsFound(words, found) => {
+                    self.busy.remove("find artists");
+                    if self.artist_search.asked(&words) {
+                        (self.artist_search.of, self.artist_search.found) = (words, found);
+                    }
+                }
+                Msg::PlayedBefore(songs) => {
+                    self.busy.remove("heard");
+                    self.heard.extend(songs.into_iter().map(|(id, t)| (format!("y:{id}"), t)));
+                    library::changed();
+                    if self.view == View::Artists {
+                        let names = self.artist_names();
+                        self.find_artist_photos(names);
                     }
                 }
                 Msg::ImportFailed(e) => {
@@ -5623,8 +5671,12 @@ fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit
 }
 
 fn filter_box(ui: &mut Ui, s: &mut String) {
+    find_box(ui, s, "Filter");
+}
+
+fn find_box(ui: &mut Ui, s: &mut String, hint: &str) {
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-        ui.add(input(s, &format!("{}  Filter", icon::MAGNIFYING_GLASS), 220.0, 14.0));
+        ui.add(input(s, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), 220.0, 14.0));
     });
 }
 

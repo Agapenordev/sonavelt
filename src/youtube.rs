@@ -255,6 +255,9 @@ const SEARCH_TAB: &str = "EgZzZWFyY2jyBgQKAloA";
 /// A search on YouTube Music for albums, EPs and singles.
 const MUSIC_ALBUMS: &str = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ==";
 
+/// A search on YouTube Music for songs: no videos, covers or uploads by others.
+const MUSIC_SONGS: &str = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ==";
+
 /// What the home page can show instead of videos picked for you.
 pub const TOPICS: [&str; 12] = ["Gaming", "News", "Documentary", "Science", "Technology", "Comedy", "Sports", "Cooking", "Nature", "Travel", "Cars", "Podcast"];
 
@@ -541,14 +544,45 @@ pub fn releases(words: &str) -> Result<Vec<Release>, String> {
     Ok(under(&answer, "musicResponsiveListItemRenderer").into_iter().filter_map(release).collect())
 }
 
+fn column(row: &Value, i: usize) -> String {
+    words(&row["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"])
+}
+
+/// A song on YouTube Music.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Song {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub length: f64,
+}
+
+/// The songs YouTube Music finds for these words, twenty at a time, and what to ask for the next ones with.
+pub fn songs(words: &str, more: Option<&str>) -> Result<(Vec<Song>, Option<String>), String> {
+    let ask = more.map_or_else(|| json!({ "query": words, "params": MUSIC_SONGS }), |m| json!({ "continuation": m }));
+    let answer = ask_site("music", "WEB_REMIX", "1.20261201.01.00", "search", ask)?;
+    let more = under(&answer, "nextContinuationData").iter().find_map(|c| c["continuation"].as_str()).map(str::to_owned);
+    Ok((under(&answer, "musicResponsiveListItemRenderer").into_iter().filter_map(song).collect(), more))
+}
+
+fn song(row: &Value) -> Option<Song> {
+    let id = row["playlistItemData"]["videoId"].as_str()?.to_owned();
+    let about = column(row, 1);
+    let mut parts: Vec<&str> = about.split(" • ").collect();
+    let length = seconds(parts.pop()?)?;
+    let artist = parts.first()?.to_string();
+    let album = parts.get(1).map(|a| a.to_string());
+    Some(Song { id, title: column(row, 0), artist, album, length })
+}
+
 fn release(row: &Value) -> Option<Release> {
-    let column = |i: usize| words(&row["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
-    let about = column(1);
+    let about = column(row, 1);
     let mut parts: Vec<&str> = about.split(" • ").collect();
     let year = parts.pop_if(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default().to_owned();
     let [kind, artist] = parts[..] else { return None };
     let list = under(row, "playlistId").into_iter().filter_map(Value::as_str).find(|l| l.starts_with("OLAK5uy_"))?;
-    Some(Release { title: column(0), artist: artist.into(), kind: kind.into(), year, list: list.into() })
+    Some(Release { title: column(row, 0), artist: artist.into(), kind: kind.into(), year, list: list.into() })
 }
 
 /// The address of the channel a pasted link or "@name" is of.
@@ -1070,6 +1104,28 @@ fn decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn songs_from_a_music_search() {
+        let row = |about: &str| {
+            let text = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+            json!({ "playlistItemData": { "videoId": "F9gJGtiG6oI" }, "flexColumns": [text("Summertime Sadness"), text(about), text("2.3B plays")] })
+        };
+        let s = song(&row("Lana Del Rey • Born To Die • 4:25")).unwrap();
+        assert_eq!((s.artist.as_str(), s.album.as_deref(), s.length), ("Lana Del Rey", Some("Born To Die"), 265.0));
+        assert_eq!(song(&row("Lana Del Rey • 4:25")).unwrap().album, None);
+        assert_eq!(song(&row("Lana Del Rey")), None);
+    }
+
+    /// cargo test -- --ignored music_songs
+    #[test]
+    #[ignore]
+    fn music_songs_live() {
+        let (first, more) = songs("Lana Del Rey", None).unwrap();
+        assert!(first.len() >= 15 && first.iter().filter(|s| s.artist.contains("Lana Del Rey")).count() > 10);
+        let (next, _) = songs("Lana Del Rey", more.as_deref()).unwrap();
+        assert!(!next.is_empty() && next[0].id != first[0].id);
+    }
 
     #[test]
     fn releases_say_whose_they_are() {
