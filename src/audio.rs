@@ -241,7 +241,11 @@ impl Engine {
                             let result = play("pipe:0", child.stdout.take());
                             let _ = child.kill();
                             let _ = child.wait();
-                            result
+                            result.map_err(|e| {
+                                let mut said = String::new();
+                                let _ = child.stderr.take().map(|mut s| s.read_to_string(&mut said));
+                                crate::sources::pipe_error(&said).unwrap_or(e)
+                            })
                         })
                     } else {
                         return;

@@ -786,6 +786,9 @@ fn yt_dlp_says(stderr: &str) -> String {
     if ["Failed to resolve", "Unable to download", "Connection refused", "timed out"].iter().any(|e| last.contains(e)) {
         return "Couldn't reach YouTube".into();
     }
+    if last.contains("not a bot") {
+        return "YouTube refuses for now. Try again later".into();
+    }
     last.trim_start_matches("ERROR: ").to_string()
 }
 
@@ -1275,7 +1278,13 @@ fn extract_urls(id: &str, fast: bool) -> Vec<String> {
 
 /// Retry a rejected direct URL through yt-dlp's own HTTP client, with pipe backpressure.
 pub fn youtube_pipe(id: &str) -> Result<std::process::Child, String> {
-    audio_command(id, false)?.args(["-f", BEST_AUDIO, "-q", "-o", "-"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())
+    audio_command(id, false)?.args(["-f", BEST_AUDIO, "-q", "-o", "-"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())
+}
+
+/// Why a pipe brought nothing to play, if yt-dlp gave a reason. ffmpeg only knows that nothing came.
+pub fn pipe_error(stderr: &str) -> Option<String> {
+    // that one is ffmpeg having ended first
+    (stderr.contains("ERROR: ") && !stderr.contains("Broken pipe")).then(|| yt_dlp_says(stderr))
 }
 
 /// Whether YouTube can be reached: a TCP connection to it, no request sent.
@@ -1829,6 +1838,10 @@ mod tests {
         let lost = "WARNING: x\nERROR: query \"zzz\" page 1: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve";
         assert_eq!(yt_dlp_says(lost), "Couldn't reach YouTube");
         assert_eq!(yt_dlp_says("ERROR: [youtube:tab] PL1: The playlist does not exist."), "[youtube:tab] PL1: The playlist does not exist.");
+        let bot = "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.";
+        assert_eq!(pipe_error(bot).as_deref(), Some("YouTube refuses for now. Try again later"));
+        assert_eq!(pipe_error("ERROR: unable to write data: [Errno 32] Broken pipe"), None);
+        assert_eq!(pipe_error(""), None);
     }
 
     #[test]
