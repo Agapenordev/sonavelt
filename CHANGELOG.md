@@ -4,6 +4,11 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.11.0
+
+- Sonavelt for Mac, as a beta: for Macs with an M1 or newer, from the releases page or sonavelt.org. There's no menu bar icon and no media keys yet
+- When YouTube refuses to send a song or a video, the app says so instead of an unclear error
+
 ## 0.10.0
 
 - Songs start right away again. YouTube had changed something, and each one took a few seconds
