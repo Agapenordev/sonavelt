@@ -176,6 +176,7 @@ object ArtCache {
             (t.isYouTube || t.isStill) && size > THUMB -> coverUrls(t.ref).firstNotNullOfOrNull(::get)?.let { it to true }
             t.isYouTube || t.isStill -> get("https://i.ytimg.com/vi/${t.ref}/mqdefault.jpg")?.let { it to true }
             t.isRadio -> stationLogo(t)
+            t.isServer -> t.art?.let { Subsonic.cover(it, size) }?.let(::get)?.let { it to true }
             else -> runCatching {
                 val r = MediaMetadataRetriever()
                 try { r.setDataSource(app, Uri.parse(t.ref)); r.embeddedPicture } finally { r.release() }

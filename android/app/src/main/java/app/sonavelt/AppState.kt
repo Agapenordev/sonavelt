@@ -342,6 +342,7 @@ class AppState(val ctx: Context) {
     /** Joins the group of a link that would replace this device's key, once you say yes. */
     var syncReplace by mutableStateOf<(() -> Unit)?>(null)
     val listens = Listens(this)
+    val server = MusicServer(this)
     private val syncClock = SyncClock()
     /** What another device was playing, as the relays have it; how far this one's own is there, and on its way there. */
     private var elsewhere by mutableStateOf<Playing?>(null)
@@ -390,6 +391,7 @@ class AppState(val ctx: Context) {
         } ?: warmHome()
         wakeMusic()
         if (onVideos) tube.freshFeed() // opened on it, so nothing went there
+        if (server.now != null && raw.settings.music) main.launch { readFiles(); server.refresh() }
         main.launch { var n = 0; while (true) { delay(250); skipTick(); if (++n % 4 == 0) tick() } }
         main.launch {
             // before syncing profiles, the picture was a file of its own; one there now was chosen in that older version
@@ -734,7 +736,8 @@ class AppState(val ctx: Context) {
     fun scan() = task("local") { readFiles() }
 
     suspend fun readFiles() {
-        if (ctx.checkSelfPermission(FILES) == PackageManager.PERMISSION_GRANTED) io { scanMusic(ctx) }.onSuccess { local = it }
+        val may = ctx.checkSelfPermission(FILES) == PackageManager.PERMISSION_GRANTED
+        io { inNameOrder((if (may) scanMusic(ctx) else emptyList()) + server.songs()) }.onSuccess { local = it }
     }
 
     /** For the car: your own songs with these words, then YouTube's. */
@@ -1688,6 +1691,7 @@ class AppState(val ctx: Context) {
             if (!sessionCounted && sessionHeard >= (t.duration?.let { minOf(it / 2, 30.0) } ?: 30.0)) {
                 sessionCounted = true
                 raw.listenedTo(t)
+                server.played(t)
                 changed()
             }
         }
@@ -1820,6 +1824,7 @@ class AppState(val ctx: Context) {
                         fallbackTried = true // one move per play
                     }
                 }
+                t != null && t.isServer -> toast("Your music server can't play this right now")
                 else -> toast("Can't play: ${error.cause?.message ?: error.errorCodeName}")
             }
         }

@@ -471,18 +471,19 @@ fun LocalPage(app: AppState) {
     val ctx = LocalContext.current
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, FILES) == PackageManager.PERMISSION_GRANTED) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it; if (it) app.scan() }
-    LaunchedEffect(granted) { if (granted && app.local.isEmpty()) app.scan() else if (!granted) ask.launch(FILES) }
+    val served = app.server.now != null
+    LaunchedEffect(granted) { if ((granted || served) && app.local.isEmpty()) app.scan() else if (!granted && !served) ask.launch(FILES) }
     Page {
         item {
             Header("Your files", count(app.local.size, "song"))
             if (!granted) {
                 Pill("Allow access to your music", app.accent, INK, Ic.FOLDER_SIMPLE) { ask.launch(FILES) }
-                return@item
+                if (!served) return@item
             }
             if (app.local.isNotEmpty()) PlayButtons(app, { app.local })
             FilterBox(app, app.local.size)
         }
-        if (granted) {
+        if (granted || served) {
             if (app.local.isEmpty() && "local" in app.busy) item { LoadingRows() }
             if (app.local.isEmpty() && "local" !in app.busy) item { EmptyState(app, Ghost.Folder, "No music on this phone", listOf(Go.Search)) }
             trackRows(app, app.local, View.Local)
@@ -791,6 +792,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             Segmented(s.sides ?: Sides.Both, listOf(Sides.Both to "Both", Sides.Music to "Only music", Sides.YouTube to "Only YouTube")) { app.use(it) }
                         }
                         if (s.music && s.youtube) SettingRow("Start with", "") { Segmented(s.opensYoutube, listOf(false to "Music", true to "YouTube")) { on -> set { it.copy(opensYoutube = on) } } }
+                        if (s.music) ServerRow(app)
                         if (s.music) SettingRow("Your files", "") { Pill("Open", white(26), TEXT) { app.go(View.Local) } }
                         SettingRow(
                             "Sonavelt $VERSION",

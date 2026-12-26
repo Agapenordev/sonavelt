@@ -5,4 +5,6 @@
     <exclude domain="file" path="sync.json.tmp" />
     <exclude domain="file" path="listenbrainz.json" />
     <exclude domain="file" path="listenbrainz.json.tmp" />
+    <exclude domain="file" path="subsonic.json" />
+    <exclude domain="file" path="subsonic.json.tmp" />
 </full-backup-content>

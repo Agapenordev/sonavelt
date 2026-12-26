@@ -123,7 +123,11 @@ class Playback(ctx: Context) {
             spec.withUri(Uri.parse(url)).withAdditionalHeaders(YouTube.headersFor(url))
         }
         cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(youtube).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http)))
+        // "server://song/<id>" becomes its address, with the sign-in, only here
+        val other = ResolvingDataSource.Factory(http) { spec ->
+            if (spec.uri.scheme != "server") spec else spec.withUri(Uri.parse(Subsonic.stream(spec.uri.lastPathSegment.orEmpty())))
+        }
+        val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, other)))
         player = ExoPlayer.Builder(ctx, renderers)
             .setMediaSourceFactory(sources)
             // a song starts on its first third of a second of sound; after a stall, more, so it doesn't stall again
@@ -194,6 +198,7 @@ private class Router(private val yt: MediaSource.Factory, private val other: Med
 fun mediaItem(t: Track): MediaItem {
     val uri = when {
         t.isYouTube -> "yt://${t.ref}"
+        t.isServer -> Subsonic.uri("song", t.ref).toString()
         else -> t.ref
     }
     val art = when {
@@ -202,6 +207,7 @@ fun mediaItem(t: Track): MediaItem {
         t.isRadio -> ArtCache.logoUrl(t) ?: t.art?.split(' ')?.firstOrNull()?.takeIf { a ->
             listOf(".png", ".jpg", ".jpeg", ".webp", ".gif").any { a.substringBefore('?').lowercase().endsWith(it) }
         }
+        t.isServer -> t.art?.let { Subsonic.uri("cover", it).toString() }
         else -> null
     }
     return MediaItem.Builder()
@@ -221,6 +227,10 @@ private class Covers(private val other: BitmapLoader) : BitmapLoader by other {
     private val pool = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+        if (uri.scheme == "server") return pool.submit(Callable {
+            val bytes = Subsonic.cover(uri.lastPathSegment.orEmpty(), ArtCache.CARD)?.let { fetchBytes(it) } ?: throw java.io.IOException("No cover")
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw java.io.IOException("No cover")
+        })
         if (uri.host != "i.ytimg.com") return other.loadBitmap(uri)
         return pool.submit(Callable {
             val bytes = coverUrls(uri.pathSegments[1]).firstNotNullOfOrNull { fetchBytes(it) } ?: throw java.io.IOException("No cover")

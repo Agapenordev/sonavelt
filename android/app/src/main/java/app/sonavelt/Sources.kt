@@ -93,8 +93,10 @@ fun scanMusic(ctx: Context): List<Track> {
             }
         }
     }
-    return out.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
+    return out
 }
+
+fun inNameOrder(songs: List<Track>) = songs.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
 
 // ---------- YouTube ----------
 

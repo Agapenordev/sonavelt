@@ -16,14 +16,14 @@ const val RECENT = 50
 /** How many videos the history keeps. */
 const val WATCHED = 1000
 
-/** `src` is the track's key and its source in one: "y:<video id>", "r:<stream url>" or "l:<content uri>". */
+/** `src` is the track's key and its source in one: "y:<video id>", "r:<stream url>", "l:<content uri>" or "s:<your server's id>". */
 @Serializable
 data class Track(
     val title: String,
     val artist: String,
     val src: String,
     val duration: Double? = null,
-    /** Artwork: radio logo candidates, space-separated (listed logo, then the station's website). */
+    /** Artwork: radio logo candidates, space-separated (listed logo, then the station's website), or a server's id for the cover. */
     val art: String? = null,
     /** The album, when known (Spotify albums you import, albums opened on Discover). */
     val album: String? = null,
@@ -31,7 +31,9 @@ data class Track(
     val key get() = src
     val isRadio get() = src.startsWith("r:")
     val isYouTube get() = src.startsWith("y:")
-    val isLocal get() = src.startsWith("l:")
+    val isServer get() = src.startsWith("s:")
+    /** Yours alone, a file or a song on your server: your other devices can't be sent it. */
+    val isLocal get() = src.startsWith("l:") || isServer
     /** A picture standing in for a song: an artist's photo or a release's cover, by address. */
     val isPicture get() = src.startsWith("p:")
     /** A video's still, whole. */
@@ -230,7 +232,7 @@ class Library(
         recent.add(0, t)
         // your files count apart: they don't sync, and shouldn't push out what does
         val kept = HashMap<Boolean, Int>()
-        recent.removeAll { kept.merge(it.key.startsWith("l:"), 1, Int::plus)!! > RECENT }
+        recent.removeAll { kept.merge(it.isLocal, 1, Int::plus)!! > RECENT }
     }
 
     /** Remove a song from your history and everything it taught the recommendations. */
