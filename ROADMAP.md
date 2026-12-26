@@ -111,6 +111,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 - **Android Auto.** Your picks, library and stations on the car's screen, with search, also by voice.
 - **Continue on another device.** With sync on, Home offers what your other device was playing: the same queue, at the same
   place in the song.
+- **ListenBrainz.** Keep a listening history there, if you connect it.
 - **A song goes on after a dropped connection,** and so does a station.
 - **yt-dlp stays current.** The copy Sonavelt downloaded is replaced when a newer one is out and its checksum list carries yt-dlp's own signature.
 
@@ -127,7 +128,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 ## Maybe someday
 
 - macOS builds.
-- Last.fm / ListenBrainz scrobbling.
+- Last.fm scrobbling.
 - Podcasts.
 
 ## Not planned

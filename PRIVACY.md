@@ -22,6 +22,7 @@ Sonavelt connects to these services:
 | [Spotify](https://open.spotify.com) | You import a Spotify playlist or album link | The playlist or album ID from your link; its cover images come from Spotify's image servers |
 | [Discord](https://discord.com) (desktop, only with *Show on Discord* on) | While a song plays, through the Discord app on your computer | The song title, artist and album, and a link to its cover (a YouTube thumbnail or station logo) that Discord loads. Friends see it on your profile |
 | [LRCLIB](https://lrclib.net) | A song starts playing | The song's title and artist, to find its lyrics |
+| [ListenBrainz](https://listenbrainz.org) (only once you connect it in Settings > Music) | A song plays, and again once half of it or four minutes were heard; not in a private session, and not for stations | Your token, the song's title, artist, album and length, and when you played it. Your page there is public |
 | [SponsorBlock](https://sponsor.ajay.app) | A YouTube song starts playing, unless *Skip non-music parts* is off | The first 4 characters of a hash of the video's ID, shared by many videos, so it can't tell which one plays |
 | [Return YouTube Dislike](https://returnyoutubedislike.com) | You open a video on the YouTube side, unless *Show dislikes* is off in Settings > YouTube | The video's ID |
 | Nostr relays you sync through | Sync is on (it's off unless you turn it on in your profile) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
@@ -44,6 +45,7 @@ Each service handles requests under its own privacy policy:
 [YouTube / Google](https://policies.google.com/privacy),
 [radio-browser.info](https://www.radio-browser.info/faq),
 [LRCLIB](https://lrclib.net),
+[ListenBrainz](https://metabrainz.org/privacy),
 [SponsorBlock](https://wiki.sponsor.ajay.app/w/Privacy_Policy),
 [Deezer](https://www.deezer.com/legal/personal-datas),
 [TuneIn](https://tunein.com/policies/privacy/),

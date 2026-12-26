@@ -19,6 +19,7 @@
         <domain includeSubdomains="true">duckduckgo.com</domain>
         <domain includeSubdomains="true">deezer.com</domain>
         <domain includeSubdomains="true">lrclib.net</domain>
+        <domain includeSubdomains="true">listenbrainz.org</domain>
         <domain includeSubdomains="true">laut.fm</domain>
         <domain includeSubdomains="true">radiotime.com</domain>
         <domain includeSubdomains="true">radio-browser.info</domain>

@@ -54,6 +54,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/channel.rs` | A channel's page: who it is, its Home, videos, playlists and posts, a search in it, and its About window |
 | `src/history.rs` | The YouTube side's history: by day, with Shorts on a line of their own, a search, clearing and pausing |
 | `src/when.rs` | Days by the clock of this place, and reading times as YouTube and Google write them |
+| `src/listens.rs` | ListenBrainz, off until its token is pasted: what counts as a listen, sending it, and what waits for a connection (`~/.config/sonavelt/listenbrainz.json`) |
 | `src/lists.rs` | Playlists of videos: their pages (also Watch later and Liked videos), saving to them, playing them through, and the import window |
 | `src/side.rs` | The YouTube side's sidebar: places, yours, playlists and channels; full, folded to icons, or sliding out over a video |
 | `src/takeout.rs` | Reading what you kept elsewhere: Google Takeout, FreeTube, NewPipe, LibreTube, Invidious and OPML files |

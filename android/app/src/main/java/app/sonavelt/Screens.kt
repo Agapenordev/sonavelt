@@ -603,7 +603,7 @@ private fun Panel(title: String?, lines: @Composable () -> Unit) {
 
 /** One settings line: title and description, the control on the right, or under them when wide. */
 @Composable
-private fun SettingRow(title: String, desc: String, below: Boolean = false, control: @Composable () -> Unit) {
+internal fun SettingRow(title: String, desc: String, below: Boolean = false, control: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(top = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = if (below) 0.dp else 12.dp)) {
@@ -749,6 +749,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                         SettingRow("Skip parts without music", "Intros and outros of music videos, from SponsorBlock") {
                             Toggle(s.skipOfftopic) { set { it.copy(skipOfftopic = !it.skipOfftopic) } }
                         }
+                        ListensRow(app)
                         SettingRow("Playback speed", "", below = true) { SpeedPicker(app) }
                     }
                     Panel("Recommendations") {

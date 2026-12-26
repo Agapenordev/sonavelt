@@ -341,6 +341,7 @@ class AppState(val ctx: Context) {
         private set
     /** Joins the group of a link that would replace this device's key, once you say yes. */
     var syncReplace by mutableStateOf<(() -> Unit)?>(null)
+    val listens = Listens(this)
     private val syncClock = SyncClock()
     /** What another device was playing, as the relays have it; how far this one's own is there, and on its way there. */
     private var elsewhere by mutableStateOf<Playing?>(null)
@@ -1690,6 +1691,7 @@ class AppState(val ctx: Context) {
                 changed()
             }
         }
+        listens.tick(t.takeIf { !private && player.isPlaying }, sessionHeard)
         // in a private session the queue is that session's, so what came before it stays unsent too
         sync?.let { if (private) sent = it.heard else if (player.isPlaying) it.heard = unixNow() }
         lastPos = position()
@@ -1727,6 +1729,7 @@ class AppState(val ctx: Context) {
         if (!private) { raw.played(t); changed() }
         sessionHeard = 0.0
         sessionCounted = false
+        listens.begin()
         // the starter page gives way to real picks once there is a taste to go on, from songs or stations
         if (!home.seeded && "home" !in busy && taste(raw).interests.isNotEmpty()) refreshHome()
         warmUp(queue.drop(qpos + 1).take(3))
