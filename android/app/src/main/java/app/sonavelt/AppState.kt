@@ -1412,9 +1412,9 @@ class AppState(val ctx: Context) {
         val r = (update as? Update.Available)?.release ?: return
         update = Update.Installing(r.version)
         main.launch {
-            io { Updater.download(ctx, r) }.fold(
-                // stays available: if the install is cancelled, the button is still there
-                { apk -> Updater.install(ctx, apk); update = Update.Available(r) },
+            io { Updater.download(ctx, r).let { it to Updater.refusal(ctx, it) } }.fold(
+                // stays available: if the install is cancelled, the button is still there. Android has the last word on a refusal too
+                { (apk, why) -> Updater.install(ctx, apk); update = why?.let { Update.Failed(it) } ?: Update.Available(r) },
                 { e -> update = Update.Failed(e.message ?: "Download failed") },
             )
         }

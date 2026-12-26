@@ -408,12 +408,13 @@ private fun NoticesSheet(app: AppState) = Sheet({ app.notices = false }) {
     LazyColumn(Modifier.heightIn(max = 560.dp)) {
         item {
             val u = app.update
-            val update = u is Update.Available || u is Update.Installing
+            val update = u is Update.Available || u is Update.Installing || u is Update.Failed
             when (u) {
                 is Update.Available -> Notice(Ic.ARROW_CIRCLE_UP, app.accent, "Sonavelt ${u.release.version} is out", "You're on $VERSION", u.release.notes) {
                     Pill("Update to ${u.release.version}", app.accent, INK, Ic.DOWNLOAD_SIMPLE) { app.installUpdate() }
                 }
                 is Update.Installing -> Notice(Ic.ARROW_CIRCLE_UP, app.accent, "Downloading Sonavelt ${u.version}", null, emptyList()) { Spinner() }
+                is Update.Failed -> Notice(Ic.ARROW_CIRCLE_UP, app.accent, "Couldn't update", u.message, emptyList()) { Pill("Check again", white(26), TEXT) { app.checkUpdate(quiet = false) } }
                 else -> {}
             }
             if (Updater.whatsNew.isNotEmpty()) {
@@ -430,7 +431,7 @@ private fun Notice(glyph: String, color: androidx.compose.ui.graphics.Color, tit
         Box(Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(white(16)), contentAlignment = Alignment.Center) { Icon(glyph, 18, color) }
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             T(title, 16, TEXT, SemiBold, lines = 2)
-            sub?.let { T(it, 13, TEXT2) }
+            sub?.let { T(it, 13, TEXT2, lines = 5) }
             Spacer(Modifier.height(10.dp))
             action()
             points.forEach { p ->

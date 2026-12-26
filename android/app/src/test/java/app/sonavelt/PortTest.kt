@@ -231,6 +231,14 @@ class PortTest {
         assertFalse(Updater.newer("", "0.1.0"))
     }
 
+    @Test fun an_update_signed_with_another_key_is_refused_with_the_reason() {
+        assertNull(Updater.refusal(setOf("release"), setOf("release")))
+        assertTrue(Updater.refusal(setOf("debug"), setOf("release"))!!.contains("another key"))
+        // unreadable: Android decides
+        assertNull(Updater.refusal(null, setOf("release")))
+        assertNull(Updater.refusal(setOf("release"), emptySet()))
+    }
+
     @Test fun youtubeTitlesAreShownWithoutUploadNotes() {
         fun s(title: String, ch: String) = shown(Track(title, ch, "y:x"))
         assertEquals("Runaway" to "AURORA", s("AURORA - Runaway (Official Video)", "AURORAVEVO"))

@@ -5,6 +5,8 @@ package app.sonavelt
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
@@ -48,6 +50,19 @@ object Updater {
         } finally { c.disconnect() }
         return f
     }
+
+    /** Why Android would refuse this update, which it only calls "App not installed"; null when it should go in. */
+    fun refusal(ctx: Context, apk: File): String? {
+        val pm = ctx.packageManager
+        val flag = PackageManager.GET_SIGNING_CERTIFICATES
+        fun keys(p: PackageInfo?) = p?.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
+        return refusal(runCatching { keys(pm.getPackageInfo(ctx.packageName, flag)) }.getOrNull(), runCatching { keys(pm.getPackageArchiveInfo(apk.path, flag)) }.getOrNull())
+    }
+
+    /** Keys that couldn't be read are left for Android to judge. */
+    fun refusal(installed: Set<String>?, update: Set<String>?): String? =
+        if (installed.isNullOrEmpty() || update.isNullOrEmpty() || installed == update) null
+        else "Android won't update this copy, it was signed with another key. Sync your library, remove Sonavelt and install it from GitHub"
 
     /** Open the system installer on the APK; Android asks the user to allow installs from Sonavelt the first time. */
     fun install(ctx: Context, apk: File) {
