@@ -11,6 +11,8 @@ const BEFORE: usize = 20;
 const QUEUE: usize = 120;
 /// After a day it is only history, which Home has already.
 const FRESH: u64 = 86_400;
+/// How often Home looks for it while it's in front of you with nothing playing.
+const LOOK: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,7 +68,12 @@ impl Playing {
 /// What this device is called where the others name it.
 fn device_name() -> String {
     let name = if cfg!(windows) { std::env::var("COMPUTERNAME").ok() } else { std::fs::read_to_string("/proc/sys/kernel/hostname").ok() };
-    name.map(|n| n.trim().split('.').next().unwrap_or_default().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "your computer".into())
+    name.map(|n| n.trim().split('.').next().unwrap_or_default().to_string()).filter(|n| is_name(n)).unwrap_or_else(|| "your computer".into())
+}
+
+/// Some devices are called "-".
+fn is_name(name: &str) -> bool {
+    name.chars().any(char::is_alphanumeric)
 }
 
 /// What goes on with playing from one device to the next.
@@ -81,6 +88,7 @@ pub struct Elsewhere {
     /// The window had the focus, and when a sync last started
     here: bool,
     pub asked: Option<Instant>,
+    looked: Option<Instant>,
 }
 
 impl App {
@@ -90,18 +98,42 @@ impl App {
         let paused = std::mem::replace(&mut self.elsewhere.was_going, going) && !going;
         // coming to this window from another device is when its song is wanted
         let here = self.ctx.input(|i| i.viewport().focused == Some(true));
-        let back = !std::mem::replace(&mut self.elsewhere.here, here) && here && self.elsewhere.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        let came = !std::mem::replace(&mut self.elsewhere.here, here) && here;
+        let back = came && self.elsewhere.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        let looks = here && !going && self.tube.side == tube::Side::Music && self.view == View::Home;
+        if looks && !self.busy.contains("elsewhere") && (came || self.elsewhere.looked.is_none_or(|t| t.elapsed() > LOOK)) {
+            self.look_elsewhere();
+        }
         let Some(st) = &mut self.sync else { return };
         if self.private {
             // the queue is this session's now, so what came before it stays unsent too
             self.elsewhere.sent = st.heard;
         } else if going {
+            // begun again after a while: the other devices hear of it soon, not with the next song
+            if unix_now().saturating_sub(st.heard) > 60 {
+                self.sync_due = self.sync_due.min(Instant::now() + Duration::from_secs(5));
+            }
             st.heard = unix_now();
         } else if paused {
             self.sync_due = self.sync_due.min(Instant::now() + Duration::from_secs(5));
         }
         if back {
             self.sync_due = Instant::now();
+        }
+    }
+
+    /// Asks for what plays elsewhere alone, between the syncs.
+    fn look_elsewhere(&mut self) {
+        let Some(st) = &self.sync else { return };
+        let (nsec, relays) = (st.nsec.clone(), st.relays.clone());
+        self.elsewhere.looked = Some(Instant::now());
+        self.spawn("elsewhere", move || Msg::Elsewhere(relay::Identity::from_nsec(&nsec).ok().and_then(|id| relay::read_one(&relays, &id, DOC))));
+    }
+
+    pub(crate) fn found_elsewhere(&mut self, json: Option<String>) {
+        let found = json.and_then(|json| Playing::read(&json));
+        if let Some(p) = found.filter(|p| self.elsewhere.there.as_ref().is_none_or(|old| p.at > old.at)) {
+            self.elsewhere.there = Some(p);
         }
     }
 
@@ -175,7 +207,15 @@ impl App {
         let (x, room) = (r.left() + 76.0, r.width() - 76.0 - 108.0);
         text(&painter, pos2(x, r.top() + 16.0), &t.title, 15.0, TEXT, room, semibold());
         let place = if t.is_radio() { String::new() } else { format!(" at {}", fmt_time(p.place(now))) };
-        text(&painter, pos2(x, r.top() + 38.0), &format!("Continue from {}{place}", p.name), 13.0, TEXT2, room, FontFamily::Proportional);
+        text(
+            &painter,
+            pos2(x, r.top() + 38.0),
+            &format!("Continue from {}{place}", if is_name(&p.name) { &p.name } else { "your other device" }),
+            13.0,
+            TEXT2,
+            room,
+            FontFamily::Proportional,
+        );
         let mut side = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(r.right() - 100.0, r.top()), pos2(r.right() - 12.0, r.bottom()))));
         let (mut go, mut pass) = (resp.clicked(), false);
         side.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -232,6 +272,7 @@ mod tests {
     #[test]
     fn only_a_later_one_from_another_device_is_offered() {
         let p = Playing { device: "phone".into(), at: 1000, ..Default::default() };
+        assert!(is_name("DESKTOP-1") && is_name("كمبيوتر") && !is_name("-"));
         assert!(p.offered("pc", 900, 1010) && p.offered("", 0, 1010));
         assert!(!p.offered("phone", 900, 1010) && !p.offered("pc", 1000, 1010) && !p.offered("pc", 900, 1000 + FRESH));
     }

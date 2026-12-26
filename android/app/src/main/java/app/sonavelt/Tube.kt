@@ -97,6 +97,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -679,7 +680,10 @@ class Tube(private val app: AppState) {
             val rest = found?.pictures.orEmpty() - setOfNotNull(picture)
             when {
                 // an address refused, which YouTube does at times for a moment, or run out after some hours
-                e.errorCode in 2000..2999 && again < 2 -> load(at, wait = 1_000L * again++)
+                e.errorCode in 2000..2999 && again < 2 -> {
+                    if ((e.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode == 403) YouTube.refusedQuickWay()
+                    load(at, wait = 1_000L * again++)
+                }
                 // a format this phone can't show: the next best
                 e.errorCode !in 2000..2999 && rest.isNotEmpty() -> { found = YouTube.Addresses(rest, found!!.sound, found!!.captions); prepare(at) }
                 else -> { loading = false; error = "Couldn't load the video" }

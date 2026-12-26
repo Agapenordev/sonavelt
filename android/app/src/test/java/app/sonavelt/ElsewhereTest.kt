@@ -32,6 +32,7 @@ class ElsewhereTest {
     }
 
     @Test fun onlyALaterOneFromAnotherDeviceIsOffered() {
+        assertTrue(isName("Pixel 8") && isName("هاتف") && !isName("-"))
         val p = Playing(device = "pc", at = 1000)
         assertTrue(p.offered("phone", 900, 1010) && p.offered("", 0, 1010))
         assertFalse(p.offered("pc", 900, 1010) || p.offered("phone", 1000, 1010) || p.offered("phone", 900, 1000 + 86_400))

@@ -383,12 +383,14 @@ object Nostr {
         data object Other : RelayMsg()
     }
 
-    internal fun reqMsg(sub: String, id: Identity) = buildJsonArray {
+    /** Asks for everything of ours, or for one doc. */
+    internal fun reqMsg(sub: String, id: Identity, only: String? = null) = buildJsonArray {
         add(JsonPrimitive("REQ"))
         add(JsonPrimitive(sub))
         add(buildJsonObject {
             put("kinds", buildJsonArray { add(JsonPrimitive(KIND)) })
             put("authors", buildJsonArray { add(JsonPrimitive(id.pubkeyHex)) })
+            if (only != null) put("#d", buildJsonArray { add(JsonPrimitive(dTag(id, only))) })
         })
     }.toString()
 
@@ -552,12 +554,12 @@ object Nostr {
         }
     }
 
-    private fun fetchOne(client: OkHttpClient, url: String, id: Identity, timeoutMs: Long, plain: Boolean): Pair<List<Event>, Boolean> {
+    private fun fetchOne(client: OkHttpClient, url: String, id: Identity, timeoutMs: Long, plain: Boolean, only: String?): Pair<List<Event>, Boolean> {
         val sub = "sonavelt"
         val events = mutableListOf<Event>()
         var eose = false
         withRelay(client, url, plain, timeoutMs, Unit) { ws ->
-            if (!ws.send(reqMsg(sub, id))) return@withRelay
+            if (!ws.send(reqMsg(sub, id, only))) return@withRelay
             var bytes = 0L
             while (true) {
                 val text = ws.next() ?: break
@@ -576,12 +578,15 @@ object Nostr {
         return events to eose
     }
 
+    /** One small doc alone, which is a lot less to ask for than all of them. */
+    fun readOne(relays: List<String>, id: Identity, name: String): String? = open(id, fetchWithin(relays, id, RELAY_TIMEOUT_MS, only = name).first)[name]
+
     /** Every relay in parallel; the events of all of them, and the relays that reached the end of their list. */
     fun fetch(relays: List<String>, id: Identity): Pair<List<Event>, List<String>> = fetchWithin(relays, id, RELAY_TIMEOUT_MS)
 
-    internal fun fetchWithin(relays: List<String>, id: Identity, timeoutMs: Long, plain: Boolean = false): Pair<List<Event>, List<String>> = runCatching {
+    internal fun fetchWithin(relays: List<String>, id: Identity, timeoutMs: Long, plain: Boolean = false, only: String? = null): Pair<List<Event>, List<String>> = runCatching {
         val client = clientWithin(timeoutMs)
-        val results = parallel(relays, emptyList<Event>() to false, timeoutMs) { fetchOne(client, it, id, timeoutMs, plain) }
+        val results = parallel(relays, emptyList<Event>() to false, timeoutMs) { fetchOne(client, it, id, timeoutMs, plain, only) }
         results.flatMap { it.first } to relays.filterIndexed { i, _ -> results[i].second }
     }.getOrDefault(emptyList<Event>() to emptyList())
 

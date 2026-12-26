@@ -26,6 +26,9 @@ private const val QUEUE = 120
 /** After a day it is only history, which Home has already. */
 private const val FRESH = 86_400L
 
+/** Some devices are called "-". */
+fun isName(name: String) = name.any { it.isLetterOrDigit() }
+
 @Serializable
 data class Playing(
     val v: Int = 0,
@@ -83,7 +86,7 @@ fun ElsewhereRow(app: AppState) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             T(t.title, 15, TEXT, SemiBold)
-            T("Continue from ${p.name}" + if (t.isRadio) "" else " at ${fmtTime(p.place(unixNow()))}", 13, TEXT2)
+            T("Continue from ${if (isName(p.name)) p.name else "your other device"}" + if (t.isRadio) "" else " at ${fmtTime(p.place(unixNow()))}", 13, TEXT2)
         }
         Spacer(Modifier.width(8.dp))
         RoundPlay(TEXT, 40.dp) { app.takeOver(p) }

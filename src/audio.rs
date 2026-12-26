@@ -442,8 +442,9 @@ fn reader(sh: &Arc<Shared>, input: &str, pipe: Option<std::process::ChildStdout>
     cmd.args(["-hide_banner", "-nostats", "-loglevel", "info"]);
     if input.starts_with("http") {
         // some stations and CDNs refuse ffmpeg's default "Lavf" agent with 403
-        cmd.args(["-user_agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1"]);
-        if input.contains(".googlevideo.com/") {
+        let youtube = input.contains(".googlevideo.com/");
+        cmd.args(["-user_agent", if youtube { "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1" } else { crate::sources::RADIO_UA }]);
+        if youtube {
             cmd.args(["-rw_timeout", "4000000", "-reconnect", "1", "-reconnect_delay_max", "1"]);
         } else {
             // without a timeout a server that goes silent holds the read forever

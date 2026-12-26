@@ -5,11 +5,13 @@ use crate::library::{Source, Track};
 use crate::outside::{OUTSIDE, is_web};
 use crate::subtitles::Caption;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
 
+/// For stations: some servers send a browser their web page in place of the sound, and some refuse ffmpeg's own name.
+pub const RADIO_UA: &str = "sonavelt/0.1";
 const UA: &str = "sonavelt/0.1 (https://github.com/)";
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "wma", "webm"];
 
@@ -237,37 +239,52 @@ pub struct AlbumPick {
     pub id: u64,
 }
 
-/// Albums for you: the best-known releases of each of these artists, from Deezer, one request per
-/// artist, all at once. Each artist's are kept for a day in the cache folder, so when who you play
-/// changes only the new ones are asked for; what's kept stands in when Deezer can't be reached.
-pub fn albums_for(artists: &[String]) -> Vec<AlbumPick> {
-    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("albums-v4.json");
+/// Albums for you: everything these artists released, from Deezer, one request per artist and ten at once. Each artist's
+/// are kept in the cache folder, so when who you play changes only the new ones are asked for; what's kept stands in when
+/// Deezer can't be reached. With it, whether there are artists left to ask for: a few come at a time, so a page can fill in.
+pub fn albums_for(artists: &[String]) -> (Vec<AlbumPick>, bool) {
+    let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("albums-v5.json");
     let mut kept: HashMap<String, (u64, Vec<AlbumPick>)> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let key = |name: &String| crate::library::artist_key(name);
-    let old: Vec<String> = artists.iter().filter(|a| kept.get(&key(a)).is_none_or(|(at, _)| now.saturating_sub(*at) >= 86_400)).cloned().collect();
+    // a day for who you play most, whose new ones you'd miss first, and a week for the others
+    let fresh = |n: usize| if n < ALBUM_ARTISTS { 86_400 } else { 7 * 86_400 };
+    let due = artists.iter().enumerate().filter(|(n, a)| kept.get(&key(a)).is_none_or(|(at, _)| now.saturating_sub(*at) >= fresh(*n)));
+    let mut old: Vec<String> = due.map(|(_, a)| a.clone()).collect();
+    let more = old.len() > ALBUM_ARTISTS;
+    old.truncate(ALBUM_ARTISTS);
     let found: Vec<(String, Vec<AlbumPick>)> = std::thread::scope(|s| {
         let jobs: Vec<_> = old
             .iter()
             .map(|name| {
                 s.spawn(move || {
-                    let a = artist_photos(vec![name.clone()]).0.pop()?.1?;
-                    let body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "100")]).ok()?;
-                    Some((key(name), releases_from(&body, &a.name, 10)))
+                    // one Deezer doesn't know has none, which is worth keeping too
+                    let Some(a) = artist_photos(vec![name.clone()]).0.pop()?.1 else { return Some((key(name), vec![])) };
+                    let body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "300")]).ok()?;
+                    Some((key(name), releases_from(&body, &a.name)))
                 })
             })
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
+    let answered = found.len() == old.len();
     if !found.is_empty() {
         kept.extend(found.into_iter().map(|(k, albums)| (k, (now, albums))));
         kept.retain(|_, (at, _)| now.saturating_sub(*at) < 30 * 86_400);
         let _ = std::fs::create_dir_all(file.parent().unwrap());
         let _ = std::fs::write(&file, serde_json::to_vec(&kept).unwrap_or_default());
     }
-    let theirs = artists.iter().filter_map(|a| kept.get(&key(a))).enumerate();
-    mix_artists(theirs.flat_map(|(who, (_, albums))| albums.iter().cloned().enumerate().map(move |(n, a)| (who, n, a))).collect())
+    // artists you play less come below, so what's on the page stays where it is while they arrive
+    let mut seen = HashSet::new();
+    let albums = artists.chunks(ALBUM_ARTISTS).flat_map(|some| {
+        let theirs = some.iter().filter_map(|a| kept.get(&key(a))).enumerate();
+        mix_artists(theirs.flat_map(|(who, (_, albums))| albums.iter().cloned().enumerate().map(move |(n, a)| (who, n, a))).collect())
+    });
+    (albums.filter(|a| seen.insert(a.title.to_lowercase())).collect(), more && answered)
 }
+
+/// How many artists' albums are asked for at once.
+const ALBUM_ARTISTS: usize = 10;
 
 /// Asks Deezer's public catalog. Asked too often it answers with an error for a few seconds, which passes for "nothing
 /// found" unless told apart: that is waited out.
@@ -319,17 +336,17 @@ fn kept_for_artist<T: serde::Serialize + serde::de::DeserializeOwned + Clone>(
     Ok(found)
 }
 
-/// An artist's albums and EPs, the best known of them, oldest first.
+/// An artist's albums and EPs, oldest first.
 pub fn artist_albums(name: &str) -> Result<Vec<AlbumPick>, String> {
-    kept_for_artist("artist-albums.json", name, || {
+    kept_for_artist("artist-albums-v2.json", name, || {
         let Some((_, Some(a))) = artist_photos(vec![name.to_owned()]).0.pop() else { return Ok(vec![]) };
-        let mut body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "100")])?;
+        let mut body = deezer(&format!("artist/{}/albums", a.id), &[("limit", "300")])?;
         if let Some(all) = body["data"].as_array_mut() {
             // a song's remixes are often sold as an album
             let remixes = |r: &Value| r["title"].as_str().is_some_and(|t| t.to_lowercase().contains("remixes"));
             all.retain(|r| r["record_type"] != "single" && !remixes(r));
         }
-        let mut albums = releases_from(&body, &a.name, 40);
+        let mut albums = releases_from(&body, &a.name);
         albums.sort_by(|a, b| a.year.cmp(&b.year));
         Ok(albums)
     })
@@ -406,9 +423,9 @@ pub fn heard(ids: Vec<String>) -> Vec<(String, Option<Track>)> {
     ids.into_iter().filter_map(|id| saved.get(&id).cloned().map(|t| (id, t))).collect()
 }
 
-/// An artist's `n` best-known albums, EPs and singles from a Deezer artist/albums page; editions
+/// An artist's albums, EPs and singles from a Deezer artist/albums page, best known first; editions
 /// of one release count once, compilations not at all.
-fn releases_from(body: &Value, artist: &str, n: usize) -> Vec<AlbumPick> {
+fn releases_from(body: &Value, artist: &str) -> Vec<AlbumPick> {
     let mut all: Vec<(u64, AlbumPick)> = body["data"]
         .as_array()
         .map(|d| {
@@ -437,7 +454,7 @@ fn releases_from(body: &Value, artist: &str, n: usize) -> Vec<AlbumPick> {
     all.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut picks: Vec<AlbumPick> = vec![];
     for (_, a) in all {
-        if picks.len() < n && !picks.iter().any(|b| b.title.eq_ignore_ascii_case(&a.title)) {
+        if !picks.iter().any(|b| b.title.eq_ignore_ascii_case(&a.title)) {
             picks.push(a);
         }
     }
@@ -1324,13 +1341,7 @@ pub fn remove_download(id: &str) -> Result<(), String> {
 /// the first metadata block (a few KB), so it's cheap to call every so often.
 pub fn radio_now(url: &str) -> Option<String> {
     use std::io::Read;
-    let resp = WEB
-        .get(url)
-        .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1")
-        .set("Icy-MetaData", "1")
-        .timeout(std::time::Duration::from_secs(10))
-        .call()
-        .ok()?;
+    let resp = WEB.get(url).set("User-Agent", RADIO_UA).set("Icy-MetaData", "1").timeout(std::time::Duration::from_secs(10)).call().ok()?;
     let every: u64 = resp.header("icy-metaint")?.trim().parse().ok()?;
     let mut r = resp.into_reader();
     std::io::copy(&mut (&mut r).take(every), &mut std::io::sink()).ok()?;
@@ -1508,7 +1519,7 @@ fn station(s: &Value) -> Option<Track> {
 /// host, refused); slow or odd servers are given the benefit of the doubt.
 fn stream_alive(source: &Source) -> Option<bool> {
     let Source::Radio(url) = source else { return Some(true) };
-    match OUTSIDE.get(url).set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) sonavelt/0.1").timeout(std::time::Duration::from_secs(5)).call() {
+    match OUTSIDE.get(url).set("User-Agent", RADIO_UA).timeout(std::time::Duration::from_secs(5)).call() {
         Ok(_) => Some(true),
         Err(ureq::Error::Status(code, _)) => Some(code < 400),
         Err(ureq::Error::Transport(t)) => match t.kind() {
@@ -1934,11 +1945,10 @@ mod tests {
             {"title": "Mayhem (Deluxe) [Remastered]", "record_type": "album", "fans": 5},
             {"title": "(Untitled)", "record_type": "single", "fans": 1}
         ]});
-        let r = releases_from(&body, "Lady Gaga", 10);
+        let r = releases_from(&body, "Lady Gaga");
         let got: Vec<(&str, &str, &str)> = r.iter().map(|a| (a.title.as_str(), a.kind.as_str(), a.year.as_str())).collect();
         assert_eq!(got, [("MAYHEM", "Album", "2025"), ("Abracadabra", "Single", ""), ("The Fame Monster", "EP", ""), ("(Untitled)", "Single", "")]);
         assert_eq!(r[0].cover.as_deref(), Some("https://c/1"));
-        assert_eq!(releases_from(&body, "Lady Gaga", 1).len(), 1);
     }
 
     #[test]
@@ -2015,7 +2025,7 @@ mod tests {
         let photo = artist_photos(vec!["Lady Gaga".into()]).0;
         let gaga = photo[0].1.clone().unwrap();
         let body: Value = WEB.get(&format!("https://api.deezer.com/artist/{}/albums", gaga.id)).query("limit", "100").call().unwrap().into_json().unwrap();
-        let albums = releases_from(&body, &gaga.name, 10);
+        let albums = releases_from(&body, &gaga.name);
         for a in &albums {
             println!("{} ({}, {}) {:?}", a.title, a.kind, a.year, a.cover);
         }

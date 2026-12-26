@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings.Global
@@ -175,6 +176,18 @@ class SyncAsk(val st: SyncState, val remote: Nostr.Fetched, val n: Int)
 /** An import on its way into Your library: its name once known, how many songs and how many are looked up. */
 class Importing(val name: String, val total: Int, val cover: String? = null) {
     val done = AtomicInteger()
+}
+
+/** What to do about a song or station that stopped with an error. */
+enum class Recover { Wait, Again, Move, Tell }
+
+/** A dropped connection isn't a station that's gone: it's asked again first, and not while the phone is offline. */
+fun recover(t: Track, online: Boolean, retries: Int) = when {
+    t.isLocal && !t.isServer -> Recover.Tell
+    !online -> Recover.Wait
+    retries == 0 -> Recover.Again
+    t.isRadio && retries == 1 -> Recover.Move
+    else -> Recover.Tell
 }
 
 fun count(n: Int, word: String) = if (n == 1) "1 $word" else "$n ${word}s"
@@ -357,7 +370,11 @@ class AppState(val ctx: Context) {
 
     /** Every track handed to the player, by key, so its items map back to tracks. */
     private val registry = HashMap<String, Track>()
-    private var fallbackTried = false
+    /** How often what plays has been started again since it last played well, and when. */
+    private var retries = 0
+    private var retriedAt = 0L
+    /** It stopped because the phone was offline: it goes on once it's back. */
+    private var waitsForNet = false
     private var pendingStart = false
     private var lastPos = 0.0
     private var sessionHeard = 0.0
@@ -582,18 +599,22 @@ class AppState(val ctx: Context) {
         }
     }
 
-    /** Asks for the albums of who you play most, when that changed or they're a day old. What's there stays meanwhile. */
+    private val onAlbums get() = view == View.Discover && discoverTab == DiscoverTab.Albums || view is View.Album
+
+    /** Asks for the albums of who you play, when that changed or they're a day old. What's there stays meanwhile. Until the
+     *  page is opened it's only the ones you play most. */
     private fun findAlbums() {
-        val artists = topArtists(10)
+        val artists = topArtists(if (onAlbums) 100 else 10)
         if (artists.isEmpty() || "albums" in busy || albumsOf?.let { (of, at) -> of == artists && System.currentTimeMillis() - at < DAY_MS } == true) return
         task("albums") {
-            io { albumsFor(ctx.cacheDir, artists) }.onSuccess { found ->
-                if (found.isEmpty()) return@onSuccess
+            do {
+                val (found, more) = io { albumsFor(ctx.cacheDir, artists) }.getOrNull() ?: break
+                if (found.isEmpty()) break
                 // the one on screen stays, also when its artist isn't among them anymore
                 val open = (view as? View.Album)?.let { v -> albumPicks.firstOrNull { it.title == v.name } }
                 albumPicks = found.filter { it.title != open?.title } + listOfNotNull(open)
-                albumsOf = artists to System.currentTimeMillis()
-            }
+                albumsOf = if (more) null else artists to System.currentTimeMillis()
+            } while (more && onAlbums)
         }
     }
 
@@ -737,6 +758,8 @@ class AppState(val ctx: Context) {
         busy[tag] = Unit
         main.launch { try { work() } finally { busy.remove(tag) } }
     }
+
+    private fun online() = ctx.getSystemService(ConnectivityManager::class.java).activeNetwork != null
 
     suspend fun <T> io(f: () -> T): Result<T> = withContext(Dispatchers.IO) { runCatching(f) }
 
@@ -1209,7 +1232,8 @@ class AppState(val ctx: Context) {
     }
 
     private fun start() {
-        fallbackTried = false
+        retries = 0
+        waitsForNet = false
         player.prepare()
         player.play()
     }
@@ -1429,6 +1453,7 @@ class AppState(val ctx: Context) {
         open = true
         showPicture()
         if (sync != null) syncClock.opened(SystemClock.elapsedRealtime())
+        lookedElsewhere = 0
     }
 
     private fun showPicture() = tube.picture(open && view is View.Watch)
@@ -1633,13 +1658,28 @@ class AppState(val ctx: Context) {
         main.launch { saveSync(st) }
     }
 
+    private var lookedElsewhere = 0L
+
+    /** Asks for what plays elsewhere alone, between the syncs, while Home is in front of you with nothing playing. */
+    private fun lookElsewhere() {
+        val st = sync ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!open || playing || onVideos || view != View.Home || "elsewhere" in busy || lookedElsewhere > 0 && now - lookedElsewhere < 20_000) return
+        lookedElsewhere = now
+        val relays = st.relays.toList()
+        task("elsewhere") {
+            val found = io { Nostr.readOne(relays, identity(st), PLAYING)?.let(Playing::read) }.getOrNull() ?: return@task
+            if (sync === st && found.at > (elsewhere?.at ?: 0)) elsewhere = found
+        }
+    }
+
     /** Takes in what the relays hold, and gives this device's own to send when it was heard later. */
     private fun sharePlaying(st: SyncState, docs: Map<String, String>): String? {
         elsewhere = docs[PLAYING]?.let(Playing::read)
         val heard = st.heard
         if (private || heard <= sent || (elsewhere?.at ?: 0) >= heard) return null
         if (st.device.isEmpty()) st.device = newPlaylistId()
-        val name = Global.getString(ctx.contentResolver, "device_name") ?: Build.MODEL
+        val name = listOf(Global.getString(ctx.contentResolver, "device_name"), Build.MODEL).firstOrNull { it != null && isName(it) } ?: "your phone"
         val own = Playing.of(queue, qpos, position()) ?: return null
         sending = heard
         return own.copy(device = st.device, name = name, at = heard, going = playing).json()
@@ -1707,6 +1747,13 @@ class AppState(val ctx: Context) {
         listens.tick(t.takeIf { !private && player.isPlaying }, sessionHeard)
         // in a private session the queue is that session's, so what came before it stays unsent too
         sync?.let { if (private) sent = it.heard else if (player.isPlaying) it.heard = unixNow() }
+        if (waitsForNet && player.playWhenReady && online()) {
+            waitsForNet = false
+            retries = 0
+            if (current?.isRadio == true) player.seekToDefaultPosition()
+            player.prepare()
+        }
+        lookElsewhere()
         lastPos = position()
         tube.tick(open)
         if (++saveClock % 15 == 0) saveNow()
@@ -1773,7 +1820,7 @@ class AppState(val ctx: Context) {
             }
             radioNow = null
             lastPos = 0.0
-            fallbackTried = false
+            retries = 0
             fetchLyrics()
             current?.let { if (player.playWhenReady) started(it) else pendingStart = true }
         }
@@ -1785,6 +1832,8 @@ class AppState(val ctx: Context) {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playing = isPlaying
             if (!isPlaying && !player.playWhenReady && !private) syncSoon()
+            // begun again after a while: the other devices hear of it soon, not with the next song
+            if (isPlaying && !private && sync?.let { unixNow() - it.heard > 60 } == true) syncSoon()
             if (isPlaying && pendingStart) current?.let(::started)
         }
 
@@ -1808,33 +1857,37 @@ class AppState(val ctx: Context) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            val t = current
-            when {
-                // YouTube refuses an address now and then: look it up again, once
-                t != null && t.isYouTube && !fallbackTried -> {
-                    fallbackTried = true
-                    YouTube.forget(t.ref)
+            val t = current ?: return
+            val now = SystemClock.elapsedRealtime()
+            if (now - retriedAt > 60_000) retries = 0
+            retriedAt = now
+            val why = error.cause?.message ?: error.errorCodeName
+            when (recover(t, online(), retries++)) {
+                Recover.Wait -> { waitsForNet = true; toast("No internet connection") }
+                Recover.Again -> {
+                    if (t.isYouTube) YouTube.forget(t.ref)
+                    // a station goes on from now, not from where it stopped: that part is gone
+                    if (t.isRadio) player.seekToDefaultPosition()
                     player.prepare()
                 }
-                // a station stopped answering: look for where it moved, once per play
-                t != null && t.isRadio && !fallbackTried -> {
-                    fallbackTried = true
-                    task("moved") {
-                        val moved = io { stationMoved(t.title, t.ref) }.getOrNull()
-                        if (moved == null || current?.src != t.src) { if (moved == null) toast("This station is offline right now"); return@task }
-                        // fix it everywhere it's saved, so it keeps working
-                        raw.allSaved().forEach { list -> list.replaceAll { if (it.src == t.src) it.copy(src = moved.src, art = it.art ?: moved.art) else it } }
-                        changed()
-                        val fixed = t.copy(src = moved.src)
-                        registry[fixed.key] = fixed
-                        player.replaceMediaItem(player.currentMediaItemIndex, mediaItem(fixed))
-                        player.prepare()
-                        player.play()
-                        fallbackTried = true // one move per play
+                Recover.Move -> task("moved") {
+                    val moved = io { stationMoved(t.title, t.ref) }.getOrNull()
+                    if (current?.src != t.src) return@task
+                    if (moved == null) {
+                        val gone = io { streamAlive(t.ref) }.getOrNull() == false
+                        return@task toast(if (gone) "This station is offline right now" else "Can't play this station: $why")
                     }
+                    // fix it everywhere it's saved, so it keeps working
+                    raw.allSaved().forEach { list -> list.replaceAll { if (it.src == t.src) it.copy(src = moved.src, art = it.art ?: moved.art) else it } }
+                    changed()
+                    val fixed = t.copy(src = moved.src)
+                    registry[fixed.key] = fixed
+                    player.replaceMediaItem(player.currentMediaItemIndex, mediaItem(fixed))
+                    player.prepare()
+                    player.play()
+                    retries = 2 // one move per play
                 }
-                t != null && t.isServer -> toast("Your music server can't play this right now")
-                else -> toast("Can't play: ${error.cause?.message ?: error.errorCodeName}")
+                Recover.Tell -> toast(if (t.isServer) "Your music server can't play this right now" else "Can't play: $why")
             }
         }
     }

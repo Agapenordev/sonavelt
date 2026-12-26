@@ -185,30 +185,44 @@ data class AlbumPick(
 @Serializable
 private class SavedAlbums(val at: Long, val albums: List<AlbumPick>)
 
-/** Albums for you: the best-known releases of each of these artists, from Deezer, all at once. Each artist's are kept
- *  for a day in the cache folder, so when who you play changes only the new ones are asked for; what's kept stands in
- *  when Deezer can't be reached. */
-fun albumsFor(cache: File, artists: List<String>): List<AlbumPick> {
-    val file = File(cache, "albums-v4.json")
+/** How many artists' albums are asked for at once. */
+private const val ALBUM_ARTISTS = 10
+
+/** Albums for you: everything these artists released, from Deezer, ten artists at once. Each artist's are kept in the cache
+ *  folder, so when who you play changes only the new ones are asked for; what's kept stands in when Deezer can't be reached.
+ *  With it, whether there are artists left to ask for: a few come at a time, so a page can fill in. */
+fun albumsFor(cache: File, artists: List<String>): Pair<List<AlbumPick>, Boolean> {
+    val file = File(cache, "albums-v5.json")
     val kept = runCatching { Library.json.decodeFromString<Map<String, SavedAlbums>>(file.readText()) }.getOrDefault(emptyMap()).toMutableMap()
     val now = System.currentTimeMillis()
-    val known = artistPhotos(cache, artists.filter { a -> kept[artistKey(a)].let { it == null || now - it.at >= DAY_MS } }).first
+    // a day for who you play most, whose new ones you'd miss first, and a week for the others
+    val due = artists.filterIndexed { n, a -> kept[artistKey(a)].let { it == null || now - it.at >= if (n < ALBUM_ARTISTS) DAY_MS else 7 * DAY_MS } }
+    val some = due.take(ALBUM_ARTISTS)
+    val known = artistPhotos(cache, some).first
     val found = runBlocking(Dispatchers.IO) {
-        known.mapNotNull { (key, a) -> a?.let { async { deezer("https://api.deezer.com/artist/${a.id}/albums?limit=100")?.takeIf { it.has("data") }?.let { key to SavedAlbums(now, releasesFrom(it, a.name, 10)) } } } }.awaitAll().filterNotNull()
+        known.map { (key, a) ->
+            async {
+                // one Deezer doesn't know has none, which is worth keeping too
+                if (a == null) return@async key to SavedAlbums(now, emptyList())
+                deezer("https://api.deezer.com/artist/${a.id}/albums?limit=300")?.takeIf { it.has("data") }?.let { key to SavedAlbums(now, releasesFrom(it, a.name)) }
+            }
+        }.awaitAll().filterNotNull()
     }
     if (found.isNotEmpty()) {
         kept += found
         kept.values.removeAll { now - it.at > 30 * DAY_MS }
         runCatching { file.parentFile?.mkdirs(); file.writeText(Library.json.encodeToString<Map<String, SavedAlbums>>(kept)) }
     }
-    return mixArtists(artists.mapNotNull { kept[artistKey(it)]?.albums })
+    // artists you play less come below, so what's on the page stays where it is while they arrive
+    val albums = artists.chunked(ALBUM_ARTISTS).flatMap { few -> mixArtists(few.mapNotNull { kept[artistKey(it)]?.albums }) }
+    return albums.distinctBy { it.title.lowercase() } to (due.size > some.size && found.size == some.distinctBy(::artistKey).size)
 }
 
 const val DAY_MS = 24 * 3600_000L
 
-/** An artist's `n` best-known albums, EPs and singles from a Deezer artist/albums page; editions of one
+/** An artist's albums, EPs and singles from a Deezer artist/albums page, best known first; editions of one
  *  release count once, compilations not at all. */
-fun releasesFrom(body: JSONObject, artist: String, n: Int): List<AlbumPick> {
+fun releasesFrom(body: JSONObject, artist: String): List<AlbumPick> {
     val data = body.optJSONArray("data") ?: return emptyList()
     val all = (0 until data.length()).map { data.getJSONObject(it) }.mapNotNull { r ->
         val kind = when (r.optString("record_type")) { "album" -> "Album"; "ep" -> "EP"; "single" -> "Single"; else -> return@mapNotNull null }
@@ -217,7 +231,7 @@ fun releasesFrom(body: JSONObject, artist: String, n: Int): List<AlbumPick> {
         r.optLong("fans") to AlbumPick(withoutEdition(title), artist, kind = kind, cover = cover, year = r.optString("release_date").take(4))
     }.sortedByDescending { it.first }
     val picks = mutableListOf<AlbumPick>()
-    for ((_, a) in all) if (picks.size < n && picks.none { it.title.equals(a.title, ignoreCase = true) }) picks += a
+    for ((_, a) in all) if (picks.none { it.title.equals(a.title, ignoreCase = true) }) picks += a
     return picks
 }
 

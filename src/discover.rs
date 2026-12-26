@@ -521,14 +521,15 @@ impl App {
         }
     }
 
-    /// Asks for the albums of who you play most, when that changed or they're a day old. What's there stays meanwhile.
+    /// Asks for the albums of who you play, when that changed or they're a day old. What's there stays meanwhile. Until
+    /// the page is opened it's only the ones you play most.
     pub(crate) fn find_albums(&mut self) {
-        let artists = self.top_artists(10);
+        let artists = self.top_artists(if matches!(self.view, View::Albums | View::Album(_)) { 100 } else { 10 });
         let known = self.albums_of.as_ref().is_some_and(|(of, at)| *of == artists && at.elapsed().as_secs() < 86_400);
         if !artists.is_empty() && !known && !self.busy.contains("albums") {
             self.spawn("albums", move || {
-                let albums = sources::albums_for(&artists);
-                Msg::Albums(artists, albums)
+                let (albums, more) = sources::albums_for(&artists);
+                Msg::Albums(artists, albums, more)
             });
         }
     }
@@ -539,30 +540,24 @@ impl App {
             ("EP", "EPs", "Shorter releases"),
             ("Single", "Singles", "One song, or two or three"),
         ];
-        let sections: Vec<(&str, &str, Vec<Group>)> = kinds
-            .iter()
-            .map(|(kind, title, sub)| {
-                let groups = self
-                    .album_picks
-                    .iter()
-                    .filter(|a| a.kind == *kind)
-                    .map(|a| Group {
-                        name: a.title.clone(),
-                        meta: if a.year.is_empty() { a.artist.clone() } else { format!("{} · {}", a.artist, a.year) },
-                        year: None,
-                        tracks: a.tracks.clone(),
-                        pic: cover_track(a),
-                    })
-                    .collect();
-                (*title, *sub, groups)
-            })
-            .filter(|(_, _, g): &(&str, &str, Vec<Group>)| !g.is_empty())
-            .collect();
+        let sections = self.album_shelves.take().unwrap_or_else(|| {
+            let shelf = |kind: &str| -> Vec<Group> {
+                let of_kind = self.album_picks.iter().filter(|a| a.kind == kind);
+                let group = |a: &sources::AlbumPick| Group {
+                    name: a.title.clone(),
+                    meta: if a.year.is_empty() { a.artist.clone() } else { format!("{} · {}", a.artist, a.year) },
+                    year: None,
+                    tracks: a.tracks.clone(),
+                    pic: cover_track(a),
+                };
+                of_kind.map(group).collect()
+            };
+            kinds.iter().map(|(kind, title, sub)| (*title, *sub, shelf(kind))).filter(|(_, _, g)| !g.is_empty()).collect()
+        });
         // taken for this frame: the grid needs the rest of the app
         let own = std::mem::take(&mut self.local_albums);
-        let all = own.len() + self.album_picks.len();
         let mut by_artist = self.lib.settings.albums_by_artist;
-        self.header(ui, "Albums", &if all == 0 { String::new() } else { count(all, "release") });
+        self.header(ui, "Albums", "");
         let since = self.view_since;
         let open = egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -603,6 +598,7 @@ impl App {
             })
             .inner;
         self.local_albums = own;
+        self.album_shelves = Some(sections);
         if by_artist != self.lib.settings.albums_by_artist {
             self.lib.settings.albums_by_artist = by_artist;
             self.lib.save();

@@ -345,6 +345,13 @@ class PortTest {
         assertNull(youtubeId("https://stream.example.com/live?v=abcdefghijk"))
     }
 
+    @Test fun aDroppedConnectionIsAskedAgainBeforeAStationCountsAsGone() {
+        val (song, station, file) = listOf("y:a", "r:http://x/", "l:content://x").map { Track("t", "a", it) }
+        assertEquals(listOf(Recover.Again, Recover.Move, Recover.Tell), (0..2).map { recover(station, true, it) })
+        assertEquals(listOf(Recover.Again, Recover.Tell), (0..1).map { recover(song, true, it) })
+        assertEquals(listOf(Recover.Wait, Recover.Wait, Recover.Tell), listOf(recover(station, false, 1), recover(song, false, 0), recover(file, false, 0)))
+    }
+
     @Test fun theClosestLengthWins() {
         fun pick(secs: Double?) = bestMatch(listOf(yt("live", "x", 300.0), yt("song", "x", 212.0), yt("edit", "x", 205.0)), secs)!!.title
         assertEquals("song", pick(211.0))
@@ -387,13 +394,12 @@ class PortTest {
             {"title": "(Untitled)", "record_type": "single", "fans": 1}
         ]}""",
         )
-        val r = releasesFrom(body, "Lady Gaga", 10)
+        val r = releasesFrom(body, "Lady Gaga")
         assertEquals(
             listOf(Triple("MAYHEM", "Album", "2025"), Triple("Abracadabra", "Single", ""), Triple("The Fame Monster", "EP", ""), Triple("(Untitled)", "Single", "")),
             r.map { Triple(it.title, it.kind, it.year) },
         )
         assertEquals("https://c/1", r[0].cover)
-        assertEquals(1, releasesFrom(body, "Lady Gaga", 1).size)
     }
 
     @Test fun anAlbumOpensOnlyWithItsOwnSongs() {
@@ -427,9 +433,9 @@ class PortTest {
     @Test fun albumsLive() {
         org.junit.Assume.assumeTrue("asks Deezer and YouTube Music", System.getenv("SONAVELT_LIVE") == "1")
         val cache = java.nio.file.Files.createTempDirectory("albums").toFile()
-        val listed = albumsFor(cache, listOf("Lady Gaga"))
+        val listed = albumsFor(cache, listOf("Lady Gaga")).first
         assertTrue(listed.size > 5)
-        assertEquals(listed.map { it.title }, albumsFor(cache, listOf("Lady Gaga")).map { it.title })
+        assertEquals(listed.map { it.title }, albumsFor(cache, listOf("Lady Gaga")).first.map { it.title })
         val songs = albumTracks(cache, AlbumPick("Greatest Hits", "Ice Cube", year = "2001"))
         assertTrue(songs.size >= 15 && songs[0].artist == "Ice Cube")
     }

@@ -174,6 +174,11 @@ pub fn read(relays: &[String], id: &Identity) -> Fetched {
     Fetched { docs: open(id, &events), answered, newest: newest(id, &events) }
 }
 
+/// One small doc alone, which is a lot less to ask for than all of them.
+pub fn read_one(relays: &[String], id: &Identity, name: &str) -> Option<String> {
+    open(id, &fetch_within(relays, id, Some(name), RELAY_TIMEOUT).0).remove(name)
+}
+
 pub const DEFAULT_RELAYS: [&str; 3] = ["wss://nostr.mom", "wss://nos.lol", "wss://relay.primal.net"];
 
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -192,8 +197,13 @@ pub enum RelayMsg {
     Other,
 }
 
-fn req_msg(sub: &str, id: &Identity) -> String {
-    serde_json::json!(["REQ", sub, { "kinds": [KIND], "authors": [id.keys.public_key().to_hex()] }]).to_string()
+/// Asks for everything of ours, or for one doc.
+fn req_msg(sub: &str, id: &Identity, only: Option<&str>) -> String {
+    let mut filter = serde_json::json!({ "kinds": [KIND], "authors": [id.keys.public_key().to_hex()] });
+    if let Some(name) = only {
+        filter["#d"] = serde_json::json!([d_tag(id, name)]);
+    }
+    serde_json::json!(["REQ", sub, filter]).to_string()
 }
 
 fn event_msg(e: &Event) -> String {
@@ -339,11 +349,11 @@ fn send(ws: &mut Socket, text: String) -> Option<()> {
     ws.send(Message::text(text)).ok()
 }
 
-fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) {
+fn fetch_one(url: &str, id: &Identity, only: Option<&str>, timeout: Duration) -> (Vec<Event>, bool) {
     let mut events = Vec::new();
     let Some((mut ws, _dog, deadline)) = dial(url, timeout) else { return (events, false) };
     let sub = "sonavelt";
-    if send(&mut ws, req_msg(sub, id)).is_none() {
+    if send(&mut ws, req_msg(sub, id, only)).is_none() {
         return (events, false);
     }
     let (mut bytes, mut eose) = (0, false);
@@ -369,12 +379,12 @@ fn fetch_one(url: &str, id: &Identity, timeout: Duration) -> (Vec<Event>, bool) 
 
 /// Every relay in parallel; the events of all of them, and the relays that reached the end of their list.
 fn fetch(relays: &[String], id: &Identity) -> (Vec<Event>, Vec<String>) {
-    fetch_within(relays, id, RELAY_TIMEOUT)
+    fetch_within(relays, id, None, RELAY_TIMEOUT)
 }
 
-fn fetch_within(relays: &[String], id: &Identity, timeout: Duration) -> (Vec<Event>, Vec<String>) {
+fn fetch_within(relays: &[String], id: &Identity, only: Option<&str>, timeout: Duration) -> (Vec<Event>, Vec<String>) {
     let results: Vec<(Vec<Event>, bool)> = std::thread::scope(|s| {
-        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id, timeout))).collect();
+        let handles: Vec<_> = relays.iter().map(|url| s.spawn(move || fetch_one(url, id, only, timeout))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let answered = relays.iter().zip(&results).filter(|(_, r)| r.1).map(|(url, _)| url.clone()).collect();
@@ -606,12 +616,15 @@ mod tests {
     #[test]
     fn relay_messages() {
         let id = fixture_id();
-        let req = req_msg("s1", &id);
+        let req = req_msg("s1", &id, None);
         let v: serde_json::Value = serde_json::from_str(&req).unwrap();
         assert_eq!(v[0], "REQ");
         assert_eq!(v[1], "s1");
         assert_eq!(v[2]["kinds"][0], 30078);
         assert_eq!(v[2]["authors"][0], id.keys.public_key().to_hex());
+        assert!(v[2].get("#d").is_none());
+        let one: serde_json::Value = serde_json::from_str(&req_msg("s1", &id, Some("playing"))).unwrap();
+        assert_eq!(one[2]["#d"], serde_json::json!([d_tag(&id, "playing")]));
 
         let sealed = &fixture()["relay"]["sealed"]["event"];
         let line = serde_json::json!(["EVENT", "s1", sealed]).to_string();
@@ -677,7 +690,7 @@ mod tests {
         for kind in ["silent", "trickle", "mute"] {
             let relays = vec![bad_relay(kind)];
             let t = Instant::now();
-            let (got, answered) = fetch_within(&relays, &id, Duration::from_secs(1));
+            let (got, answered) = fetch_within(&relays, &id, None, Duration::from_secs(1));
             assert_eq!((got.len(), answered.len()), (0, 0), "{kind}");
             assert!(t.elapsed() < Duration::from_millis(2000), "fetch {kind}: {:?}", t.elapsed());
 
@@ -693,7 +706,7 @@ mod tests {
         let id = fixture_id();
         let relays = vec!["wss://nonexistent.invalid".to_string(), "ws://127.0.0.1:1".to_string(), "wss://".to_string()];
         let t = Instant::now();
-        assert!(fetch_within(&relays, &id, Duration::from_secs(1)).1.is_empty());
+        assert!(fetch_within(&relays, &id, None, Duration::from_secs(1)).1.is_empty());
         assert!(t.elapsed() < Duration::from_millis(3000), "{:?}", t.elapsed());
     }
 
@@ -714,7 +727,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_secs(1));
         });
-        let (got, answered) = fetch_within(std::slice::from_ref(&url), &id, Duration::from_secs(2));
+        let (got, answered) = fetch_within(std::slice::from_ref(&url), &id, None, Duration::from_secs(2));
         assert_eq!(answered, [url]);
         assert_eq!(got, ours);
     }
@@ -745,7 +758,7 @@ mod tests {
         let id = fixture_id();
         let good = bad_relay("empty");
         let relays = vec![bad_relay("mute"), good.clone(), "ws://127.0.0.1:1".to_string()];
-        let (got, answered) = fetch_within(&relays, &id, Duration::from_secs(1));
+        let (got, answered) = fetch_within(&relays, &id, None, Duration::from_secs(1));
         assert!(got.is_empty());
         assert_eq!(answered, [good]);
     }

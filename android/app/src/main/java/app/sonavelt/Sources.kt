@@ -35,6 +35,8 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 
 const val UA = "sonavelt/0.1 (https://github.com/Agapenordev/sonavelt)"
+/** For stations: some servers send a browser their web page in place of the sound. */
+const val RADIO_UA = "sonavelt/0.1"
 const val BROWSER_UA = "Mozilla/5.0 (Linux; Android 14) sonavelt/0.1"
 
 fun open(url: String, timeoutMs: Int = 15_000, headers: Map<String, String> = emptyMap()): HttpURLConnection =
@@ -161,6 +163,19 @@ object YouTube {
     fun fresh(id: String) = resolved[id]?.let { System.currentTimeMillis() - it.second < FRESH_MS } == true
     fun forget(id: String) { resolved.remove(id) }
 
+    /** When YouTube last refused an address the quick way had only just given. It then refuses that way's for every song,
+     *  while the extractor's play. */
+    @Volatile private var quickRefusedAt = 0L
+    private val quickWorks get() = System.currentTimeMillis() - quickRefusedAt > 3600_000
+
+    /** YouTube answered 403 at this song's address. An old one ran out, or was for the network the phone has left since. */
+    fun refused(id: String) {
+        val at = resolved.remove(id)?.second ?: return
+        if (System.currentTimeMillis() - at < 60_000) refusedQuickWay()
+    }
+
+    fun refusedQuickWay() { quickRefusedAt = System.currentTimeMillis() }
+
     /** Lookups under way: a tap and the warm-up before it share one. */
     private val running = ConcurrentHashMap<String, FutureTask<String>>()
 
@@ -190,13 +205,13 @@ object YouTube {
 
     /** The address from YouTube's visionOS player, as on the desktop: one request, where the extractor makes four. Null
      *  when it has none to give (a video for some countries only, or a new refusal): the extractor may know a way. */
-    private fun quickUrl(id: String): String? = visionOs(id, ::bestAudio)
+    private fun quickUrl(id: String): String? = if (quickWorks) visionOs(id, ::bestAudio) else null
 
     /** Where a video's pictures are, best first, and its sound, and what it has subtitles in. */
     class Addresses(val pictures: List<Picture>, val sound: String, val captions: List<Caption> = emptyList())
 
     fun video(id: String): Addresses {
-        runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, QUALITY_MOST).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound, parseCaptions(a)) } } } }.getOrNull()?.let { return it }
+        if (quickWorks) runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, QUALITY_MOST).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound, parseCaptions(a)) } } } }.getOrNull()?.let { return it }
         val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
         val pictures = info.videoOnlyStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.height <= QUALITY_MOST }.sortedByDescending { it.height }.map { Picture(it.content, it.height) }
         if (pictures.isEmpty()) throw java.io.IOException("No picture for this video")
@@ -400,7 +415,7 @@ fun station(s: JSONObject): Track? {
 
 /** Does this stream answer? false only when it surely won't (an HTTP error, no such host, refused). */
 fun streamAlive(url: String): Boolean? = try {
-    val c = open(url, 5_000)
+    val c = open(url, 5_000, mapOf("User-Agent" to RADIO_UA))
     try { c.responseCode < 400 } finally { c.disconnect() }
 } catch (e: java.net.UnknownHostException) { false } catch (e: java.net.ConnectException) { false } catch (e: Exception) { null }
 
@@ -412,7 +427,7 @@ fun stationMoved(name: String, dead: String): Track? = runCatching {
 
 /** The song a station is playing right now, from the stream's ICY metadata. Reads only a few KB. */
 fun radioNow(url: String): String? = runCatching {
-    val c = open(url, 10_000, mapOf("Icy-MetaData" to "1"))
+    val c = open(url, 10_000, mapOf("Icy-MetaData" to "1", "User-Agent" to RADIO_UA))
     try {
         val every = c.getHeaderField("icy-metaint")?.trim()?.toInt() ?: return null
         val input = java.io.DataInputStream(c.inputStream)

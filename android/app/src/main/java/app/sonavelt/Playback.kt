@@ -21,10 +21,12 @@ import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
@@ -122,9 +124,10 @@ class Playback(ctx: Context) {
             val url = YouTube.audioUrl(spec.uri.host!!)
             spec.withUri(Uri.parse(url)).withAdditionalHeaders(YouTube.headersFor(url))
         }
-        cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(youtube).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        cached = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory { Refusable(youtube.createDataSource()) }.setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         // "server://song/<id>" becomes its address, with the sign-in, only here
-        val other = ResolvingDataSource.Factory(http) { spec ->
+        val plain = DefaultHttpDataSource.Factory().setUserAgent(RADIO_UA).setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
+        val other = ResolvingDataSource.Factory(plain) { spec ->
             if (spec.uri.scheme != "server") spec else spec.withUri(Uri.parse(Subsonic.stream(spec.uri.lastPathSegment.orEmpty())))
         }
         val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, other)))
@@ -183,6 +186,25 @@ class Playback(ctx: Context) {
 private const val HEAD_BYTES = 160L * 1024
 
 private fun cacheKey(id: String) = "yt:$id"
+
+/** A song whose address YouTube refuses is looked up again before the player hears of it. */
+@OptIn(UnstableApi::class)
+class Refusable(private val from: DataSource, private val refused: (String) -> Unit = YouTube::refused) : DataSource by from {
+    override fun open(spec: DataSpec): Long {
+        repeat(3) {
+            try {
+                return from.open(spec)
+            } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                if (e.responseCode != 403 || spec.uri.scheme != "yt") throw e
+                runCatching { from.close() }
+                refused(spec.uri.host!!)
+            }
+        }
+        return from.open(spec)
+    }
+
+    override fun getResponseHeaders(): Map<String, List<String>> = from.responseHeaders
+}
 
 /** YouTube through the replay cache, everything else (stations, HLS, your files) straight. */
 @OptIn(UnstableApi::class)

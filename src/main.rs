@@ -214,8 +214,8 @@ enum Msg {
     ArtistsFound(String, Vec<sources::ArtistInfo>),
     /// Songs you played before the ones in your history.
     PlayedBefore(Vec<(String, Option<Track>)>),
-    /// Whose they are, and their releases
-    Albums(Vec<String>, Vec<sources::AlbumPick>),
+    /// Whose they are, their releases, and whether there are more artists to ask for
+    Albums(Vec<String>, Vec<sources::AlbumPick>, bool),
     AlbumTracks(String, Result<Vec<Track>, String>),
     /// The most loved stations were saved for the first time
     RadioLoved,
@@ -243,6 +243,8 @@ enum Msg {
     UpdateChecked(bool, Result<Option<updater::Release>, String>),
     UpdateInstalled(Result<String, String>),
     /// The synced docs the relays hold (json by doc name), and the relays that answered.
+    /// What another device plays, looked up alone
+    Elsewhere(Option<String>),
     SyncFetched(Result<relay::Fetched, String>),
     /// The relays that took every doc sent.
     SyncPublished(Vec<String>),
@@ -552,6 +554,8 @@ struct App {
     songs: Vec<Track>,
     /// Albums for you on the Albums page, by the artists you play most.
     album_picks: Vec<sources::AlbumPick>,
+    /// The same as the Albums page shows them, until they change
+    album_shelves: Option<Vec<(&'static str, &'static str, Vec<discover::Group>)>>,
     /// Who they were asked for, and when
     albums_of: Option<(Vec<String>, Instant)>,
     /// Why the songs of the release on screen couldn't be read
@@ -732,6 +736,7 @@ impl App {
             found: vec![],
             songs: vec![],
             album_picks: vec![],
+            album_shelves: None,
             albums_of: None,
             album_problem: None,
             tour: None,
@@ -2143,6 +2148,7 @@ impl App {
                     let tracks = r.unwrap_or_default();
                     if let Some(a) = self.album_picks.iter_mut().find(|a| a.title == name) {
                         a.tracks = tracks.clone();
+                        self.album_shelves = None;
                     }
                     if self.view != View::Album(name) {
                         // another release was opened meanwhile
@@ -2151,7 +2157,7 @@ impl App {
                         self.songs = tracks;
                     }
                 }
-                Msg::Albums(artists, mut albums) => {
+                Msg::Albums(artists, mut albums, more) => {
                     self.busy.remove("albums");
                     // the one on screen stays, also when its artist isn't among them anymore
                     if let View::Album(name) = &self.view
@@ -2162,7 +2168,11 @@ impl App {
                     }
                     if !albums.is_empty() {
                         self.album_picks = albums;
-                        self.albums_of = Some((artists, Instant::now()));
+                        self.album_shelves = None;
+                        self.albums_of = (!more).then(|| (artists, Instant::now()));
+                    }
+                    if more && matches!(self.view, View::Albums | View::Album(_)) {
+                        self.find_albums();
                     }
                     if let View::Album(name) = self.view.clone()
                         && self.songs.is_empty()
@@ -2282,6 +2292,10 @@ impl App {
                         None if generation == self.play_gen => self.toast("This station is offline right now"),
                         None => {}
                     }
+                }
+                Msg::Elsewhere(json) => {
+                    self.busy.remove("elsewhere");
+                    self.found_elsewhere(json);
                 }
                 Msg::SyncFetched(r) => {
                     self.busy.remove("sync");
@@ -3106,6 +3120,7 @@ impl App {
         self.qpos = 0;
         self.lib.save();
         self.album_picks.clear();
+        self.album_shelves = None;
         self.albums_of = None;
         self.artist_ideas.clear();
         self.sync_due = Instant::now();
