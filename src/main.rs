@@ -17,6 +17,7 @@ mod empty;
 mod history;
 mod home;
 mod library;
+mod listens;
 mod lists;
 mod logo;
 mod mpris;
@@ -243,6 +244,9 @@ enum Msg {
     SyncFetched(Result<relay::Fetched, String>),
     /// The relays that took every doc sent.
     SyncPublished(Vec<String>),
+    /// Songs sent to ListenBrainz and whose token was checked there, with the token.
+    Listens(String, listens::Sent),
+    ListensJoined(String, Result<String, String>),
     /// Videos for a list, and whether they go after the ones already shown.
     Videos(tube::List, bool, Result<youtube::Found, String>),
     VideoPage(String, Result<youtube::Page, String>),
@@ -575,6 +579,7 @@ struct App {
     /// Sync's key, relays and last agreed state; None while sync is off.
     sync: Option<sync::SyncState>,
     elsewhere: elsewhere::Elsewhere,
+    listens: listens::Listens,
     sync_status: SyncStatus,
     /// When the next sync starts.
     sync_due: Instant,
@@ -663,6 +668,7 @@ impl App {
             sync_print: (sync::fingerprint(&lib), Instant::now()),
             sync,
             elsewhere: Default::default(),
+            listens: listens::Listens::load(),
             sync_status,
             sync_due: Instant::now() + Duration::from_secs(3),
             sync_confirm: None,
@@ -2283,6 +2289,8 @@ impl App {
                         Err(e) => self.sync_status.error = Some(e),
                     }
                 }
+                Msg::Listens(token, sent) => self.listens_sent(&token, sent),
+                Msg::ListensJoined(token, user) => self.listens_joined(token, user),
                 Msg::SyncPublished(accepted) => {
                     self.busy.remove("sync");
                     self.sync_status.running = false;
@@ -2351,7 +2359,11 @@ impl App {
                 let t = t.clone();
                 self.lib.listened_to(&t);
             }
+            if let Some(t) = self.current.clone() {
+                self.listen_tick(&t, self.session_heard.0);
+            }
         }
+        self.listens_send();
         if self.home_again && !self.busy.contains("home") && self.lib.settings.music() {
             self.home_again = false;
             self.refresh_home();
@@ -2441,6 +2453,9 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         if self.recording_shortcut.is_some() && (self.view != View::Settings || self.category != Category::Shortcuts) {
             self.recording_shortcut = None;
+        }
+        if self.view != View::Settings || self.category != Category::Music {
+            self.listens.close();
         }
         if (self.view != View::Settings || self.category != Category::Profile) && (self.sync_pair || self.sync_relays.is_some() || !self.sync_join.is_empty()) {
             // the pairing code and a pasted link are secrets: they go when the section closes
@@ -6975,11 +6990,13 @@ impl App {
                                     }
                                 });
                                 group(ui, "Listening", |ui| {
+                                    let s = &mut self.lib.settings;
                                     row(ui, "Keep playing", "Similar songs follow the queue", |ui| toggle(ui, &mut s.keep_playing));
                                     row(ui, "Skip non-music parts", "Intros and outros of music videos, from SponsorBlock", |ui| {
                                         toggle(ui, &mut s.skip_offtopic)
                                     });
                                     row(ui, "Private session", "Nothing is remembered until Sonavelt closes", |ui| toggle(ui, &mut self.private));
+                                    self.listens_row(ui);
                                 });
                                 group(ui, "Recommendations", |ui| {
                                     let s = &mut self.lib.settings;
