@@ -908,10 +908,17 @@ fn visitor() -> Option<String> {
     {
         return value.clone();
     }
-    let value = PLAYER.get("https://www.youtube.com/").timeout(std::time::Duration::from_secs(12)).call().ok().and_then(|response| {
+    let on_page = || {
+        let page = PLAYER.get("https://www.youtube.com/").timeout(std::time::Duration::from_secs(12)).call().ok()?;
         let mut head = Vec::new();
-        response.into_reader().take(256 * 1024).read_to_end(&mut head).ok()?;
+        page.into_reader().take(256 * 1024).read_to_end(&mut head).ok()?;
         visitor_in(&String::from_utf8_lossy(&head))
+    };
+    // should the page change again: YouTube also hands one out by itself
+    let value = on_page().or_else(|| {
+        let web = serde_json::json!({ "context": { "client": { "clientName": "WEB", "clientVersion": "2.20260101.00.00" } } });
+        let answer = PLAYER.post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false").send_json(web).ok()?;
+        visitor_in(&answer.into_string().ok()?)
     });
     *session = Some((Instant::now(), value.clone()));
     value
