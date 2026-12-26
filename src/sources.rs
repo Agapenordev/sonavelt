@@ -787,14 +787,20 @@ pub fn youtube_mix(id: &str, n: usize) -> Result<Vec<Track>, String> {
 
 /// yt-dlp's last words, for people: without its own label, and plainly when there was no way through.
 fn yt_dlp_says(stderr: &str) -> String {
-    let last = stderr.lines().last().unwrap_or("YouTube search failed");
+    // the reason can be followed by advice for its command line
+    let last = stderr.lines().rev().find(|l| l.starts_with("ERROR: ")).or(stderr.lines().last()).unwrap_or("YouTube search failed");
     if ["Failed to resolve", "Unable to download", "Connection refused", "timed out"].iter().any(|e| last.contains(e)) {
         return "Couldn't reach YouTube".into();
     }
     if last.contains("not a bot") {
         return "YouTube refuses for now. Try again later".into();
     }
-    last.trim_start_matches("ERROR: ").to_string()
+    if last.contains("available in your country") || last.contains("available from your location") {
+        return "Its channel doesn't offer it in your country".into();
+    }
+    // "[youtube] dQw4w9WgXcQ: " is the part of yt-dlp that failed, and the video
+    let last = last.trim_start_matches("ERROR: ");
+    last.strip_prefix('[').and_then(|l| l.split_once("] ")?.1.split_once(": ")).map_or(last, |(_, why)| why).to_string()
 }
 
 fn yt_flat(args: &[&str]) -> Result<Vec<Track>, String> {
@@ -1842,7 +1848,10 @@ mod tests {
     fn yt_dlp_errors_are_readable() {
         let lost = "WARNING: x\nERROR: query \"zzz\" page 1: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve";
         assert_eq!(yt_dlp_says(lost), "Couldn't reach YouTube");
-        assert_eq!(yt_dlp_says("ERROR: [youtube:tab] PL1: The playlist does not exist."), "[youtube:tab] PL1: The playlist does not exist.");
+        assert_eq!(yt_dlp_says("ERROR: [youtube:tab] PL1: The playlist does not exist."), "The playlist does not exist.");
+        let abroad = "ERROR: [youtube] Ln6wZHDFDtg: The uploader has not made this video available in your country\nThis video is available in Germany.\nYou might want to use a VPN or a proxy server (with --proxy) to workaround.";
+        assert_eq!(pipe_error(abroad).as_deref(), Some("Its channel doesn't offer it in your country"));
+        assert_eq!(yt_dlp_says("ERROR: [youtube] Ln6wZHDFDtg: Private video. Sign in: you may have access"), "Private video. Sign in: you may have access");
         let bot = "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.";
         assert_eq!(pipe_error(bot).as_deref(), Some("YouTube refuses for now. Try again later"));
         assert_eq!(pipe_error("ERROR: unable to write data: [Errno 32] Broken pipe"), None);

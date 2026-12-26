@@ -1106,7 +1106,9 @@ impl App {
         if let Some(why) = &w.error {
             p.rect_filled(area, radius, black(150));
             p.text(c - vec2(0.0, 40.0), egui::Align2::CENTER_CENTER, "This video can't be played here", FontId::new(17.0, semibold()), TEXT);
-            block(&p, pos2(area.left() + 40.0, c.y - 18.0), why, FontId::proportional(13.0), TEXT2, area.width() - 80.0, 1);
+            let mut job = egui::text::LayoutJob::simple(why.clone(), FontId::proportional(13.0), TEXT2, area.width() - 80.0);
+            (job.halign, job.wrap.max_rows) = (egui::Align::Center, 2);
+            p.galley(pos2(c.x, c.y - 20.0), p.layout_job(job), TEXT2);
             ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(c + vec2(0.0, 36.0), vec2(170.0, 36.0))), |ui| {
                 if pill(ui, &format!("{}  Open on YouTube", icon::ARROW_SQUARE_OUT), white(40), TEXT).clicked() {
                     act = Some(Do::Web(web(&w.clip.id)));
