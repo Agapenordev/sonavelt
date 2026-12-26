@@ -4,6 +4,26 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.10.0
+
+- Songs start right away again. YouTube had changed something, and each one took a few seconds
+- An artist's page has all their albums on a shelf with their songs, and the Artists page finds any artist
+- The Albums page shows everything by the artists you play, not only their best known
+- Gapless playback: with crossfade off, the next song begins where the last one ends
+- Continue on another device: with sync on, Home offers what your other device was playing, at the same place in the song
+- Your own music server: connect Navidrome, or another with the Subsonic API, in Settings, and its songs join your library
+- ListenBrainz: keep your listening history there, if you connect it in Settings
+- Android Auto: your picks, library and stations on the car's screen, with search
+- Playlists, mixes and history have a filter
+- Channels, liked videos, history and playlists of videos from your other devices arrive again. The first sync brings them together
+- Android: songs YouTube refused with a 403 play far more often
+- Android: a radio station whose connection drops is asked again before it's called offline, and goes on when your internet is back
+- Android: when the phone won't take an update because the app was signed with another key, Sonavelt says so
+- More radio stations play
+- Titles in Bengali, Tamil, Telugu, Georgian and ten more scripts have letters instead of boxes
+- Less work for your computer while paused, and less memory with a large library
+- Saved songs from a music server can't be read by an older Sonavelt, so update your other copies too
+
 ## 0.9.1
 
 - Videos play smoothly with an older ffmpeg, such as the one in Ubuntu 26.04
