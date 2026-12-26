@@ -309,6 +309,7 @@ footer .brand {margin-right:auto}
   header .btn {margin-right:6px;padding-inline:11px}
   header .btn svg,.explore svg {display:none}
   .deck {padding-inline:10px}
+  fieldset label {padding-inline:12px}
 }
 @media (prefers-reduced-motion:reduce) {
   html {scroll-behavior:auto}
