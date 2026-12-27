@@ -225,13 +225,7 @@ pub fn station_cover(p: &Painter, r: Rect, key: &str, name: &str, radius: u8) {
     let letters = if letters.is_empty() { "FM".to_string() } else { letters };
     p.text(r.center(), egui::Align2::CENTER_CENTER, letters, FontId::new(r.height() * 0.3, semibold()), white(235));
     let icon = (r.height() * 0.09).clamp(10.0, 22.0);
-    p.text(
-        pos2(r.center().x, r.center().y + r.height() * 0.24),
-        egui::Align2::CENTER_CENTER,
-        egui_phosphor::regular::BROADCAST,
-        FontId::proportional(icon),
-        white(150),
-    );
+    p.text(pos2(r.center().x, r.center().y + r.height() * 0.24), egui::Align2::CENTER_CENTER, crate::icon::BROADCAST, FontId::proportional(icon), white(150));
 }
 
 /// Cover used before artwork arrives or when there is none.
@@ -279,7 +273,7 @@ pub fn sleeve(p: &Painter, r: Rect, out: f32, turn: f32, accent: Color32, radius
     p.rect_filled(r, radius, white(6));
     p.circle_stroke(r.center(), r.height() * 0.38, egui::Stroke::new(1.5, white(10)));
     p.rect_stroke(r, radius, egui::Stroke::new(1.0, white(28)), egui::StrokeKind::Inside);
-    p.text(r.center(), egui::Align2::CENTER_CENTER, egui_phosphor::regular::MUSIC_NOTES, FontId::proportional(r.height() * 0.17), white(80));
+    p.text(r.center(), egui::Align2::CENTER_CENTER, crate::icon::MUSIC_NOTES, FontId::proportional(r.height() * 0.17), white(80));
 }
 
 #[cfg(test)]

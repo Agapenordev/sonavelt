@@ -276,7 +276,7 @@ fn comment(ui: &mut Ui, art: &mut ArtCache, c: &Comment, side: f32, whole: bool,
             ui.label(RichText::new(dotted(&[&format!("{}  {}", icon::THUMBS_UP, c.likes)])).size(13.0).color(TEXT2));
         }
         if c.heart {
-            ui.label(RichText::new(egui_phosphor::fill::HEART).font(FontId::new(13.0, filled())).color(HEART_RED)).on_hover_text("Liked by the channel");
+            ui.label(RichText::new(icon::HEART_FULL).size(13.0).color(HEART_RED)).on_hover_text("Liked by the channel");
         }
         if long && text_button(ui, if whole { "Show less" } else { "Read more" }, TEXT2).clicked() {
             *pick = Some(Pick::Whole(c.id.clone()));

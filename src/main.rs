@@ -18,6 +18,7 @@ mod empty;
 mod eq;
 mod history;
 mod home;
+mod icon;
 mod library;
 mod listens;
 mod lists;
@@ -53,7 +54,7 @@ mod youtube;
 use art::ArtCache;
 use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use egui_phosphor::regular as icon;
+use egui_phosphor::fill;
 use library::{Action, Background, Binding, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
@@ -2433,6 +2434,18 @@ impl App {
                 self.listen_tick(&t, self.session_heard.0);
             }
         }
+        // a song that came without its length has it from now on
+        if heard > 0.0
+            && let Some(secs) = self.duration().filter(|d| *d > 0.0)
+            && let Some(t) = self.current.as_mut().filter(|t| t.duration.is_none() && !t.is_radio())
+        {
+            t.duration = Some(secs);
+            let key = t.key();
+            self.queue.iter_mut().filter(|t| t.key() == key).for_each(|t| t.duration = Some(secs));
+            if self.lib.learn_length(&key, secs) {
+                self.lib.save();
+            }
+        }
         self.listens_send();
         if self.home_again && !self.busy.contains("home") && self.lib.settings.music() {
             self.home_again = false;
@@ -3418,7 +3431,7 @@ impl App {
                 });
                 let fav = self.lib.is_fav(&t);
                 let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
-                if heart_btn(ui, fav).on_hover_text(fav_tip).clicked() {
+                if heart_btn(ui, fav, 32.0).on_hover_text(fav_tip).clicked() {
                     self.toggle_favorite(&t);
                 }
                 if !t.is_radio() {
@@ -3885,12 +3898,12 @@ impl App {
         }
     }
 
-    /// Play (pause while this list is the one playing), shuffle and download for a view's songs,
+    /// Play (pause while this list is the one playing) and shuffle for a view's songs,
     /// copied only when one is clicked (a library can be thousands).
     fn play_buttons(&mut self, ui: &mut Ui, which: View) -> egui::Response {
         let accent = self.aura.accent;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             let songs = |app: &Self| track_source(&which, &app.yt, &app.radios, &app.lib, &app.queue, &app.home, &app.found, &app.songs).to_vec();
             let list = track_source(&which, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
             if list.is_empty() {
@@ -3898,8 +3911,6 @@ impl App {
             }
             let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
                 && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
-            // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
-            let saved = matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites).then(|| self.lib.all_downloaded(list)).flatten();
             if round_play(ui, accent, here && self.playing()).on_hover_text(if here { "Play or pause" } else { "Play" }).clicked() {
                 if here {
                     self.toggle_play();
@@ -3907,19 +3918,12 @@ impl App {
                     self.play_list(songs(self), 0);
                 }
             }
-            if icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 36.0).on_hover_text("Shuffle play").clicked() {
+            if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 40.0)).on_hover_text("Shuffle play").clicked() {
                 // turns shuffle on and starts anywhere in the list
                 let list = songs(self);
                 let start = (seed() % list.len().max(1) as u64) as usize;
                 self.shuffle = Some(vec![]);
                 self.play_list(list, start);
-            }
-            if let Some(saved) = saved {
-                if saved {
-                    icon_btn(ui, icon::CHECK_CIRCLE, Some(accent), 36.0).on_hover_text("Downloaded: plays offline");
-                } else if icon_btn(ui, icon::DOWNLOAD_SIMPLE, None, 36.0).on_hover_text("Download for offline listening").clicked() {
-                    self.download(&songs(self));
-                }
             }
         })
         .response
@@ -3938,7 +3942,7 @@ impl App {
         } else {
             "Save to your library"
         };
-        if !heart_btn(ui, kept).on_hover_text(tip).clicked() {
+        if !soft(ui, |ui| heart_btn(ui, kept, 40.0)).on_hover_text(tip).clicked() {
             return;
         }
         if own {
@@ -4051,7 +4055,7 @@ impl App {
                         }
                     });
                     let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
-                    if heart_btn(ui, self.lib.is_fav(t)).on_hover_text(fav_tip).clicked() {
+                    if heart_btn(ui, self.lib.is_fav(t), 32.0).on_hover_text(fav_tip).clicked() {
                         self.toggle_favorite(t);
                     }
                 });
@@ -4607,7 +4611,7 @@ impl App {
                         && q.contains("list=")
                         && !self.yt.is_empty()
                         && !self.busy.contains("import")
-                        && heart_btn(ui, false).on_hover_text("Save as playlist").clicked()
+                        && heart_btn(ui, false, 32.0).on_hover_text("Save as playlist").clicked()
                     {
                         let (tracks, url) = (self.yt.clone(), q.clone());
                         self.spawn("import", move || Msg::Imported(sources::youtube_playlist_title(&url), tracks));
@@ -4686,7 +4690,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.play_buttons(ui, View::Playlist(name.clone()));
-                    if icon_btn(ui, icon::PLUS, None, 36.0).on_hover_text("Add songs").clicked() {
+                    if soft(ui, |ui| icon_btn(ui, icon::PLUS, None, 40.0)).on_hover_text("Add songs").clicked() {
                         self.picker = Some(name.clone());
                         self.pick_query.clear();
                     }
@@ -5112,6 +5116,8 @@ fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mu
     // shrinks to a short list's height, so what follows the list (a playlist's suggestions) sits right under it
     egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // clear of the scroll bar, and as wide as what's above the list
+        ui.set_max_width(ui.available_width() - 12.0);
         let first = range.start;
         for (n, &i) in idx[range].iter().enumerate() {
             act = track_row(ui, list, i, first + n + 1, c, cache, moved).or(act.take());
@@ -5163,7 +5169,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     if is_cur {
         viz::eq(p, num - vec2(4.0, 0.0), t_now, c.level, c.playing, c.accent);
     } else if hover > 0.5 {
-        p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY, FontId::proportional(15.0), TEXT);
+        p.text(num, egui::Align2::RIGHT_CENTER, fill::PLAY, FontId::new(14.0, filled()), TEXT);
     } else {
         p.text(num, egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(12.0), MUTED);
     }
@@ -5191,20 +5197,22 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
             p.text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), TEXT2.gamma_multiply(1.0 - hover));
         }
     } else {
-        (download, heart, plus) = (from_right(160.0), from_right(56.0), from_right(24.0));
+        (download, heart, plus) = (from_right(152.0), from_right(120.0), from_right(88.0));
         let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
         art_img(p, cache, t, thumb, 8);
-        let text_w = r.width() - if online { 280.0 } else { 240.0 };
+        let text_w = r.width() - if online { 276.0 } else { 244.0 };
         text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
         let under = t.album.as_ref().filter(|_| theirs).unwrap_or(&artist);
         text(p, thumb.right_top() + vec2(14.0, 21.0), under, 13.0, TEXT2, text_w, FontFamily::Proportional);
         if let Some(d) = t.duration {
-            p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
+            p.text(pos2(r.right() - 16.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
         }
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
     let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
-    if saved || (online && hover > 0.0) {
+    // in what you keep, downloading is in the menu
+    let quick = online && !saved && !c.removable;
+    if saved || (quick && hover > 0.0) {
         let (icon, color) = if saved { (icon::CHECK_CIRCLE, c.accent) } else { (icon::DOWNLOAD_SIMPLE, hl(download).gamma_multiply(hover)) };
         p.text(download.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
     }
@@ -5220,7 +5228,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
             RowAct::Fav(i)
         } else if plus.contains(at) {
             RowAct::Enqueue(i)
-        } else if online && !saved && download.contains(at) {
+        } else if quick && download.contains(at) {
             RowAct::Download(i)
         } else {
             RowAct::Play(i)
@@ -5230,7 +5238,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
         resp.on_hover_text(if fav { "Remove from favorites" } else { "Add to favorites" })
     } else if plus.contains(pointer) {
         resp.on_hover_text("Add to queue")
-    } else if online && download.contains(pointer) {
+    } else if (saved || quick) && download.contains(pointer) {
         resp.on_hover_text(if saved { "Available offline" } else { "Download for offline listening" })
     } else {
         resp
@@ -5647,18 +5655,18 @@ fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
 /// Favorites get a filled red heart so they stand out on any background; others an outline.
 fn heart_icon(p: &egui::Painter, center: egui::Pos2, size: f32, fav: bool, idle: Color32) {
     if fav {
-        p.text(center, egui::Align2::CENTER_CENTER, egui_phosphor::fill::HEART, FontId::new(size, filled()), HEART_RED);
+        p.text(center, egui::Align2::CENTER_CENTER, icon::HEART_FULL, FontId::proportional(size), HEART_RED);
     } else {
         p.text(center, egui::Align2::CENTER_CENTER, icon::HEART, FontId::proportional(size), idle);
     }
 }
 
-fn heart_btn(ui: &mut Ui, fav: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+fn heart_btn(ui: &mut Ui, fav: bool, room: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(room), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let pop = ui.ctx().animate_bool_with_time(resp.id.with("fav"), fav, 0.2);
     let p = ui.painter();
-    p.circle_filled(r.center(), 16.0, white((18.0 * h) as u8));
+    p.circle_filled(r.center(), room / 2.0, white((18.0 * h) as u8));
     // a small pop when it turns red
     let size = 19.0 * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
     heart_icon(p, r.center(), size, fav, lerp(TEXT2, TEXT, h));
@@ -5674,12 +5682,20 @@ fn status_line(ui: &mut Ui, ic: &str, label: &str, more: &str) -> egui::Response
     resp.on_hover_text(more)
 }
 
+/// A round button with a soft fill, so the ones beside a page's play button look like a set with it.
+fn soft(ui: &mut Ui, button: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let back = ui.painter().add(egui::Shape::Noop);
+    let resp = button(ui);
+    ui.painter().set(back, egui::Shape::circle_filled(resp.rect.center(), resp.rect.width() / 2.0, white(20)));
+    resp
+}
+
 /// The large round play button of a collection page.
 fn round_play(ui: &mut Ui, accent: Color32, pause: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-    let rad = if resp.is_pointer_button_down_on() { 25.0 } else { 26.0 + 1.5 * h };
+    let rad = if resp.is_pointer_button_down_on() { 23.0 } else { 24.0 + 1.0 * h };
     let p = ui.painter();
     p.circle_filled(r.center(), rad, accent);
     play_glyph(p, r.center(), 20.0, INK, pause);
@@ -5743,7 +5759,11 @@ fn icon_btn(ui: &mut Ui, ic: &str, active: Option<Color32>, size: f32) -> egui::
     let col = active.unwrap_or(lerp(TEXT2, TEXT, h));
     let press = if resp.is_pointer_button_down_on() { 0.94 } else { 1.0 };
     let transport = matches!(ic, icon::SKIP_BACK | icon::SKIP_FORWARD);
-    let font = if transport { FontId::new(19.0 * press, filled()) } else { FontId::proportional(19.0 * press) };
+    let (ic, font) = match ic {
+        icon::SKIP_BACK => (fill::SKIP_BACK, FontId::new(19.0 * press, filled())),
+        icon::SKIP_FORWARD => (fill::SKIP_FORWARD, FontId::new(19.0 * press, filled())),
+        _ => (ic, FontId::proportional(19.0 * press)),
+    };
     p.text(r.center(), egui::Align2::CENTER_CENTER, ic, font, if transport { TEXT } else { col });
     if active.is_some() && matches!(ic, icon::REPEAT | icon::REPEAT_ONCE | icon::SHUFFLE) {
         p.circle_filled(r.center() + vec2(0.0, 12.0), 1.6, col);
@@ -5762,7 +5782,7 @@ fn play_btn(ui: &mut Ui, playing: bool, loading: bool) -> egui::Response {
         let pts: Vec<egui::Pos2> = (0..20).map(|i| r.center() + Vec2::angled(t * 5.0 + i as f32 * 0.22) * 8.0).collect();
         p.add(egui::Shape::line(pts, Stroke::new(2.0, INK)));
     } else {
-        let ic = if playing { icon::PAUSE } else { icon::PLAY };
+        let ic = if playing { fill::PAUSE } else { fill::PLAY };
         let nudge = if playing { 0.0 } else { 1.0 }; // optical centering of the triangle
         p.text(r.center() + vec2(nudge, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::new(20.0, filled()), INK);
     }
@@ -5866,6 +5886,7 @@ fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit
 }
 
 fn filter_box(ui: &mut Ui, s: &mut String) {
+    ui.set_max_width(ui.available_width() - 12.0);
     find_box(ui, s, "Filter");
 }
 
@@ -6282,9 +6303,11 @@ fn style(ctx: &egui::Context) {
     fonts.families.insert(serif(), after(&["instrument", "european", "arabic"]));
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "dmmono".into());
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts.font_data.insert("icons".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/Icons.ttf")).into());
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(1, "icons".into());
     fonts.font_data.insert("phosphor-fill".into(), egui::FontData::from_static(egui_phosphor::Variant::Fill.font_bytes()).into());
-    fonts.families.insert(filled(), vec!["phosphor-fill".into()]);
-    fonts.families.get_mut(&semibold()).unwrap().insert(1, "phosphor".into());
+    fonts.families.insert(filled(), vec!["phosphor-fill".into(), "icons".into()]);
+    fonts.families.get_mut(&semibold()).unwrap().splice(1..1, ["icons".into(), "phosphor".into()]);
     ctx.set_fonts(fonts);
 
     ctx.options_mut(|o| {

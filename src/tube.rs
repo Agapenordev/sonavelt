@@ -1165,7 +1165,7 @@ impl App {
             p.add(egui::Shape::line(arc, Stroke::new(2.5, TEXT)));
             ui.ctx().request_repaint();
         } else if !playing {
-            let ic = if w.ended { icon::ARROW_CLOCKWISE } else { icon::PLAY };
+            let ic = if w.ended { icon::ARROW_CLOCKWISE } else { fill::PLAY };
             p.circle_filled(c, 34.0, black(150));
             let font = if w.ended { FontId::proportional(28.0) } else { FontId::new(28.0, filled()) };
             p.text(c + vec2(if w.ended { 0.0 } else { 2.0 }, 0.0), egui::Align2::CENTER_CENTER, ic, font, TEXT);

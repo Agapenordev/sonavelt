@@ -37,7 +37,7 @@ agents but it's the best map for people too.
    `feat/mpris`, `docs/install-fedora`.
 2. Keep the change focused on one thing. Unrelated cleanups go in their own PR.
 3. Follow the code style and UI rules in [AGENTS.md](AGENTS.md#style). In short: match the
-   surrounding code, comment only the *why*, colors from `theme.rs`, Phosphor icons, no emoji, plain copy.
+   surrounding code, comment only the *why*, colors from `theme.rs`, Lucide icons, no emoji, plain copy.
 4. Add or update tests for new logic.
 5. Check everything passes:
 

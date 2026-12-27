@@ -1083,13 +1083,15 @@ impl Library {
         }
     }
 
-    /// Whether all of the YouTube songs in `list` are downloaded; None when there are none.
-    pub fn all_downloaded(&self, list: &[Track]) -> Option<bool> {
-        let id = |t: &Track| if let Source::YouTube(id) = &t.source { Some(id.clone()) } else { None };
-        let mut online = list.iter().filter_map(id).peekable();
-        online.peek()?;
-        let have: std::collections::HashSet<String> = self.downloads.iter().filter_map(id).collect();
-        Some(online.all(|id| have.contains(&id)))
+    /// Gives a song kept without its length the one it turned out to have when it played.
+    pub fn learn_length(&mut self, key: &str, secs: f64) -> bool {
+        let kept = self.favorites.iter_mut().chain(&mut self.downloads).chain(&mut self.recent).chain(self.playlists.values_mut().flatten());
+        let mut learned = false;
+        for t in kept.filter(|t| t.duration.is_none() && t.key() == key) {
+            t.duration = Some(secs);
+            learned = true;
+        }
+        learned
     }
 
     pub fn is_fav(&self, t: &Track) -> bool {
@@ -1831,6 +1833,19 @@ mod tests {
         assert!(lib.favorites.is_empty() && lib.recent.is_empty() && lib.playlists.is_empty() && lib.feedback.hidden_genres.is_empty());
         assert_eq!((lib.music_dir.as_str(), lib.disliked.len(), lib.feedback.hidden_channels.len()), ("/mnt/sdb", 1, 1));
         assert_eq!(serde_json::to_string(&lib.settings).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_length_is_learned_once_and_everywhere() {
+        let song =
+            |id: &str, duration| Track { title: "a".into(), artist: String::new(), source: Source::YouTube(id.into()), duration, art: None, album: None };
+        let mut lib = Library { favorites: vec![song("a", None), song("b", None)], recent: vec![song("a", Some(9.0))], ..Default::default() };
+        lib.playlists.insert("Mine".into(), vec![song("a", None)]);
+        let key = lib.favorites[0].key();
+        assert!(lib.learn_length(&key, 60.0));
+        assert!(!lib.learn_length(&key, 70.0));
+        assert_eq!((lib.favorites[0].duration, lib.favorites[1].duration, lib.recent[0].duration), (Some(60.0), None, Some(9.0)));
+        assert_eq!(lib.playlists["Mine"][0].duration, Some(60.0));
     }
 
     #[test]
