@@ -604,6 +604,11 @@ impl App {
         }
     }
 
+    /// The sound of a video that's playing.
+    pub(crate) fn sound(&self) -> Option<&audio::Engine> {
+        self.tube.watch.as_ref().filter(|w| w.playing()).and_then(|w| w.engine.as_ref())
+    }
+
     fn speed_of(&self, e: &mut audio::Engine, live: bool) {
         e.speed = if live { 1.0 } else { self.tube.speed };
         e.filter = (e.speed != 1.0).then(|| format!("atempo={}", e.speed));

@@ -120,8 +120,6 @@ pub enum Eq {
     Custom,
 }
 
-pub const EQ_FREQS: [(f32, &str); 5] = [(60.0, "60 Hz"), (230.0, "230 Hz"), (910.0, "910 Hz"), (3600.0, "3.6 kHz"), (14000.0, "14 kHz")];
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Binding {
@@ -415,6 +413,12 @@ pub struct Settings {
     pub eq: Eq,
     /// Five-band custom equalizer gains in dB (`-12..=12`), used when `eq == Eq::Custom`.
     pub eq_bands: [f32; 5],
+    /// The ten bands that came after those five.
+    pub eq_curve: Option<crate::eq::Gains>,
+    /// Your own equalizer presets.
+    pub eq_saved: BTreeMap<String, crate::eq::Gains>,
+    /// The correction for your headphones.
+    pub headphones: Option<crate::eq::Headphones>,
     /// Skip the parts of music videos that aren't music (SponsorBlock).
     pub skip_offtopic: bool,
     /// Playback speed, pitch kept (1.0 is normal).
@@ -466,29 +470,56 @@ impl Settings {
         self.youtube() && (self.opens_youtube || !self.music())
     }
 
+    pub fn eq_on(&self) -> bool {
+        self.eq != Eq::Off
+    }
+
+    /// On, and not flat: something is different with it.
+    pub fn eq_heard(&self) -> bool {
+        self.eq_on() && (self.headphones.is_some() || self.gains().iter().any(|g| *g != 0.0))
+    }
+
+    /// The equalizer's ten bands, on or off.
+    pub fn gains(&self) -> crate::eq::Gains {
+        match self.eq {
+            Eq::Bass => crate::eq::preset("Bass"),
+            Eq::Vocal => crate::eq::preset("Vocal"),
+            Eq::Bright => crate::eq::preset("Bright"),
+            Eq::Off | Eq::Custom => self.eq_curve.unwrap_or_else(|| crate::eq::from_five(self.eq_bands)),
+        }
+    }
+
+    /// The equalizer in a few words: its preset, and your headphones.
+    pub fn eq_said(&self) -> String {
+        if !self.eq_heard() {
+            return String::new();
+        }
+        let gains = self.gains();
+        let name = crate::eq::PRESETS.iter().find(|p| p.1 == gains).map(|p| p.0);
+        let name = name.or_else(|| self.eq_saved.iter().find(|p| *p.1 == gains).map(|p| p.0.as_str())).unwrap_or("Custom");
+        match &self.headphones {
+            Some(h) if name == "Flat" => h.name.clone(),
+            Some(h) => format!("{name} · {}", h.name),
+            None => name.into(),
+        }
+    }
+
+    pub fn set_gains(&mut self, gains: crate::eq::Gains) {
+        (self.eq, self.eq_curve) = (Eq::Custom, Some(gains));
+    }
+
+    pub fn turn_eq(&mut self, on: bool) {
+        self.eq_curve = Some(self.gains());
+        self.eq = if on { Eq::Custom } else { Eq::Off };
+    }
+
     /// The ffmpeg audio filter for the sound settings, if any; `speed` off for live streams, which can't run fast.
     pub fn audio_filter(&self, speed: bool) -> Option<String> {
-        let eq = match self.eq {
-            Eq::Off => None,
-            Eq::Bass => Some("bass=g=6:f=110".to_string()),
-            Eq::Vocal => Some("equalizer=f=250:t=q:w=1:g=-3,equalizer=f=3000:t=q:w=1:g=4".to_string()),
-            Eq::Bright => Some("treble=g=5:f=6000".to_string()),
-            Eq::Custom => {
-                let filters: Vec<String> = self
-                    .eq_bands
-                    .iter()
-                    .zip(EQ_FREQS)
-                    .filter(|(g, _)| g.abs() >= 0.1)
-                    .map(|(g, (f, _))| format!("equalizer=f={f:.0}:t=q:w=1.4:g={:.1}", g.clamp(-12.0, 12.0)))
-                    .collect();
-                (!filters.is_empty()).then(|| filters.join(","))
-            }
-        };
         // dynaudnorm adapts as it plays, so it works on live streams too, unlike two-pass loudnorm
         let level = self.level.then_some("dynaudnorm=f=100:g=5".to_string());
         // atempo keeps the pitch
         let tempo = (speed && self.speed != 1.0).then(|| format!("atempo={}", self.speed.clamp(0.5, 2.0)));
-        let chain: Vec<String> = [eq, level, tempo].into_iter().flatten().collect();
+        let chain: Vec<String> = [level, tempo].into_iter().flatten().collect();
         (!chain.is_empty()).then(|| chain.join(","))
     }
 }
@@ -509,6 +540,9 @@ impl Default for Settings {
             level: true,
             eq: Eq::Off,
             eq_bands: [0.0; 5],
+            eq_curve: None,
+            eq_saved: BTreeMap::new(),
+            headphones: None,
             skip_offtopic: true,
             speed: 1.0,
             crossfade: 0.0,
@@ -1486,12 +1520,11 @@ mod tests {
     fn sound_settings_become_one_filter_chain() {
         let mut s = Settings { level: false, ..Default::default() };
         assert_eq!(s.audio_filter(true), None);
-        s.eq = Eq::Bass;
         s.level = true;
-        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5"));
+        assert_eq!(s.audio_filter(true).as_deref(), Some("dynaudnorm=f=100:g=5"));
         s.speed = 1.25;
-        assert_eq!(s.audio_filter(true).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5,atempo=1.25"));
-        assert_eq!(s.audio_filter(false).as_deref(), Some("bass=g=6:f=110,dynaudnorm=f=100:g=5"), "radio plays at normal speed");
+        assert_eq!(s.audio_filter(true).as_deref(), Some("dynaudnorm=f=100:g=5,atempo=1.25"));
+        assert_eq!(s.audio_filter(false).as_deref(), Some("dynaudnorm=f=100:g=5"), "radio plays at normal speed");
     }
 
     #[test]
@@ -1681,14 +1714,17 @@ mod tests {
 
     #[test]
     fn custom_eq_import_and_queue_default() {
-        let mut s = Settings { eq: Eq::Custom, eq_bands: [3.0, 0.0, -2.5, 4.0, 0.0], ..Default::default() };
-        assert_eq!(
-            s.audio_filter(false).as_deref(),
-            Some("equalizer=f=60:t=q:w=1.4:g=3.0,equalizer=f=910:t=q:w=1.4:g=-2.5,equalizer=f=3600:t=q:w=1.4:g=4.0,dynaudnorm=f=100:g=5")
-        );
-        s.eq_bands = [0.0; 5];
-        s.level = false;
-        assert_eq!(s.audio_filter(false), None);
+        // what the old equalizer saved
+        let old = r#"{"settings":{"eq":"Custom","eq_bands":[3.0,0.0,-2.5,4.0,0.0]}}"#;
+        let mut s = serde_json::from_str::<Library>(old).unwrap().settings;
+        assert!(s.eq_heard());
+        assert_eq!((s.gains()[0], s.eq_said().as_str()), (3.0, "Custom"));
+        s.turn_eq(false);
+        assert!(!s.eq_heard() && s.eq_said().is_empty());
+        s.turn_eq(true);
+        assert_eq!(s.gains()[0], 3.0, "it comes back as it was");
+        s.eq = Eq::Bass;
+        assert_eq!(s.eq_said(), "Bass");
 
         let yt = Track {
             title: "Song".into(),

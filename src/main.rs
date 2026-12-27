@@ -14,6 +14,7 @@ mod discover;
 mod edge;
 mod elsewhere;
 mod empty;
+mod eq;
 mod history;
 mod home;
 mod library;
@@ -50,7 +51,7 @@ use art::ArtCache;
 use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
-use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
+use library::{Action, Background, Binding, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -193,6 +194,8 @@ impl Importing {
 }
 
 enum Msg {
+    /// The list of headphones, or the correction for a pair of them.
+    Eq(eq::News),
     /// The Radio page's picks, and why each station for you is there.
     Picks(Vec<Track>, HashMap<String, String>),
     /// ffmpeg, yt-dlp or deno that couldn't be found.
@@ -582,6 +585,8 @@ struct App {
     avatar: Option<egui::TextureHandle>,
     /// Non-music parts per YouTube video, looked up when it starts.
     offtopic: HashMap<String, Vec<(f64, f64)>>,
+    /// The equalizer's window.
+    desk: eq::Desk,
     picker: Option<String>,
     pick_query: String,
     genre_input: String,
@@ -641,6 +646,7 @@ impl App {
             e.filter = lib.settings.audio_filter(true);
             e.speed = lib.settings.speed as f64;
         }
+        eq::apply(&lib.settings, false);
         ctx.set_zoom_factor(lib.settings.ui_scale);
         let (tray_tx, tray_rx) = channel();
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
@@ -715,6 +721,7 @@ impl App {
             ask_first: false,
             resume: None,
             offtopic: HashMap::new(),
+            desk: Default::default(),
             fading: None,
             keys_open: false,
             recording_shortcut: None,
@@ -1283,6 +1290,7 @@ impl App {
 
     /// Hear changed sound settings now: restart from the same spot.
     fn apply_sound(&mut self) {
+        eq::apply(&self.lib.settings, false);
         let live = self.current.as_ref().is_some_and(|t| t.is_radio());
         let Ok(e) = &mut self.engine else { return };
         let (filter, speed) = (self.lib.settings.audio_filter(!live), if live { 1.0 } else { self.lib.settings.speed as f64 });
@@ -2017,6 +2025,7 @@ impl App {
                         Err(e) => self.toast(format!("Couldn't remove download · {e}")),
                     }
                 }
+                Msg::Eq(news) => self.eq_news(news),
                 Msg::Offtopic(id, parts) => {
                     self.busy.remove("offtopic");
                     self.offtopic.insert(id, parts);
@@ -3330,8 +3339,11 @@ impl App {
         }
         p.hline(full.x_range(), full.top(), Stroke::new(1.0, HAIR));
         let inner = full.shrink2(vec2(16.0, 12.0));
-        let left = Rect::from_min_size(inner.min, vec2(280.0, inner.height()));
-        let right = Rect::from_min_max(pos2(inner.right() - 280.0, inner.top()), inner.max);
+        // a narrow window has no room for the equalizer's button
+        let roomy = inner.width() >= 1000.0;
+        let side = if roomy { 316.0 } else { 280.0 };
+        let left = Rect::from_min_size(inner.min, vec2(side, inner.height()));
+        let right = Rect::from_min_max(pos2(inner.right() - side, inner.top()), inner.max);
         // equal sides keep the controls in the middle of the window; a seek bar wider than this is hard to aim
         let half = ((right.left() - left.right()) / 2.0 - 24.0).min(360.0);
         let mid = inner.center().x;
@@ -3429,6 +3441,9 @@ impl App {
                 let queue_tip = with_key("Queue", &self.lib.settings.shortcuts.label(Action::Queue));
                 if icon_btn(ui, icon::QUEUE, self.panel.then_some(accent), 32.0).on_hover_text(queue_tip).clicked() {
                     self.panel = !self.panel;
+                }
+                if roomy {
+                    self.eq_button(ui);
                 }
                 // radio can't change speed, and the lyrics button only shows when there are lyrics to open
                 let live = self.current.as_ref().is_none_or(|t| t.is_radio());
@@ -4686,6 +4701,7 @@ impl eframe::App for App {
         self.sync_confirm_modal(&ctx);
         self.sync_replace_modal(&ctx);
         self.tools_modal(&ctx);
+        self.equalizer(&ctx);
         if self.keys_open {
             let mut open_settings = false;
             let m = egui::Modal::new("shortcuts".into()).frame(lists::window_frame()).show(&ctx, |ui| {
@@ -7043,47 +7059,17 @@ impl App {
                             }
                             Category::Music => {
                                 let s = &mut self.lib.settings;
+                                let mut open_eq = false;
                                 group(ui, "Sound", |ui| {
                                     row(ui, "Even out loudness", "", |ui| toggle(ui, &mut s.level));
                                     row(ui, "Crossfade", "", |ui| {
                                         segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
                                     });
-                                    row(ui, "Equalizer", "", |ui| {
-                                        segmented(
-                                            ui,
-                                            &mut s.eq,
-                                            &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")],
-                                        );
-                                    });
-                                    if s.eq == Eq::Custom {
-                                        row(ui, "Custom bands", "", |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 6.0;
-                                                for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_sized(
-                                                            [54.0, 18.0],
-                                                            egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)),
-                                                        );
-                                                        let norm = (s.eq_bands[i] + 12.0) / 24.0;
-                                                        if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
-                                                            s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                                        }
-                                                        ui.add_sized(
-                                                            [46.0, 18.0],
-                                                            egui::Label::new(
-                                                                RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED),
-                                                            ),
-                                                        );
-                                                    });
-                                                }
-                                                if ui.button("Reset bands").clicked() {
-                                                    s.eq_bands = [0.0; 5];
-                                                }
-                                            });
-                                        });
-                                    }
+                                    row(ui, "Equalizer", &s.eq_said(), |ui| open_eq = ui.button("Open").clicked());
                                 });
+                                if open_eq {
+                                    self.open_equalizer();
+                                }
                                 group(ui, "Listening", |ui| {
                                     let s = &mut self.lib.settings;
                                     row(ui, "Keep playing", "Similar songs follow the queue", |ui| toggle(ui, &mut s.keep_playing));

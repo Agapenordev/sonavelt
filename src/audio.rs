@@ -57,6 +57,7 @@ impl Input {
 struct Output {
     now: Arc<Shared>,
     next: Option<Arc<Shared>>,
+    eq: crate::eq::Voice,
 }
 
 struct Prepared {
@@ -80,7 +81,7 @@ pub struct Engine {
     input: Option<Input>,
     active: bool,
     offset: f64,
-    /// ffmpeg audio filter (EQ, loudness, speed), applied from the next play or seek.
+    /// ffmpeg audio filter (loudness, speed), applied from the next play or seek.
     pub filter: Option<String>,
     /// The speed `filter` plays at: one second of output is this many seconds of the song.
     pub speed: f64,
@@ -103,7 +104,7 @@ impl Engine {
         shared.volume.store(0.7f32.to_bits(), Relaxed);
         // reserved up front so the audio callback never allocates
         shared.scope.lock().unwrap().reserve(SCOPE + 1);
-        let output = Arc::new(Mutex::new(Output { now: shared.clone(), next: None }));
+        let output = Arc::new(Mutex::new(Output { now: shared.clone(), next: None, eq: crate::eq::Voice::new(config.sample_rate) }));
         let stream = match format {
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, output.clone()),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, output.clone()),
@@ -432,17 +433,18 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &cpal:
 /// allocates or frees: whoever lined it up holds on to both.
 fn fill<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, output: &mut Output) {
     let mut at = 0;
+    output.eq.listen();
     loop {
         // asked before looking at what is left: nothing is added after it
         let done = output.now.reader_done.load(Relaxed);
-        at += play(&mut out[at..], ch, &output.now, done && output.next.is_some());
+        at += play(&mut out[at..], ch, &output.now, &mut output.eq, done && output.next.is_some());
         if at == out.len() {
             return;
         }
         // not decoded in time, or not at all: the rest is silence, as at the end of any song
         let ready = output.next.take_if(|n| n.error.lock().unwrap().is_none() && n.buf.lock().unwrap().len() >= ch);
         let Some(next) = ready else {
-            play(&mut out[at..], ch, &output.now, false);
+            play(&mut out[at..], ch, &output.now, &mut output.eq, false);
             return;
         };
         next.volume.store(output.now.volume.load(Relaxed), Relaxed);
@@ -451,7 +453,7 @@ fn fill<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, output: &mut
 }
 
 /// Plays what `sh` has into `out`, then silence, or with `stop` only up to its last sample. How much of `out` was filled.
-fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared, stop: bool) -> usize {
+fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared, eq: &mut crate::eq::Voice, stop: bool) -> usize {
     let paused = sh.paused.load(Relaxed) || sh.cancelled.load(Relaxed);
     let vol = f32::from_bits(sh.volume.load(Relaxed));
     let mut buf = sh.buf.lock().unwrap();
@@ -464,10 +466,13 @@ fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared,
         let have = !paused && buf.len() >= ch;
         let mut mono = 0.0;
         for (c, s) in frame.iter_mut().enumerate() {
-            let v = if have { buf.pop_front().unwrap_or(0.0) } else { 0.0 };
+            let v = if have { eq.sample(c, buf.pop_front().unwrap_or(0.0)) } else { 0.0 };
             sq[c.min(1)] += v * v;
             mono += v;
             *s = T::from_sample(v * vol);
+        }
+        if have {
+            eq.step();
         }
         scope.push_back(mono / ch as f32);
         if scope.len() > SCOPE {
@@ -677,13 +682,13 @@ mod tests {
     fn the_next_song_begins_at_the_very_next_sample() {
         let (a, b) = (song(1..7, true), song(7..20, true));
         b.volume.store(0, Relaxed);
-        let mut o = Output { now: a.clone(), next: Some(b.clone()) };
+        let mut o = Output { now: a.clone(), next: Some(b.clone()), eq: crate::eq::Voice::new(48000) };
         assert_eq!(block(&mut o, 4), [1, 2, 3, 4]);
         assert_eq!(block(&mut o, 4), [5, 6, 7, 8], "in the middle of a block, and as loud as the one before it");
         assert_eq!(block(&mut o, 4), [9, 10, 11, 12]);
         assert_eq!((a.frames_played.load(Relaxed), b.frames_played.load(Relaxed)), (6, 6));
         // one that ends with its block
-        let mut o = Output { now: song(1..5, true), next: Some(song(5..20, false)) };
+        let mut o = Output { now: song(1..5, true), next: Some(song(5..20, false)), eq: crate::eq::Voice::new(48000) };
         assert_eq!((block(&mut o, 4), block(&mut o, 2)), (vec![1, 2, 3, 4], vec![5, 6]));
     }
 
@@ -701,12 +706,12 @@ mod tests {
     #[test]
     fn a_song_is_not_left_before_its_end() {
         // the decoder is behind, not done
-        let mut o = Output { now: song(1..3, false), next: Some(song(7..20, true)) };
+        let mut o = Output { now: song(1..3, false), next: Some(song(7..20, true)), eq: crate::eq::Voice::new(48000) };
         assert_eq!(block(&mut o, 4), [1, 2, 0, 0]);
         // paused on its last samples
         let a = song(1..3, true);
         a.paused.store(true, Relaxed);
-        let mut o = Output { now: a.clone(), next: Some(song(7..20, true)) };
+        let mut o = Output { now: a.clone(), next: Some(song(7..20, true)), eq: crate::eq::Voice::new(48000) };
         assert_eq!(block(&mut o, 4), [0; 4]);
         a.paused.store(false, Relaxed);
         assert_eq!(block(&mut o, 4), [1, 2, 7, 8]);
@@ -714,7 +719,7 @@ mod tests {
         let broken = song(7..20, true);
         *broken.error.lock().unwrap() = Some("no".into());
         for next in [None, Some(song(0..0, false)), Some(broken)] {
-            assert_eq!(block(&mut Output { now: song(1..3, true), next }, 4), [1, 2, 0, 0]);
+            assert_eq!(block(&mut Output { now: song(1..3, true), next, eq: crate::eq::Voice::new(48000) }, 4), [1, 2, 0, 0]);
         }
     }
 

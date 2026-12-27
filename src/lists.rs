@@ -690,6 +690,11 @@ impl App {
 
     /// Settings > YouTube: what can be brought along, and what's shown of a video.
     pub(crate) fn video_settings(&mut self, ui: &mut Ui) {
+        let mut open_eq = false;
+        group(ui, "Sound", |ui| row(ui, "Equalizer", &self.lib.settings.eq_said(), |ui| open_eq = ui.button("Open").clicked()));
+        if open_eq {
+            self.open_equalizer();
+        }
         group(ui, "Import from YouTube", |ui| {
             let mut open = None;
             row(ui, "Everything", "", |ui| {

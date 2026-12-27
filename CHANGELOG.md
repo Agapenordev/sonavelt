@@ -4,6 +4,12 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.11.0
+
+- A new equalizer: draw the sound you like on a curve, with the music's own spectrum behind it. You hear every change while you drag, on songs, radio and videos
+- More equalizer presets, and you can save your own
+- Tuned for your headphones: pick yours from about 6,000 models, measured by the AutoEq project
+
 ## 0.10.1
 
 - Sonavelt for Mac, as a beta: for Macs with an M1 or newer, from the releases page or sonavelt.org. There's no menu bar icon and no media keys yet
