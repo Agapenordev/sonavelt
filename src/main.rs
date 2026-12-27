@@ -220,7 +220,7 @@ enum Msg {
     Lyrics(Track, Result<Lyrics, String>),
     /// Where the lyrics fall in this upload, by its sound.
     LyricFit(String, Option<align::Fit>),
-    ArtistTracks(String, Result<Vec<Track>, String>),
+    ArtistTracks(String, Result<Vec<Track>, String>, bool),
     ArtistAlbums(String, Result<Vec<sources::AlbumPick>, String>),
     /// The songs of an album opened on an artist's page, by the artist's key and its name.
     ArtistAlbum(String, String, Result<Vec<Track>, String>),
@@ -565,10 +565,11 @@ struct App {
     found: Vec<Track>,
     /// The songs Discover's Songs page (or an album) lists, gathered when it opens.
     songs: Vec<Track>,
+    song_picks: discover::SongPicks,
     /// Albums for you on the Albums page, by the artists you play most.
     album_picks: Vec<sources::AlbumPick>,
     /// The same as the Albums page shows them, until they change
-    album_shelves: Option<Vec<(&'static str, &'static str, Vec<discover::Group>)>>,
+    album_shelves: Option<discover::AlbumShelves>,
     /// Who they were asked for, and when
     albums_of: Option<(Vec<String>, Instant)>,
     /// Why the songs of the release on screen couldn't be read
@@ -752,6 +753,7 @@ impl App {
             category: Category::Appearance,
             found: vec![],
             songs: vec![],
+            song_picks: Default::default(),
             album_picks: vec![],
             album_shelves: None,
             albums_of: None,
@@ -1466,14 +1468,17 @@ impl App {
             }
             View::VideoSearch(q) => self.tube.query = q,
             View::Videos => self.feed_again(),
-            View::Songs => self.songs = self.new_songs(),
+            View::Songs => self.find_songs(),
             View::Album(name) => {
                 self.songs = self.album_songs(&name);
                 self.album_problem = None;
                 self.find_album_songs();
             }
             View::OwnAlbum(first) => self.songs = discover::own_album(&self.local_albums, &first).map(|a| a.tracks.clone()).unwrap_or_default(),
-            View::Albums => self.find_albums(),
+            View::Albums => {
+                self.album_shelves = None;
+                self.find_albums();
+            }
             View::Artists => {
                 self.photos_asked.clear();
                 self.find_heard();
@@ -1868,7 +1873,7 @@ impl App {
                     self.busy.remove("local");
                     self.local_albums = albums;
                     self.local = v;
-                    self.sort_own_albums();
+                    self.album_shelves = None;
                     library::changed();
                 }
                 Msg::YouTube(q, r) => {
@@ -2097,7 +2102,7 @@ impl App {
                     home.save();
                     self.home = home;
                     if self.view == View::Songs {
-                        self.songs = self.new_songs();
+                        self.find_songs();
                     }
                     self.warm_home();
                 }
@@ -2129,6 +2134,8 @@ impl App {
                     self.offline = !up;
                     if back && self.home.stale() && self.lib.settings.music() {
                         self.refresh_home();
+                    } else if back && self.view == View::Songs && self.lib.settings.music() {
+                        self.more_songs(None);
                     }
                 }
                 Msg::Avatar(saved) => {
@@ -2209,14 +2216,18 @@ impl App {
                         self.songs = self.album_songs(&name);
                     }
                 }
-                Msg::ArtistTracks(key, r) => {
-                    self.busy.remove("artist");
+                Msg::ArtistTracks(key, r, complete) => {
+                    if complete {
+                        self.busy.remove("artist");
+                        self.finding.remove(&key);
+                    }
                     self.opened.found(&key, None, r.as_ref().map(|t| t.is_empty()));
-                    self.finding.remove(&key);
                     self.artist_tracks.insert(key.clone(), r.unwrap_or_default());
                     library::changed();
                     if matches!(&self.view, View::Artist(name) if library::artist_key(name) == key) {
                         self.warm_artist(&key);
+                    } else if self.view == View::Songs && self.lib.settings.music() {
+                        self.more_songs(Some(&key));
                     }
                 }
                 Msg::ArtistAlbums(key, r) => {
@@ -3153,6 +3164,7 @@ impl App {
         self.qpos = 0;
         self.lib.save();
         self.album_picks.clear();
+        self.song_picks = Default::default();
         self.album_shelves = None;
         self.albums_of = None;
         self.artist_ideas.clear();
@@ -3626,13 +3638,17 @@ impl App {
             ui.add_space(24.0);
             return self.empty_state(ui, ghost, name, go);
         }
-        let f = self.filter.to_lowercase();
-        let idx: Vec<usize> =
-            (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect();
-        if idx.is_empty() {
+        let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
+        // Grids already show their filtered results. Only rows need indices into the original list.
+        let idx: Vec<usize> = if grid {
+            Vec::new()
+        } else {
+            let f = self.filter.to_lowercase();
+            (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect()
+        };
+        if !grid && idx.is_empty() {
             return self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
         }
-        let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
         let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
         if !grid && !self.selected.is_empty() {
             let selected_tracks: Vec<Track> = list.iter().filter(|t| self.selected.contains(&t.key())).cloned().collect();
@@ -3726,7 +3742,8 @@ impl App {
                 View::Songs => self.view_since,
                 _ => 0.0,
             };
-            card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since)
+            let reset = which == View::Songs && std::mem::take(&mut self.song_picks.reset_scroll);
+            card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since, reset)
         } else {
             track_list(ui, list, &idx, &row, &mut self.art, &mut moved)
         };
@@ -3877,6 +3894,7 @@ impl App {
                 return;
             }
             let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
+                && (which != View::Songs || self.queue.iter().map(|t| &t.source).eq(list.iter().map(|t| &t.source)))
                 && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
             // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
             let saved = matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites).then(|| self.lib.all_downloaded(list)).flatten();
@@ -5221,7 +5239,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
 
 /// Artwork cards: 16:9 for YouTube videos, square for radio stations.
 /// `since`: when this list arrived; its cards fade and rise in, row by row.
-fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64) -> Option<RowAct> {
+fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64, reset: bool) -> Option<RowAct> {
     let mut act = None;
     let gap = 20.0;
     let width = ui.available_width() - 12.0;
@@ -5229,7 +5247,11 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
     let ih = if square { cw } else { cw * 9.0 / 16.0 };
     let ch = ih + 64.0;
     let rows = list.len().div_ceil(cols);
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ch + gap, rows, |ui, range| {
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+    if reset {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show_rows(ui, ch + gap, rows, |ui, range| {
         for row in range {
             let (band, _) = ui.allocate_exact_size(vec2(width, ch + gap), Sense::hover());
             for col in 0..cols {

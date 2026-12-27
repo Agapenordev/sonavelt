@@ -176,11 +176,127 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
     out
 }
 
-/// A choice of order at the right of the heading that starts at `top`.
-fn beside_heading(ui: &mut Ui, top: f32, by: &mut bool, options: &[(bool, &str)]) {
-    let line = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right() - 12.0, top + 40.0));
+/// Keep the filter and order together even with the queue open.
+fn discover_bar<T: Copy + PartialEq>(ui: &mut Ui, top: egui::Pos2, query: &mut String, hint: &str, order: &mut T, choices: &[(T, &str)]) -> bool {
+    let before = *order;
+    let narrow = ui.available_width() < 840.0;
+    let y = if narrow { ui.cursor().top() } else { top.y + 28.0 };
+    let line = Rect::from_min_max(pos2(top.x, y), pos2(ui.max_rect().right() - 12.0, y + 40.0));
     let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
-    segmented(&mut ui.new_child(right), by, options);
+    let mut bar = ui.new_child(right);
+    bar.spacing_mut().item_spacing.x = 12.0;
+    if line.width() < 452.0 {
+        let label = choices.iter().find(|c| c.0 == *order).unwrap().1;
+        let text = if line.width() < 244.0 { icon::SORT_ASCENDING.to_owned() } else { format!("{label}  {}", icon::CARET_DOWN) };
+        bar.menu_button(text, |ui| {
+            for &(value, name) in choices {
+                if ui.selectable_value(order, value, name).clicked() {
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(format!("Sort: {label}"));
+    } else {
+        segmented(&mut bar, order, choices);
+    }
+    let width = bar.available_width().min(220.0);
+    let edited = bar.add(input(query, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), width, 14.0)).changed();
+    if narrow {
+        ui.add_space(56.0);
+    }
+    edited || before != *order
+}
+
+#[derive(Default)]
+pub(crate) struct SongPicks {
+    artists: Vec<(String, String)>,
+    limit: usize,
+    seen: HashSet<String>,
+    all: Vec<Track>,
+    pub(crate) reset_scroll: bool,
+}
+
+const ARTISTS_PER_BATCH: usize = 10;
+
+fn matches_words(words: &[&str], title: &str, artist: &str, album: &str) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let text = format!("{title} {artist} {album}").to_lowercase();
+    words.iter().all(|w| text.contains(w))
+}
+
+fn song_results(all: &[Track], filter: &str, order: library::SongOrder) -> Vec<Track> {
+    use library::SongOrder;
+    let query = filter.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut tracks: Vec<_> = all.iter().filter(|t| matches_words(&words, &t.title, &t.artist, t.album.as_deref().unwrap_or(""))).cloned().collect();
+    if order != SongOrder::Picks {
+        tracks.sort_by_cached_key(|t| {
+            let (title, artist) = shown(t);
+            let (title, artist) = (title.to_lowercase(), artist.to_lowercase());
+            if order == SongOrder::Artist { (artist, title) } else { (title, artist) }
+        });
+    }
+    tracks
+}
+
+pub(crate) struct AlbumShelves {
+    local: Vec<usize>,
+    sections: Vec<(&'static str, &'static str, Vec<Group>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AlbumOrder {
+    Name,
+    Artist,
+    Newest,
+}
+
+impl AlbumOrder {
+    fn key(self, title: &str, artist: &str, year: Option<u16>) -> (std::cmp::Reverse<Option<u16>>, String, String) {
+        let year = if self == Self::Newest { year } else { None };
+        let by = if self == Self::Artist { library::artist_key(artist) } else { String::new() };
+        (std::cmp::Reverse(year), by, title.to_lowercase())
+    }
+}
+
+fn album_shelves(local: &[Group], picks: &[sources::AlbumPick], filter: &str, order: AlbumOrder) -> AlbumShelves {
+    let query = filter.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut own: Vec<_> = (0..local.len())
+        .filter(|&i| {
+            let a = &local[i];
+            matches_words(&words, &a.name, &a.meta, &a.year.map(|y| y.to_string()).unwrap_or_default())
+        })
+        .collect();
+    own.sort_by_cached_key(|&i| order.key(&local[i].name, &local[i].meta, local[i].year));
+    let kinds = [
+        ("Album", "Albums", "Full albums by the artists you play most"),
+        ("EP", "EPs", "Shorter releases"),
+        ("Single", "Singles", "One song, or two or three"),
+    ];
+    let mut sections = Vec::new();
+    for (kind, title, sub) in kinds {
+        let mut releases: Vec<_> = picks.iter().filter(|a| a.kind == kind && matches_words(&words, &a.title, &a.artist, &a.year)).collect();
+        if releases.is_empty() {
+            continue;
+        }
+        releases.sort_by_cached_key(|a| order.key(&a.title, &a.artist, a.year.parse().ok()));
+        let groups = releases
+            .into_iter()
+            .map(|a| Group {
+                name: a.title.clone(),
+                meta: if a.year.is_empty() { a.artist.clone() } else { format!("{} · {}", a.artist, a.year) },
+                year: a.year.parse().ok(),
+                tracks: a.tracks.clone(),
+                pic: cover_track(a),
+            })
+            .collect();
+        sections.push((title, sub, groups));
+    }
+    AlbumShelves { local: own, sections }
 }
 
 /// The one that starts with this song: two can have the same name.
@@ -267,15 +383,65 @@ impl App {
         self.artist_photo_info(name).map_or_else(|| library::artist_key(name), |a| library::artist_key(&a.name))
     }
 
-    /// Songs you haven't got yet, from the picks made for you: a song from each shelf in turn, so no one seed fills the top.
-    pub(crate) fn new_songs(&self) -> Vec<Track> {
-        let shelves: Vec<&[Track]> = self.home.shelves.iter().chain(&self.home.mixes).map(|s| s.tracks.as_slice()).collect();
-        fresh(&shelves, self.your_songs().iter().map(Track::key).collect())
+    /// Home's picks first, then more from artists you play and the ones Home found for you.
+    pub(crate) fn find_songs(&mut self) {
+        let yours = self.your_songs();
+        let mut names = HashSet::new();
+        let shelves = self.home.shelves.iter().chain(&self.home.mixes);
+        let suggested = shelves.clone().flat_map(|s| &s.tracks).filter(|t| !t.is_radio() && !self.lib.dismissed(t)).map(song_artist);
+        let artists = self
+            .top_artists(&yours, 100)
+            .into_iter()
+            .chain(suggested)
+            .filter_map(|name| {
+                let key = library::artist_key(&name);
+                (!key.is_empty() && names.insert(key.clone())).then_some((key, name))
+            })
+            .take(100)
+            .collect();
+        let mut seen = HashSet::new();
+        for t in &yours {
+            seen.insert(t.key());
+            seen.insert(recommend::song(t));
+        }
+        let shelves: Vec<_> = shelves.map(|s| s.tracks.as_slice()).collect();
+        let all = fresh(&shelves, &mut seen, &self.lib);
+        let limit = self.song_picks.limit.max(ARTISTS_PER_BATCH);
+        self.song_picks = SongPicks { artists, limit, seen, all, reset_scroll: true };
+        self.more_songs(None);
+    }
+
+    pub(crate) fn more_songs(&mut self, arrived: Option<&str>) {
+        let picks = &mut self.song_picks;
+        let artists = picks.artists.iter().take(picks.limit);
+        let shelves: Vec<_> =
+            artists.clone().filter(|(key, _)| arrived.is_none_or(|a| a == key)).filter_map(|(key, _)| self.artist_tracks.get(key).map(Vec::as_slice)).collect();
+        // Append as the answers arrive so a card never moves under the pointer in the default order.
+        let before = picks.all.len();
+        picks.all.extend(fresh(&shelves, &mut picks.seen, &self.lib));
+        let order = self.lib.settings.song_order;
+        if arrived.is_some() && order == library::SongOrder::Picks {
+            self.songs.extend(song_results(&picks.all[before..], &self.filter, order));
+        } else if arrived.is_none() || picks.all.len() != before {
+            self.songs = song_results(&picks.all, &self.filter, order);
+        }
+        if self.offline || sources::refused_lately() {
+            return;
+        }
+        let loading = artists.clone().filter(|(key, _)| self.finding.contains(key)).count();
+        let next: Vec<_> = artists
+            .filter(|(key, _)| !self.finding.contains(key) && !self.artist_tracks.contains_key(key))
+            .take(2usize.saturating_sub(loading))
+            .map(|(_, name)| name.clone())
+            .collect();
+        for name in next {
+            self.find_artist_tracks(&name);
+        }
     }
 
     /// The artists you play most, most first.
-    pub(crate) fn top_artists(&self, n: usize) -> Vec<String> {
-        let known = self.known_singers(&self.your_songs());
+    fn top_artists(&self, songs: &[Track], n: usize) -> Vec<String> {
+        let known = self.known_singers(songs);
         let mut plays: HashMap<String, (String, usize)> = HashMap::new();
         for t in self.lib.recent.iter().chain(&self.lib.favorites).chain(self.lib.playlists.values().flatten()).filter(|t| !t.is_radio()) {
             let name = singer(t, &known);
@@ -302,20 +468,52 @@ impl App {
     }
 
     pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
+        use library::SongOrder;
+        let loading = self.busy.contains("home") || self.song_picks.artists.iter().any(|(key, _)| self.finding.contains(key));
+        let top = ui.cursor().min;
+        self.header(ui, "Songs", &count(self.songs.len(), "song"));
+        let width = ui.available_width();
+        let buttons_at = if width < 312.0 {
+            let pos = ui.cursor().min;
+            ui.add_space(60.0);
+            pos
+        } else {
+            top + vec2(124.0, 4.0)
+        };
+        let mut order = self.lib.settings.song_order;
+        let choices = [(SongOrder::Picks, "For you"), (SongOrder::Title, "By title"), (SongOrder::Artist, "By artist")];
+        if discover_bar(ui, top, &mut self.filter, "Filter songs", &mut order, &choices) {
+            self.song_picks.reset_scroll = true;
+            if order != self.lib.settings.song_order {
+                self.lib.settings.song_order = order;
+                self.lib.save();
+            }
+            self.songs = song_results(&self.song_picks.all, &self.filter, order);
+        }
+        let row = Rect::from_min_size(buttons_at, vec2(220.0, 48.0));
+        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(Align::Center)));
+        if !self.songs.is_empty() {
+            self.play_buttons(&mut buttons, View::Songs);
+        }
+        if loading {
+            buttons.add(egui::Spinner::new().size(16.0));
+        } else if self.song_picks.limit < self.song_picks.artists.len()
+            && !self.offline
+            && !sources::refused_lately()
+            && buttons.button(if width < 352.0 { "More" } else { "More songs" }).clicked()
+        {
+            self.song_picks.limit += ARTISTS_PER_BATCH;
+            self.more_songs(None);
+        }
         if self.songs.is_empty() {
-            self.header(ui, "Songs", "");
-            if self.busy.contains("home") {
-                ui.add_space(76.0);
+            if loading {
                 return ghost_cards(ui, 2, false);
+            }
+            if !self.filter.trim().is_empty() {
+                return self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
             }
             return self.empty_state(ui, empty::Ghost::Notes, "No new songs", &[empty::Go::Search, empty::Go::Import]);
         }
-        let from = if self.home.seeded { "picked from what you play" } else { "popular right now" };
-        let top = ui.cursor().min;
-        self.header(ui, "Songs", &format!("{} new to you, {from}", count(self.songs.len(), "song")));
-        // play at the right end of the title's line, so the songs start right under it
-        let right = Rect::from_min_max(top, pos2(ui.max_rect().right() - 12.0, ui.cursor().top() - 24.0));
-        self.play_buttons(&mut ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(Align::Center))), View::Songs);
         self.list(ui, View::Songs);
     }
 
@@ -355,12 +553,16 @@ impl App {
         let yours = self.yours();
         let top = ui.cursor().min;
         self.header(ui, "Artists", "");
-        corner_box(ui, top, &mut self.filter, "Search artists");
+        let mut by_name = self.lib.settings.artists_by_name;
+        discover_bar(ui, top, &mut self.filter, "Search artists", &mut by_name, &[(false, "Most songs"), (true, "A to Z")]);
+        if by_name != self.lib.settings.artists_by_name {
+            self.lib.settings.artists_by_name = by_name;
+            self.lib.save();
+        }
         let words = self.filter.trim().to_lowercase();
         self.search_artists(ui, &words);
         let fits = |g: &Group| words.is_empty() || g.name.to_lowercase().contains(&words);
         let mut yours: Vec<&Group> = yours.artists.iter().filter(|g| fits(g)).collect();
-        let mut by_name = self.lib.settings.artists_by_name;
         if by_name {
             yours.sort_by_cached_key(|g| g.name.to_lowercase());
         }
@@ -377,11 +579,7 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 let mut open = None;
-                let top = ui.cursor().top() + 28.0;
                 home::section(ui, "Your artists", "From the songs you keep and play", rise(ui, since, 0));
-                if yours.len() > 1 {
-                    beside_heading(ui, top, &mut by_name, &[(false, "Most songs"), (true, "A to Z")]);
-                }
                 if yours.is_empty() && self.busy.contains("photos") {
                     ghost_cards(ui, 1, true);
                 } else if yours.is_empty() {
@@ -402,10 +600,6 @@ impl App {
                 open
             })
             .inner;
-        if by_name != self.lib.settings.artists_by_name {
-            self.lib.settings.artists_by_name = by_name;
-            self.lib.save();
-        }
         if let Some(name) = open {
             self.set_view(View::Artist(name));
         }
@@ -416,7 +610,8 @@ impl App {
         if !self.artist_ideas.is_empty() || self.busy.contains("ideas") {
             return;
         }
-        let yours: Vec<(u64, String)> = self.top_artists(40).iter().filter_map(|n| self.artist_photo_info(n)).map(|a| (a.id, a.name)).collect();
+        let yours: Vec<(u64, String)> =
+            self.top_artists(&self.your_songs(), 40).iter().filter_map(|n| self.artist_photo_info(n)).map(|a| (a.id, a.name)).collect();
         if !yours.is_empty() {
             self.spawn("ideas", move || Msg::ArtistIdeas(sources::related_artists(yours)));
         }
@@ -543,7 +738,7 @@ impl App {
     /// Asks for the albums of who you play, when that changed or they're a day old. What's there stays meanwhile. Until
     /// the page is opened it's only the ones you play most.
     pub(crate) fn find_albums(&mut self) {
-        let artists = self.top_artists(if matches!(self.view, View::Albums | View::Album(_)) { 100 } else { 10 });
+        let artists = self.top_artists(&self.your_songs(), if matches!(self.view, View::Albums | View::Album(_)) { 100 } else { 10 });
         let known = self.albums_of.as_ref().is_some_and(|(of, at)| *of == artists && at.elapsed().as_secs() < 86_400);
         if !artists.is_empty() && !known && !self.busy.contains("albums") {
             self.spawn("albums", move || {
@@ -554,46 +749,45 @@ impl App {
     }
 
     pub(crate) fn albums_page(&mut self, ui: &mut Ui) {
-        let kinds = [
-            ("Album", "Albums", "Full albums by the artists you play most"),
-            ("EP", "EPs", "Shorter releases"),
-            ("Single", "Singles", "One song, or two or three"),
-        ];
-        let sections = self.album_shelves.take().unwrap_or_else(|| {
-            let shelf = |kind: &str| -> Vec<Group> {
-                let of_kind = self.album_picks.iter().filter(|a| a.kind == kind);
-                let group = |a: &sources::AlbumPick| Group {
-                    name: a.title.clone(),
-                    meta: if a.year.is_empty() { a.artist.clone() } else { format!("{} · {}", a.artist, a.year) },
-                    year: None,
-                    tracks: a.tracks.clone(),
-                    pic: cover_track(a),
-                };
-                of_kind.map(group).collect()
-            };
-            kinds.iter().map(|(kind, title, sub)| (*title, *sub, shelf(kind))).filter(|(_, _, g)| !g.is_empty()).collect()
-        });
-        // taken for this frame: the grid needs the rest of the app
-        let own = std::mem::take(&mut self.local_albums);
-        let mut by_artist = self.lib.settings.albums_by_artist;
+        let top = ui.cursor().min;
         self.header(ui, "Albums", "");
+        let settings = &mut self.lib.settings;
+        let mut order = if settings.albums_newest {
+            AlbumOrder::Newest
+        } else if settings.albums_by_artist {
+            AlbumOrder::Artist
+        } else {
+            AlbumOrder::Name
+        };
+        let before = order;
+        let choices = [(AlbumOrder::Name, "By name"), (AlbumOrder::Artist, "By artist"), (AlbumOrder::Newest, "Newest")];
+        let changed = discover_bar(ui, top, &mut self.filter, "Filter albums", &mut order, &choices);
+        if order != before {
+            settings.albums_by_artist = order == AlbumOrder::Artist;
+            settings.albums_newest = order == AlbumOrder::Newest;
+            self.lib.save();
+        }
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+        if changed {
+            self.album_shelves = None;
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let shelves = self.album_shelves.take().unwrap_or_else(|| album_shelves(&self.local_albums, &self.album_picks, &self.filter, order));
+        let sections = &shelves.sections;
+        let local = std::mem::take(&mut self.local_albums);
+        let own: Vec<_> = shelves.local.iter().map(|&i| &local[i]).collect();
         let since = self.view_since;
-        let open = egui::ScrollArea::vertical()
-            .auto_shrink(false)
+        let open = scroll
             .show(ui, |ui| {
                 let mut open = None;
                 if !own.is_empty() {
-                    let top = ui.cursor().top() + 28.0;
                     home::section(
                         ui,
                         "Your albums",
                         if subsonic::connected() { "From your music folder and server" } else { "From your music folder" },
                         rise(ui, since, 0),
                     );
-                    if own.len() > 1 {
-                        beside_heading(ui, top, &mut by_artist, &[(false, "By name"), (true, "By artist")]);
-                    }
-                    let picked = self.group_grid(ui, &own.iter().collect::<Vec<_>>(), false, "");
+                    let picked = self.group_grid(ui, &own, false, "");
                     open = picked.and_then(|i| own[i].tracks.first()).map(|t| View::OwnAlbum(t.key()));
                     ui.add_space(8.0);
                 }
@@ -601,7 +795,11 @@ impl App {
                     ghost_heading(ui);
                     ghost_cards(ui, 2, false);
                 } else if sections.is_empty() && own.is_empty() {
-                    self.empty_state(ui, empty::Ghost::Vinyl, "No albums", &[empty::Go::Search]);
+                    if self.filter.trim().is_empty() {
+                        self.empty_state(ui, empty::Ghost::Vinyl, "No albums", &[empty::Go::Search]);
+                    } else {
+                        self.empty_state(ui, empty::Ghost::Look, "No albums found", &[]);
+                    }
                 }
                 for (i, (title, sub, groups)) in sections.iter().enumerate() {
                     home::section(ui, title, sub, rise(ui, since, i + !own.is_empty() as usize));
@@ -614,22 +812,11 @@ impl App {
                 open
             })
             .inner;
-        self.local_albums = own;
-        self.album_shelves = Some(sections);
-        if by_artist != self.lib.settings.albums_by_artist {
-            self.lib.settings.albums_by_artist = by_artist;
-            self.lib.save();
-            self.sort_own_albums();
-        }
+        self.local_albums = local;
+        self.album_shelves = Some(shelves);
         if let Some(v) = open {
             self.set_view(v);
         }
-    }
-
-    /// Your albums A to Z, or by artist and then A to Z.
-    pub(crate) fn sort_own_albums(&mut self) {
-        let by_artist = self.lib.settings.albums_by_artist;
-        self.local_albums.sort_by_cached_key(|a| (if by_artist { library::artist_key(&a.meta) } else { String::new() }, a.name.to_lowercase()));
     }
 
     pub(crate) fn own_album_page(&mut self, ui: &mut Ui, first: &str) {
@@ -759,11 +946,11 @@ impl App {
 
 /// Each shelf's first song, then each one's second, and so on, without the ones in `have` or twice,
 /// nor long chart compilations, which are videos, not songs.
-fn fresh(shelves: &[&[Track]], mut have: HashSet<String>) -> Vec<Track> {
+fn fresh(shelves: &[&[Track]], have: &mut HashSet<String>, lib: &Library) -> Vec<Track> {
     let longest = shelves.iter().map(|s| s.len()).max().unwrap_or(0);
     (0..longest)
         .flat_map(|i| shelves.iter().filter_map(move |s| s.get(i)))
-        .filter(|t| !t.is_radio() && t.duration.is_none_or(|d| d < 480.0) && have.insert(t.key()))
+        .filter(|t| !t.is_radio() && t.duration.is_none_or(|d| d < 480.0) && have.insert(t.key()) && !lib.dismissed(t) && have.insert(recommend::song(t)))
         .cloned()
         .collect()
 }
@@ -839,13 +1026,69 @@ mod tests {
     }
 
     #[test]
+    fn songs_filter_across_fields_and_sort_by_the_names_on_the_cards() {
+        use library::SongOrder;
+        let track = |title: &str, artist: &str| Track {
+            title: title.into(),
+            artist: artist.into(),
+            source: Source::YouTube(title.into()),
+            duration: None,
+            art: None,
+            album: Some("Ocean".into()),
+        };
+        let songs = [track("Rain", "Blue"), track("Zed - Air (Official Video)", "ZedVEVO"), track("Day", "Amber")];
+        let titles = |q, by| song_results(&songs, q, by).into_iter().map(|t| t.title).collect::<Vec<_>>();
+        assert_eq!(titles("  BLUE  ocean ", SongOrder::Picks), ["Rain"]);
+        assert_eq!(titles("", SongOrder::Title), ["Zed - Air (Official Video)", "Day", "Rain"]);
+        assert_eq!(titles("", SongOrder::Artist), ["Day", "Rain", "Zed - Air (Official Video)"]);
+        assert_eq!(titles("", SongOrder::Picks), ["Rain", "Zed - Air (Official Video)", "Day"]);
+        assert!(titles("missing", SongOrder::Picks).is_empty());
+    }
+
+    #[test]
+    fn albums_filter_each_section_and_keep_the_right_local_album() {
+        let local = [Group::of("Zinc", Some(2018), vec![]), Group::of("Air", None, vec![]), Group::of("Ash", Some(2021), vec![])];
+        let release = |kind: &str, title: &str, artist: &str, year: &str| sources::AlbumPick {
+            kind: kind.into(),
+            title: title.into(),
+            artist: artist.into(),
+            year: year.into(),
+            tracks: vec![],
+            cover: None,
+            id: 0,
+        };
+        let online = [
+            release("Album", "Amber", "Zed", "2016"),
+            release("Album", "Snow", "Birch", "2024"),
+            release("EP", "Tea", "Birch", "2023"),
+            release("Single", "Rose", "Birch", "2024"),
+        ];
+        let shelves = |query, order| album_shelves(&local, &online, query, order);
+        assert_eq!(shelves("", AlbumOrder::Newest).local, [2, 0, 1]);
+        assert_eq!(shelves("ash 2021", AlbumOrder::Name).local, [2]);
+        assert_eq!(shelves("", AlbumOrder::Name).sections[0].2[0].name, "Amber");
+        for by in [AlbumOrder::Newest, AlbumOrder::Artist] {
+            assert_eq!(shelves("", by).sections[0].2[0].name, "Snow");
+        }
+        let found = shelves("2024 birCH", AlbumOrder::Name);
+        assert!(found.local.is_empty());
+        assert_eq!(found.sections.iter().map(|s| s.0).collect::<Vec<_>>(), ["Albums", "Singles"]);
+        assert_eq!(found.sections[0].2.len(), 1);
+        assert!(shelves("missing", AlbumOrder::Name).sections.is_empty());
+    }
+
+    #[test]
     fn new_songs_take_turns_and_skip_what_you_have() {
         let t = |id: &str| Track { title: id.into(), artist: "x".into(), source: Source::YouTube(id.into()), duration: None, art: None, album: None };
         let mix = Track { duration: Some(547.0), ..t("Top 40 this week") };
         let (a, b) = ([t("a1"), t("a2"), t("a3")], [t("b1"), t("a1"), mix, t("b2")]);
-        let have = HashSet::from([t("a2").key()]);
-        let titles: Vec<String> = fresh(&[&a, &b], have).into_iter().map(|t| t.title).collect();
+        let mut have = HashSet::from([t("a2").key()]);
+        let titles: Vec<String> = fresh(&[&a, &b], &mut have, &Library::default()).into_iter().map(|t| t.title).collect();
         assert_eq!(titles, ["a1", "b1", "a3", "b2"]);
+        let mut lib = Library::default();
+        lib.hide(&t("hidden"));
+        let more = [Track { title: "a1 (Official Audio)".into(), ..t("other") }, t("hidden"), t("b3")];
+        assert_eq!(fresh(&[&more], &mut have, &lib), [t("b3")]);
     }
 
     #[test]

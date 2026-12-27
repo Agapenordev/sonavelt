@@ -393,6 +393,14 @@ impl Shortcuts {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum SongOrder {
+    #[default]
+    Picks,
+    Title,
+    Artist,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -445,8 +453,9 @@ pub struct Settings {
     pub pause_history: bool,
     /// Covers your files don't have are looked up on Deezer.
     pub find_covers: bool,
-    /// The Albums page lists your albums by artist instead of by name.
+    pub song_order: SongOrder,
     pub albums_by_artist: bool,
+    pub albums_newest: bool,
     /// The Artists page lists your artists A to Z instead of the ones with the most songs first.
     pub artists_by_name: bool,
     /// Which sides are there; None until asked, and then both are.
@@ -590,7 +599,9 @@ impl Default for Settings {
             dislikes: true,
             pause_history: false,
             find_covers: true,
+            song_order: SongOrder::Picks,
             albums_by_artist: false,
+            albums_newest: false,
             artists_by_name: false,
             sides: None,
             opens_youtube: false,

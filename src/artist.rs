@@ -192,23 +192,28 @@ impl App {
 
     /// Looks up an artist's songs and albums, unless they are known.
     pub(crate) fn find_artist(&mut self, name: &str) {
+        self.find_artist_tracks(name);
+        let key = library::artist_key(name);
+        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(format!("{key}/")) {
+            self.artist_albums.remove(&key);
+            let name = name.to_owned();
+            self.spawn("artist albums", move || Msg::ArtistAlbums(key, sources::artist_albums(&name)));
+        }
+    }
+
+    pub(crate) fn find_artist_tracks(&mut self, name: &str) {
         let key = library::artist_key(name);
         if self.artist_tracks.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(key.clone()) {
             self.artist_tracks.remove(&key);
             let (name, key, tx, ctx) = (name.to_owned(), key.clone(), self.tx.clone(), self.ctx.clone());
             self.spawn("artist", move || {
                 let first = |songs| {
-                    let _ = tx.send(Msg::ArtistTracks(key.clone(), Ok(songs)));
+                    let _ = tx.send(Msg::ArtistTracks(key.clone(), Ok(songs), false));
                     ctx.request_repaint();
                 };
                 let all = sources::artist_songs(&name, first);
-                Msg::ArtistTracks(key, all)
+                Msg::ArtistTracks(key, all, true)
             });
-        }
-        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(format!("{key}/")) {
-            self.artist_albums.remove(&key);
-            let name = name.to_owned();
-            self.spawn("artist albums", move || Msg::ArtistAlbums(key, sources::artist_albums(&name)));
         }
     }
 
