@@ -9,6 +9,11 @@ with `- `.
 - A new equalizer: draw the sound you like on a curve, with the music's own spectrum behind it. You hear every change while you drag, on songs, radio and videos
 - More equalizer presets, and you can save your own
 - Tuned for your headphones: pick yours from about 6,000 models, measured by the AutoEq project
+- On Android, the same equalizer. It remembers the headphones you connect and corrects each pair by itself
+- On Android, download songs, albums and playlists and play them without a connection. They're in Library > Downloads
+- On Android, live streams on the YouTube side, with Back to live after a pause
+- On Android, your artists on Discover can be listed A to Z
+- A video's picture that broke off, after a jump for one, comes back by itself instead of staying still while the sound goes on
 
 ## 0.10.1
 

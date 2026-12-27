@@ -19,6 +19,9 @@ const AHEAD: usize = 3;
 const JUMP: f64 = 10.0;
 /// Decoders started for one video before giving up on its picture.
 const TRIES: u32 = 4;
+/// A picture that was there and broke off is tried again after this long, then twice as long, and so on: the tries are over in a second when the
+/// connection is gone for a moment, while the sound plays on from what it has.
+const AGAIN: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 struct Shared {
@@ -93,6 +96,11 @@ impl Decoder {
     /// When the next frame is due.
     fn next(&self) -> Option<f64> {
         self.shared.frames.lock().unwrap().front().map(|f| f.0)
+    }
+
+    /// The sound isn't where it would be by playing on.
+    fn sought(&self, at: f64) -> bool {
+        !(-0.5..1.0).contains(&(at - f64::from_bits(self.shared.clock.load(Relaxed))))
     }
 
     /// It ended without a single frame.
@@ -249,6 +257,7 @@ pub struct Video {
     /// The same picture at another size, taking over once it has caught up.
     next: Option<Decoder>,
     tries: u32,
+    started: Instant,
     /// The height it can keep up with, once a live one couldn't, and the height that was asked for then
     most: Option<(u32, u32)>,
     pub tex: Option<TextureHandle>,
@@ -257,7 +266,7 @@ pub struct Video {
 impl Video {
     pub fn new(id: &str, height: u32, at: f64) -> Self {
         let looks = Sources::default();
-        Self { id: id.to_owned(), now: Decoder::start(id, &looks, height, at), looks, next: None, tries: 1, most: None, tex: None }
+        Self { id: id.to_owned(), now: Decoder::start(id, &looks, height, at), looks, next: None, tries: 1, started: Instant::now(), most: None, tex: None }
     }
 
     /// The languages it has subtitles in, once that's known.
@@ -304,6 +313,15 @@ impl Video {
         }
     }
 
+    /// It broke off and is worth another decoder.
+    fn again(&self, at: f64, length: f64) -> bool {
+        let wait = AGAIN * (1 << self.tries.saturating_sub(TRIES).min(5));
+        // each try may ask YouTube again, and it refuses for longer when it's asked more
+        let quick = self.tries < TRIES && (self.tex.is_none() || self.tries < 2 || !sources::refused_lately());
+        let more = quick || self.tex.is_some() && at + 5.0 < length && self.started.elapsed() > wait;
+        more && (self.now.shared.broken.load(Relaxed) || self.now.cut_short(at, length))
+    }
+
     /// Bring the picture to where the sound is, in a video of this `length`.
     pub fn show(&mut self, ctx: &Context, at: f64, length: f64, height: u32) {
         // starting over at the same size would never catch up with a live stream
@@ -312,14 +330,18 @@ impl Video {
             self.most = lower.map(|q| (q, height));
         }
         let height = self.most.filter(|m| m.1 == height).map_or(height, |m| m.0);
+        // another place is another chance, also for a picture that was given up
+        if self.now.sought(at) {
+            self.tries = 1;
+        }
         if self.now.jumped(at) {
             self.now = Decoder::start(&self.id, &self.looks, height, at);
-            self.next = None;
-            self.tries = 1;
-        } else if (self.now.shared.broken.load(Relaxed) || self.now.cut_short(at, length)) && self.tries < TRIES {
+            (self.next, self.tries, self.started) = (None, 1, Instant::now());
+        } else if self.again(at, length) {
             // one that went well for a while doesn't count against the next
             let far = f64::from_bits(self.now.shared.decoded.load(Relaxed)) > self.now.from + 5.0;
             self.tries = if far { 2 } else { self.tries + 1 };
+            self.started = Instant::now();
             if self.now.refused() {
                 self.looks.slow = Some(Default::default());
             }
@@ -396,6 +418,26 @@ mod tests {
         assert!(d.cut_short(21.5, 600.0));
         assert!(!d.cut_short(23.0, 23.0), "the end of the video");
         assert!(!d.cut_short(30.0, 0.0), "no telling");
+    }
+
+    #[test]
+    fn a_picture_that_was_given_up_gets_another_chance() {
+        let now = decoder(10.0, &[10.0, 10.1]);
+        now.shared.ended.store(true, Relaxed);
+        now.shared.broken.store(true, Relaxed);
+        let tex = Context::default().load_texture("video", ColorImage::filled([1, 1], Color32::RED), TextureOptions::LINEAR);
+        let mut v = Video { id: String::new(), looks: Sources::default(), now, next: None, tries: TRIES, started: Instant::now(), most: None, tex: Some(tex) };
+        assert!(!v.again(12.0, 600.0), "not one right after another");
+        v.started -= AGAIN + Duration::from_secs(1);
+        assert!(v.again(12.0, 600.0), "the sound plays on without it");
+        assert!(!v.again(598.0, 600.0), "not for the last moments");
+        v.tries += 1;
+        assert!(!v.again(12.0, 600.0), "each time less often");
+        v.tries = TRIES;
+        v.tex = None;
+        assert!(!v.again(12.0, 600.0), "one that never came leaves the still");
+        v.now.frame(12.0);
+        assert!(!v.now.sought(12.3) && v.now.sought(300.0) && v.now.sought(3.0));
     }
 
     // ffmpeg: cargo test -- --ignored dropped_picture
