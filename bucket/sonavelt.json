@@ -1,5 +1,5 @@
 {
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "YouTube and music in one app: videos, songs, internet radio and your own files, in sync without an account",
   "homepage": "https://sonavelt.org/",
   "license": "MIT",
@@ -10,8 +10,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Agapenordev/sonavelt/releases/download/v0.10.0/sonavelt-x86_64-windows.exe#/sonavelt.exe",
-      "hash": "e40d6779d1d8709d87f4b60e54ff2ab610b666d647219417c9de2e0784374de8"
+      "url": "https://github.com/Agapenordev/sonavelt/releases/download/v0.10.1/sonavelt-x86_64-windows.exe#/sonavelt.exe",
+      "hash": "8b6fe6dc23e9aed92426113d2f2514e9ee6a17b7397271b6e251f7398f8b03c5"
     }
   },
   "bin": "sonavelt.exe",
