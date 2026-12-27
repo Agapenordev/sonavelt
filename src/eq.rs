@@ -1,7 +1,8 @@
-//! The equalizer: ten bands and a correction for your headphones (measured by others, collected by AutoEq), run on the
-//! samples as they're played, so a change is heard at once. And its window.
+//! The equalizer: ten bands, or points put anywhere, and a correction for your headphones (measured by others, collected
+//! by AutoEq), run on the samples as they're played, so a change is heard at once. And its window.
 
 use super::*;
+use ear::Ear;
 use library::Settings;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -45,7 +46,12 @@ pub enum Shape {
     Peak,
     Low,
     High,
+    LowCut,
+    HighCut,
 }
+
+pub const SHAPES: [(Shape, &str); 5] =
+    [(Shape::Low, "Low shelf"), (Shape::Peak, "Bell"), (Shape::High, "High shelf"), (Shape::LowCut, "Low cut"), (Shape::HighCut, "High cut")];
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Filter {
@@ -63,11 +69,26 @@ pub struct Headphones {
     filters: Vec<Filter>,
 }
 
+/// The equalizer of an output that isn't used now.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Setup {
+    pub on: bool,
+    pub gains: Gains,
+    pub free: bool,
+    pub points: Vec<Filter>,
+    pub headphones: Option<Headphones>,
+}
+
 impl Filter {
+    /// Cuts take everything beyond them away, so they have no gain of their own.
+    fn cuts(&self) -> bool {
+        matches!(self.shape, Shape::LowCut | Shape::HighCut)
+    }
+
     /// b0, b1, b2, a1, a2, from Robert Bristow-Johnson's Audio EQ Cookbook.
     fn coefficients(&self, rate: f64) -> [f64; 5] {
         let hz = self.hz as f64;
-        if hz >= rate * 0.49 || self.db == 0.0 {
+        if hz >= rate * 0.49 || self.db == 0.0 && !self.cuts() {
             return [1.0, 0.0, 0.0, 0.0, 0.0];
         }
         let a = 10f64.powf(self.db as f64 / 40.0);
@@ -85,6 +106,8 @@ impl Filter {
                     [up + down * cos + slope, -2.0 * s * (a - 1.0 + up * cos * s), up + down * cos - slope],
                 )
             }
+            Shape::LowCut => ([(1.0 + cos) / 2.0, -1.0 - cos, (1.0 + cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha]),
+            Shape::HighCut => ([(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha]),
         };
         [b[0] / a[0], b[1] / a[0], b[2] / a[0], a[1] / a[0], a[2] / a[0]]
     }
@@ -97,7 +120,7 @@ impl Filter {
             let (re, im) = (c0 + c1 * w.cos() + c2 * (2.0 * w).cos(), c1 * w.sin() + c2 * (2.0 * w).sin());
             re * re + im * im
         };
-        (10.0 * (power(b0, b1, b2) / power(1.0, a1, a2)).log10()) as f32
+        (10.0 * (power(b0, b1, b2) / power(1.0, a1, a2)).max(1e-9).log10()) as f32
     }
 }
 
@@ -110,7 +133,7 @@ fn total(filters: &[Filter], hz: f32) -> f32 {
 
 /// Filters whose sum goes through every band's gain. Neighbours reach into each other, so left alone, bands raised
 /// together would come out higher than they're set.
-fn through(gains: &Gains) -> [Filter; 10] {
+pub fn through(gains: &Gains) -> [Filter; 10] {
     let mut filters = std::array::from_fn(|i| Filter { shape: Shape::Peak, hz: BANDS[i], db: gains[i], q: 1.2 });
     for _ in 0..12 {
         let off: Gains = std::array::from_fn(|i| gains[i] - total(&filters, BANDS[i]));
@@ -128,7 +151,26 @@ fn sweep(n: usize) -> impl Iterator<Item = f32> {
 const LOW: f32 = 20.0;
 const HIGH: f32 = 20000.0;
 
-const MAX: usize = 26;
+/// The ten bands that come closest to these filters.
+pub fn to_bands(filters: &[Filter]) -> Gains {
+    BANDS.map(|hz| (total(filters, hz) * 2.0).round().clamp(-MOST * 2.0, MOST * 2.0) / 2.0)
+}
+
+/// How much louder music sounds with these, in dB. Most of it is below 1 kHz, and the ear hears little of the deepest.
+fn louder(filters: &[Filter]) -> f32 {
+    let (mut with, mut without) = (0.0f32, 0.0f32);
+    for hz in sweep(96) {
+        let much = 10f32.powf(if hz < 80.0 { 1.2 * (hz / 80.0).log2() } else { -0.25 * (hz / 1000.0).log2().max(0.0) });
+        without += much;
+        with += much * 10f32.powf(total(filters, hz) / 10.0);
+    }
+    10.0 * (with / without).log10()
+}
+
+/// The most points of your own, and filters of a correction.
+pub const POINTS: usize = 20;
+const CORRECTIONS: usize = 16;
+const MAX: usize = POINTS + CORRECTIONS;
 const CHANNELS: usize = 8;
 
 /// Everything done to the sound, as the audio callback takes it over.
@@ -136,7 +178,7 @@ const CHANNELS: usize = 8;
 struct Chain {
     filters: [Filter; MAX],
     n: usize,
-    /// Turned down by as much as the loudest part is turned up, so nothing clips.
+    /// What keeps the music as loud as it was: a curve is chosen for how it sounds, not for being louder or quieter.
     volume: f32,
 }
 
@@ -148,18 +190,81 @@ fn filters(s: &Settings) -> Vec<Filter> {
     if !s.eq_on() {
         return vec![];
     }
-    let bands = through(&s.gains()).into_iter().filter(|f| f.db != 0.0);
-    bands.chain(s.headphones.iter().flat_map(|h| h.filters.iter().copied())).take(MAX).collect()
+    own(s).into_iter().chain(s.headphones.iter().flat_map(|h| h.filters.iter().copied().take(CORRECTIONS))).collect()
 }
 
-/// Everything that plays sounds like this from now on. `bare`: as it was, but no louder, to compare the two fairly.
+/// Your own curve.
+fn own(s: &Settings) -> Vec<Filter> {
+    if s.eq_free { s.eq_points.iter().copied().take(POINTS).collect() } else { through(&s.gains()).into_iter().filter(|f| f.db != 0.0).collect() }
+}
+
+/// Everything that plays sounds like this from now on. `bare`: as it was, to compare the two.
 pub fn apply(s: &Settings, bare: bool) {
-    let list = filters(s);
-    let loudest = sweep(160).map(|hz| total(&list, hz)).fold(0.0, f32::max);
-    let mut chain = Chain { filters: [NONE; MAX], n: if bare { 0 } else { list.len() }, volume: 10f32.powf(-loudest / 20.0) };
-    chain.filters[..list.len()].copy_from_slice(&list);
+    play(&if bare { vec![] } else { filters(s) });
+}
+
+fn play(list: &[Filter]) {
+    let mut chain = Chain { filters: [NONE; MAX], n: list.len(), volume: 10f32.powf(-louder(list) / 20.0) };
+    chain.filters[..list.len()].copy_from_slice(list);
     *WANTED.lock().unwrap() = chain;
     CHANGES.fetch_add(1, Relaxed);
+}
+
+/// Turns the loudest peaks down for a moment where the curve takes them past what can be played. The sound waits two
+/// milliseconds in it, so it's already turned down when a peak comes out.
+struct Limiter {
+    waiting: [[f32; CHANNELS]; AHEAD],
+    /// How far each waiting frame has to be turned down, kept as low until it has left
+    needs: [f32; AHEAD],
+    sum: f64,
+    need: f32,
+    hold: usize,
+    at: usize,
+    len: usize,
+    release: f32,
+}
+const AHEAD: usize = 400;
+
+impl Limiter {
+    fn new(rate: u32) -> Self {
+        let len = (rate as usize / 500).min(AHEAD);
+        let release = 1.0 - (-1.0 / (0.12 * rate as f32)).exp();
+        Self { waiting: [[0.0; CHANNELS]; AHEAD], needs: [1.0; AHEAD], sum: len as f64, need: 1.0, hold: 0, at: 0, len, release }
+    }
+
+    /// The frame that went in two milliseconds ago comes out in place of this one, no louder than `most`.
+    fn frame(&mut self, frame: &mut [f32], most: f32) {
+        if self.len == 0 {
+            return;
+        }
+        let peak = frame.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let need = if peak > most { most / peak } else { 1.0 };
+        if need <= self.need {
+            (self.need, self.hold) = (need, self.len);
+        } else if self.hold > 0 {
+            self.hold -= 1;
+        } else {
+            self.need = (self.need + (1.0 - self.need) * self.release).min(need);
+            if self.need > 0.9999 {
+                self.need = 1.0;
+            }
+        }
+        self.sum += (self.need - self.needs[self.at]) as f64;
+        self.needs[self.at] = self.need;
+        for (v, w) in frame.iter_mut().zip(&mut self.waiting[self.at]) {
+            std::mem::swap(v, w);
+        }
+        self.at = (self.at + 1) % self.len;
+        if self.at == 0 {
+            // what adding and taking away leaves behind
+            self.sum = self.needs[..self.len].iter().map(|n| *n as f64).sum();
+        }
+        let gain = (self.sum / self.len as f64) as f32;
+        if gain < 1.0 {
+            // rounding may leave a peak a hair too high
+            frame.iter_mut().for_each(|v| *v = (*v * gain).clamp(-most, most));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -192,12 +297,13 @@ pub struct Voice {
     before: Run,
     fade: u32,
     rate: u32,
+    limiter: Limiter,
 }
 
 impl Voice {
     pub fn new(rate: u32) -> Self {
         let run = Run { n: 0, by: [[0.0; 5]; MAX], kept: [[[0.0; 2]; CHANNELS]; MAX], volume: 1.0 };
-        Self { seen: 0, now: run, before: run, fade: 0, rate }
+        Self { seen: 0, now: run, before: run, fade: 0, rate, limiter: Limiter::new(rate) }
     }
 
     fn over(&self) -> u32 {
@@ -234,10 +340,7 @@ impl Voice {
         self.fade = self.over();
     }
 
-    pub fn sample(&mut self, c: usize, v: f32) -> f32 {
-        if c >= CHANNELS {
-            return v;
-        }
+    fn sample(&mut self, c: usize, v: f32) -> f32 {
         let new = self.now.sample(c, v);
         if self.fade == 0 {
             return new;
@@ -246,9 +349,18 @@ impl Voice {
         new + (old - new) * self.fade as f32 / self.over() as f32
     }
 
-    /// After each frame.
-    pub fn step(&mut self) {
-        self.fade = self.fade.saturating_sub(1);
+    /// One sample of every channel. `most` is as loud as it can get before the volume.
+    pub fn frame(&mut self, frame: &mut [f32], most: f32) {
+        let n = frame.len().min(CHANNELS);
+        let frame = &mut frame[..n];
+        let untouched = self.fade == 0 && self.now.n == 0;
+        if !untouched {
+            for (c, v) in frame.iter_mut().enumerate() {
+                *v = self.sample(c, *v);
+            }
+            self.fade = self.fade.saturating_sub(1);
+        }
+        self.limiter.frame(frame, if untouched { f32::INFINITY } else { most });
     }
 }
 
@@ -287,11 +399,15 @@ fn parametric(text: &str) -> Vec<Filter> {
             "PK" => Shape::Peak,
             "LSC" | "LS" => Shape::Low,
             "HSC" | "HS" => Shape::High,
+            "HP" | "HPQ" => Shape::LowCut,
+            "LP" | "LPQ" => Shape::HighCut,
             _ => return None,
         };
-        Some(Filter { shape, hz: after("Fc")?.clamp(10.0, 24000.0), db: after("Gain")?.clamp(-24.0, 24.0), q: after("Q")?.clamp(0.1, 20.0) })
+        let cut = matches!(shape, Shape::LowCut | Shape::HighCut);
+        let db = if cut { 0.0 } else { after("Gain")?.clamp(-24.0, 24.0) };
+        Some(Filter { shape, hz: after("Fc")?.clamp(10.0, 24000.0), db, q: after("Q").unwrap_or(0.71).clamp(0.1, 20.0) })
     };
-    text.lines().filter_map(line).take(MAX - BANDS.len()).collect()
+    text.lines().filter_map(line).collect()
 }
 
 fn fetch(url: &str) -> Result<String, String> {
@@ -345,6 +461,19 @@ fn find<'a>(all: &'a [Model], q: &str) -> Vec<&'a Model> {
     hits.into_iter().map(|h| h.2).collect()
 }
 
+/// What a pair may be by the name it connects with: "WH-1000XM4", or "Sam's AirPods Pro" without whose they are.
+fn guess<'a>(all: &'a [Model], output: &str) -> Vec<&'a Model> {
+    // names that say nothing about the pair
+    if ["Speakers", "Headphones", "Headset", "Line Out", "Built-in Audio Analog Stereo"].contains(&output) {
+        return vec![];
+    }
+    // Windows has the kind around it: "Headphones (WH-1000XM4)"
+    let name = output.split_once('(').map_or(output, |(_, n)| n.trim_end_matches(')'));
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let tries = (0..words.len()).map(|i| words[i..].join(" ")).filter(|w| w.len() >= 4);
+    tries.map(|w| find(all, &w)).find(|hits| !hits.is_empty()).unwrap_or_default().into_iter().take(3).collect()
+}
+
 /// What the equalizer's window remembers while it's open.
 #[derive(Default)]
 pub struct Desk {
@@ -358,11 +487,16 @@ pub struct Desk {
     bare: bool,
     /// Not saved yet
     changed: bool,
+    /// The point last touched
+    held: Option<usize>,
+    /// Being tuned by ear
+    ear: Option<Ear>,
 }
 
 pub enum News {
     Models(Result<Vec<Model>, String>),
     Profile(Result<Headphones, String>),
+    File(Option<Result<Vec<Filter>, String>>),
 }
 
 /// How loud each of `n` frequencies is in what was just played, 0 to 1.
@@ -409,6 +543,27 @@ impl App {
                 apply(s, false);
                 self.lib.save();
             }
+            News::File(None) => {}
+            News::File(Some(Err(e))) => self.toast(e),
+            News::File(Some(Ok(points))) => {
+                self.desk.held = None;
+                self.lib.settings.set_points(points);
+                apply(&self.lib.settings, false);
+                self.lib.save();
+            }
+        }
+    }
+
+    /// Follows what the sound comes out of, once there's an equalizer to keep for it.
+    pub(crate) fn eq_tick(&mut self, ctx: &egui::Context) {
+        if self.lib.settings.eq_on() || self.desk.open {
+            output::watch(ctx);
+        }
+        if let Some(name) = output::changed() {
+            (self.desk.ear, self.desk.held) = (None, None);
+            self.lib.settings.eq_goes_to(&name);
+            apply(&self.lib.settings, false);
+            self.lib.save();
         }
     }
 
@@ -441,6 +596,10 @@ impl App {
         let width = (ctx.content_rect().width() - 96.0).min(680.0);
         let out = lists::window(ctx, "equalizer", width, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            if self.desk.ear.is_some() {
+                close = self.eq_ear(ui);
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Equalizer").font(FontId::new(20.0, semibold())).color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -455,16 +614,35 @@ impl App {
                         let hold = icon_btn(ui, icon::EAR, self.desk.bare.then_some(TEXT), 32.0).on_hover_text("Hold to hear it without");
                         self.desk.bare = hold.is_pointer_button_down_on();
                     }
+                    let mut free = self.lib.settings.eq_free;
+                    segmented(ui, &mut free, &[(false, "Bands"), (true, "Points")]);
+                    if free != self.lib.settings.eq_free {
+                        // the same curve, the other way
+                        let mut own = own(&self.lib.settings);
+                        // bands that only hold their neighbours in place
+                        own.retain(|f| f.db.abs() >= 0.4 || f.cuts());
+                        self.desk.held = None;
+                        if free { self.lib.settings.set_points(own) } else { self.lib.settings.set_gains(to_bands(&own)) }
+                    }
+                    if let Some(output) = &self.lib.settings.eq_output {
+                        ui.add_space(4.0);
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(output).size(13.0).color(MUTED)).truncate());
+                        });
+                    }
                 });
             });
             ui.add_space(16.0);
             self.eq_graph(ui);
+            if self.lib.settings.eq_free {
+                self.eq_point(ui);
+            }
             ui.add_space(16.0);
             self.eq_presets(ui);
             ui.add_space(24.0);
             self.eq_headphones(ui);
         });
-        if self.lib.settings != before || self.desk.bare != bare {
+        if self.desk.ear.is_none() && (self.lib.settings != before || self.desk.bare != bare) {
             apply(&self.lib.settings, self.desk.bare);
         }
         if self.lib.settings != before {
@@ -472,8 +650,8 @@ impl App {
         }
         if out || close {
             self.desk.open = false;
-            if self.desk.bare {
-                self.desk.bare = false;
+            if self.desk.bare || self.desk.ear.is_some() {
+                (self.desk.bare, self.desk.ear) = (false, None);
                 apply(&self.lib.settings, false);
             }
         }
@@ -512,7 +690,12 @@ impl App {
         let mut gains = s.gains();
         let mut nears = [0.0; 10];
         let id = ui.id().with("eq-band");
+        let free = s.eq_free;
         for (i, hz) in BANDS.into_iter().enumerate() {
+            if free {
+                p.text(pos2(x(hz), r.bottom() - 16.0), egui::Align2::CENTER_CENTER, short_hz(hz), small.clone(), MUTED);
+                continue;
+            }
             let at = x(hz);
             let half = (x(BANDS[1]) - x(BANDS[0])) / 2.0;
             let lane = Rect::from_x_y_ranges(at - half..=at + half, plot.y_range()).intersect(plot);
@@ -540,7 +723,63 @@ impl App {
             }
         }
 
-        let bands = through(&gains);
+        let mut near_points = vec![];
+        if free {
+            let hz_at = |px: f32| {
+                let hz = LOW * (HIGH / LOW).powf(((px - plot.left()) / plot.width()).clamp(0.0, 1.0));
+                let step = 10f32.powf(hz.log10().floor() - 1.0);
+                (hz / step).round() * step
+            };
+            let db_at = |py: f32| (((plot.center().y - py) / plot.height() * 2.0 * (MOST + 2.0)).clamp(-MOST, MOST) * 2.0).round() / 2.0;
+            let mut points = s.eq_points.clone();
+            let back = ui.interact(plot, id.with("plot"), Sense::click_and_drag());
+            let at = back.interact_pointer_pos();
+            if let Some(at) = at.filter(|_| (back.clicked() || back.drag_started()) && points.len() < POINTS) {
+                self.desk.held = Some(points.len());
+                points.push(Filter { shape: Shape::Peak, hz: hz_at(at.x), db: db_at(at.y), q: 1.0 });
+            }
+            let mut drop = None;
+            for (i, f) in points.iter_mut().enumerate() {
+                let spot = Rect::from_center_size(pos2(x(f.hz), y(f.db)), Vec2::splat(28.0));
+                let resp = ui.interact(spot, id.with(("point", i)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
+                // one just put there goes on with the drag that made it
+                let moved = resp.dragged() || back.dragged() && self.desk.held == Some(i);
+                if let Some(to) = resp.interact_pointer_pos().or(at).filter(|_| moved) {
+                    f.hz = hz_at(to.x);
+                    if !f.cuts() {
+                        f.db = db_at(to.y);
+                    }
+                }
+                if resp.clicked() || resp.drag_started() {
+                    self.desk.held = Some(i);
+                }
+                if resp.double_clicked() {
+                    drop = Some(i);
+                }
+                if resp.hovered() {
+                    let turned = ui.input(|i| i.smooth_scroll_delta.y);
+                    f.q = (f.q * (turned * 0.0025).exp()).clamp(0.1, 10.0);
+                }
+                let near = ui.ctx().animate_bool_with_time(resp.id.with("near"), resp.hovered() || moved || self.desk.held == Some(i), 0.15);
+                near_points.push((*f, near));
+                let said = format!("{} Hz", short_hz(f.hz));
+                resp.widget_info(|| egui::WidgetInfo::slider(true, f.db as f64, &said));
+            }
+            let typing = ui.memory(|m| m.focused().is_some());
+            if !typing && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                drop = drop.or(self.desk.held);
+            }
+            if let Some(i) = drop.filter(|i| *i < points.len()) {
+                points.remove(i);
+                near_points.remove(i);
+                self.desk.held = None;
+            }
+            if points != s.eq_points {
+                s.set_points(points);
+            }
+        }
+
+        let bands = own(s);
         let extra: &[Filter] = s.headphones.as_ref().map_or(&[], |h| &h.filters);
         let line = |filters: &[&[Filter]]| -> Vec<egui::Pos2> {
             sweep(160).map(|hz| pos2(x(hz), y(filters.iter().map(|f| total(f, hz)).sum::<f32>().clamp(-MOST - 2.0, MOST + 2.0)))).collect()
@@ -562,7 +801,15 @@ impl App {
             p.add(egui::Shape::dashed_line(&line(&[extra]), Stroke::new(1.5, lerp(white(60), TEXT2, on)), 4.0, 4.0));
         }
         p.add(egui::Shape::line(curve, Stroke::new(2.5, color)));
-        for (i, hz) in BANDS.into_iter().enumerate() {
+        for (f, near) in near_points {
+            let at = pos2(x(f.hz), y(f.db));
+            if near > 0.0 {
+                p.vline(at.x, plot.y_range(), Stroke::new(1.0, white((22.0 * near) as u8)));
+            }
+            p.circle_filled(at, 7.0 + 2.0 * near, MENU);
+            p.circle_filled(at, 6.0 + 2.0 * near, lerp(TEXT2, TEXT, on));
+        }
+        for (i, hz) in BANDS.into_iter().enumerate().filter(|_| !free) {
             let near = nears[i];
             let at = pos2(x(hz), y(gains[i]));
             p.circle_filled(at, 5.0 + 2.0 * near, MENU);
@@ -575,34 +822,106 @@ impl App {
         }
     }
 
+    /// The point last touched: its shape and its numbers.
+    fn eq_point(&mut self, ui: &mut Ui) {
+        let mut points = self.lib.settings.eq_points.clone();
+        let Some(f) = self.desk.held.and_then(|i| points.get_mut(i)) else { return };
+        ui.add_space(12.0);
+        let mut drop = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (shape, name) in SHAPES {
+                let (r, resp) = ui.allocate_exact_size(vec2(44.0, 36.0), Sense::click());
+                let near = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+                let on = f.shape == shape;
+                let p = ui.painter();
+                p.rect_filled(r, 8, if on { TEXT } else { white((12.0 + 14.0 * near) as u8) });
+                let look = Filter { shape, hz: 640.0, db: 9.0, q: if shape == Shape::Peak { 1.4 } else { 0.71 } };
+                let low = if look.cuts() { -3.0 } else { 4.5 };
+                let line = sweep(40).enumerate().map(|(i, hz)| {
+                    let up = (look.at(hz) - low).clamp(-7.0, 7.0);
+                    pos2(r.left() + 8.0 + 28.0 * i as f32 / 39.0, r.center().y - up)
+                });
+                p.add(egui::Shape::line(line.collect(), Stroke::new(1.5, if on { INK } else { TEXT2 })));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name));
+                if resp.on_hover_text(name).clicked() {
+                    f.shape = shape;
+                    f.q = if shape == Shape::Peak { 1.0 } else { 0.71 };
+                }
+            }
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size = vec2(88.0, 36.0);
+            ui.spacing_mut().button_padding.y = 4.0;
+            let number = |ui: &mut Ui, v: egui::DragValue| ui.add(v);
+            let speed = f.hz * 0.006;
+            number(ui, egui::DragValue::new(&mut f.hz).range(LOW..=HIGH).speed(speed).max_decimals(0).suffix(" Hz"));
+            if !f.cuts() {
+                number(ui, egui::DragValue::new(&mut f.db).range(-MOST..=MOST).speed(0.05).fixed_decimals(1).suffix(" dB"));
+            }
+            number(ui, egui::DragValue::new(&mut f.q).range(0.1..=10.0).speed(0.01).fixed_decimals(2).prefix("Q "))
+                .on_hover_text("How narrow it is. Or scroll over the point");
+            drop = icon_btn(ui, icon::TRASH, None, 36.0).on_hover_text("Remove this point").clicked();
+        });
+        if drop {
+            points.remove(self.desk.held.take().unwrap());
+        }
+        if points != self.lib.settings.eq_points {
+            self.lib.settings.set_points(points);
+        }
+    }
+
     fn eq_presets(&mut self, ui: &mut Ui) {
         let s = &mut self.lib.settings;
-        let (on, gains) = (s.eq_on(), s.gains());
+        let (on, free, gains) = (s.eq_on(), s.eq_free, s.gains());
         let mut drop = None;
-        let mut known = false;
+        let mut known = free && s.eq_points.is_empty();
+        let (mut import, mut tune) = (false, false);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             let mut pick = None;
             for (name, g) in PRESETS {
-                known |= g == gains;
-                if chip(ui, name, on && g == gains) {
+                let is = !free && g == gains;
+                known |= is;
+                if chip(ui, name, on && is) {
                     pick = Some(g);
                 }
             }
             for (name, g) in &s.eq_saved {
-                known |= *g == gains;
-                if chip(ui, name, on && *g == gains) {
+                let is = !free && *g == gains;
+                known |= is;
+                if chip(ui, name, on && is) {
                     pick = Some(*g);
                 }
-                if *g == gains && icon_btn(ui, icon::TRASH, None, 34.0).on_hover_text(format!("Delete {name}")).clicked() {
+                if is && icon_btn(ui, icon::TRASH, None, 34.0).on_hover_text(format!("Delete {name}")).clicked() {
+                    drop = Some(name.clone());
+                }
+            }
+            let mut points = None;
+            for (name, of) in &s.eq_saved_points {
+                let is = free && *of == s.eq_points;
+                known |= is;
+                if chip(ui, name, on && is) {
+                    points = Some(of.clone());
+                }
+                if is && icon_btn(ui, icon::TRASH, None, 34.0).on_hover_text(format!("Delete {name}")).clicked() {
                     drop = Some(name.clone());
                 }
             }
             if let Some(g) = pick {
+                self.desk.held = None;
                 s.set_gains(g);
             }
+            if let Some(p) = points {
+                self.desk.held = None;
+                s.set_points(p);
+            }
             if let Some(name) = drop {
-                s.eq_saved.remove(&name);
+                if free {
+                    s.eq_saved_points.remove(&name).is_some()
+                } else {
+                    s.eq_saved.remove(&name).is_some()
+                };
             }
             if known {
                 self.desk.naming = None;
@@ -615,13 +934,133 @@ impl App {
                     field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) || icon_btn(ui, icon::CHECK, None, 34.0).on_hover_text("Save").clicked();
                 let name = name.trim().to_owned();
                 if done && !name.is_empty() {
-                    s.eq_saved.insert(name, gains);
+                    if free {
+                        s.eq_saved_points.insert(name, s.eq_points.clone());
+                    } else {
+                        s.eq_saved.insert(name, gains);
+                    }
                     self.desk.naming = None;
                 }
             } else if icon_btn(ui, icon::PLUS, None, 34.0).on_hover_text("Save as a preset").clicked() {
                 self.desk.naming = Some(String::new());
             }
+            tune = chip(ui, &format!("{}  Tune by ear", icon::EAR), false);
+            import = icon_btn(ui, icon::FOLDER_OPEN, None, 34.0).on_hover_text("Open an Equalizer APO or AutoEq file").clicked();
         });
+        if tune {
+            if self.playing() {
+                let turned = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_micros() / 7);
+                self.desk.ear = Some(Ear::new(turned));
+                self.eq_hear();
+            } else {
+                self.toast("Play a song first");
+            }
+        }
+        if import {
+            self.spawn("eq-file", || {
+                let read = |p: std::path::PathBuf| -> Result<Vec<Filter>, String> {
+                    let mut points = parametric(&std::fs::read_to_string(p).map_err(|e| e.to_string())?);
+                    points.truncate(POINTS);
+                    if points.is_empty() { Err("No equalizer in this file".into()) } else { Ok(points) }
+                };
+                Msg::Eq(News::File(picker::file("Choose an equalizer file", "Equalizer", &["txt"]).map(read)))
+            });
+        }
+    }
+
+    /// The one of the two that's asked about, with the correction for the headphones as always.
+    fn eq_hear(&self) {
+        let Some(ear) = &self.desk.ear else { return };
+        let fix = self.lib.settings.headphones.iter().flat_map(|h| h.filters.iter().copied().take(CORRECTIONS));
+        play(&through(&ear.heard()).into_iter().chain(fix).collect::<Vec<_>>());
+    }
+
+    /// The questions of tuning by ear; true to close the window.
+    fn eq_ear(&mut self, ui: &mut Ui) -> bool {
+        let accent = self.aura.accent;
+        let Some(ear) = &mut self.desk.ear else { return false };
+        let (mut close, mut back) = (false, false);
+        let mut chosen = None;
+        let mut turn = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Which one sounds better?").font(FontId::new(20.0, semibold())).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                close = icon_btn(ui, icon::X, None, 32.0).on_hover_text("Close").clicked();
+                back = ui.button("Cancel").clicked();
+            });
+        });
+        ui.add_space(16.0);
+        let gap = 12.0;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 180.0), Sense::hover());
+        for (i, label) in ["A", "B"].into_iter().enumerate() {
+            let second = i == 1;
+            let w = (r.width() - gap) / 2.0;
+            let card = Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, r.height()));
+            let resp = ui.interact(card, ui.id().with(("ear", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let near = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+            let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), ear.second == second, 0.18);
+            let p = ui.painter();
+            p.rect_filled(card, 12, white((8.0 + 8.0 * near + 12.0 * on) as u8));
+            if on > 0.0 {
+                p.rect_stroke(card, 12, Stroke::new(2.0, accent.gamma_multiply(on)), egui::StrokeKind::Inside);
+            }
+            let middle = card.center() - vec2(0.0, 14.0);
+            p.text(middle, egui::Align2::CENTER_CENTER, label, FontId::new(48.0, semibold()), lerp(TEXT2, TEXT, on));
+            // what's heard now moves with the music
+            for (n, bar) in self.desk.bars.iter().step_by(6).enumerate() {
+                let x = card.center().x + (n as f32 - 5.5) * 8.0;
+                let tall = 2.0 + 24.0 * bar * on;
+                p.rect_filled(
+                    Rect::from_min_max(pos2(x - 1.5, card.bottom() - 24.0 - tall), pos2(x + 1.5, card.bottom() - 24.0)),
+                    1,
+                    lerp(white(40), accent, on),
+                );
+            }
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, ear.second == second, label));
+            if resp.clicked() {
+                turn = Some(second);
+            }
+        }
+        if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+            turn = Some(false);
+        } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+            turn = Some(true);
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if pill(ui, if ear.second { "B is better" } else { "A is better" }, TEXT, INK).clicked() {
+                chosen = Some(Some(ear.second));
+            }
+            if ui.button("No difference").clicked() {
+                chosen = Some(None);
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(ear::MANY as f32 * 14.0, 32.0), Sense::hover());
+                for n in 0..ear::MANY {
+                    let at = pos2(r.left() + 7.0 + n as f32 * 14.0, r.center().y);
+                    ui.painter().circle_filled(at, 3.0, if n <= ear.round { TEXT } else { white(50) });
+                }
+            });
+        });
+        if let Some(second) = turn.filter(|s| *s != ear.second) {
+            ear.second = second;
+            self.eq_hear();
+        }
+        if let Some(better) = chosen {
+            if let Some(gains) = self.desk.ear.as_mut().and_then(|e| e.choose(better)) {
+                self.desk.ear = None;
+                self.lib.settings.set_gains(gains);
+            } else {
+                self.eq_hear();
+            }
+        }
+        if back {
+            self.desk.ear = None;
+            apply(&self.lib.settings, false);
+        }
+        close
     }
 
     fn eq_headphones(&mut self, ui: &mut Ui) {
@@ -642,7 +1081,11 @@ impl App {
         }
         ui.add(input(&mut self.desk.query, &format!("{}  Find yours by its model", icon::HEADPHONES), ui.available_width(), 14.0));
         let q = self.desk.query.trim().to_owned();
-        if q.is_empty() {
+        let guessed = match (&self.desk.models, &self.lib.settings.eq_output) {
+            (Some(Ok(all)), Some(output)) if q.is_empty() => guess(all, output),
+            _ => vec![],
+        };
+        if q.is_empty() && guessed.is_empty() {
             return;
         }
         ui.add_space(8.0);
@@ -655,7 +1098,7 @@ impl App {
                 ui.label(RichText::new(e).size(13.0).color(MUTED));
             }
             Some(Ok(all)) => {
-                let hits = find(all, &q);
+                let hits = if q.is_empty() { guessed } else { find(all, &q) };
                 if hits.is_empty() {
                     ui.label(RichText::new("AutoEq doesn't have these").size(13.0).color(MUTED));
                 }
@@ -719,8 +1162,9 @@ mod tests {
         let mut sums = [0.0f64; 2];
         for i in 0..48000 {
             let s = (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.1;
-            let out = v.sample(0, s);
-            v.step();
+            let mut frame = [s];
+            v.frame(&mut frame, 9.0);
+            let out = frame[0];
             if i > 24000 {
                 sums[0] += (s * s) as f64;
                 sums[1] += (out * out) as f64;
@@ -753,13 +1197,72 @@ mod tests {
             if i == 4812 {
                 v.take(&chain);
             }
-            let out = v.sample(0, (std::f32::consts::TAU * 100.0 * i as f32 / 48000.0).sin() * 0.3);
-            v.step();
+            let mut frame = [(std::f32::consts::TAU * 100.0 * i as f32 / 48000.0).sin() * 0.3];
+            v.frame(&mut frame, 9.0);
+            let out = frame[0];
             most = most.max((out - last).abs());
             last = out;
         }
         // a 100 Hz tone this loud moves 0.004 a sample by itself
         assert!(most < 0.008, "{most}");
+    }
+
+    #[test]
+    fn cuts_take_away_what_is_beyond_them() {
+        let cut = |shape| Filter { shape, hz: 1000.0, db: 0.0, q: 0.71 };
+        for (shape, kept, gone) in [(Shape::LowCut, 10000.0, 100.0), (Shape::HighCut, 100.0, 10000.0)] {
+            near(cut(shape).at(kept), 0.0, 0.1);
+            near(cut(shape).at(1000.0), -3.0, 0.1);
+            assert!(cut(shape).at(gone) < -35.0);
+        }
+    }
+
+    #[test]
+    fn a_curve_is_neither_louder_nor_quieter() {
+        near(louder(&[]), 0.0, 1e-4);
+        near(louder(&through(&[6.0; 10])), 6.0, 0.6);
+        // bass alone adds far less to what's heard than its own six decibels, which used to be taken off everything
+        let bass = louder(&through(&preset("Bass")));
+        assert!(bass > 1.0 && bass < 4.0, "{bass}");
+        assert!(louder(&through(&preset("Late night"))) < 0.0);
+    }
+
+    #[test]
+    fn peaks_stay_within_what_can_be_played() {
+        let mut l = Limiter::new(48000);
+        let mut first = 0.0f32;
+        for i in 0..48000 {
+            // quiet, then three times too loud, then quiet again
+            let much = if (16000..32000).contains(&i) { 3.0 } else { 0.5 };
+            let v = (std::f32::consts::TAU * 80.0 * i as f32 / 48000.0).sin() * much;
+            let mut f = [v, -v];
+            l.frame(&mut f, 0.99);
+            assert!(f[0].abs() <= 0.99 && f[0] == -f[1], "{i}: {}", f[0]);
+            if i < 15000 {
+                first = first.max(f[0].abs());
+            }
+        }
+        near(first, 0.5, 1e-3);
+        // left alone, the sound only comes two milliseconds later
+        let mut l = Limiter::new(48000);
+        let out: Vec<f32> = (0..500)
+            .map(|i| {
+                let mut f = [i as f32 / 600.0];
+                l.frame(&mut f, 0.99);
+                f[0]
+            })
+            .collect();
+        assert!(out[..96].iter().all(|v| *v == 0.0) && (96..500).all(|i| out[i] == (i - 96) as f32 / 600.0));
+    }
+
+    #[test]
+    fn points_and_bands_are_the_same_curve() {
+        for (_, g) in PRESETS {
+            let points: Vec<Filter> = through(&g).into_iter().filter(|f| f.db != 0.0).collect();
+            for (a, b) in to_bands(&points).into_iter().zip(g) {
+                near(a, b, 0.51);
+            }
+        }
     }
 
     #[test]
@@ -781,11 +1284,16 @@ mod tests {
         assert_eq!(names("wh1000xm4"), ["Sony WH-1000XM4", "Sony WH-1000XM4 (worn)"]);
         assert_eq!(names("aero 1more"), ["1MORE Aero (ANC On)"]);
         assert!(names("").is_empty());
+        let by = |o| guess(&all, o).iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(by("Headphones (WH-1000XM4)")[0], "Sony WH-1000XM4");
+        assert_eq!(by("Sam's WH-1000XM4")[0], "Sony WH-1000XM4");
+        assert!(by("Speakers").is_empty() && by("HDMI / DisplayPort").is_empty());
 
         let f = parametric(
-            "Preamp: -6.1 dB\nFilter 1: ON LSC Fc 105 Hz Gain -4.2 dB Q 0.70\nFilter 2: ON PK Fc 143 Hz Gain -5.2 dB Q 1.10\nFilter 3: OFF PK Fc 1 Hz Gain 1 dB Q 1\nFilter 4: ON PK Fc x Hz Gain NaN dB Q 1",
+            "Preamp: -6.1 dB\nFilter 1: ON LSC Fc 105 Hz Gain -4.2 dB Q 0.70\nFilter 2: ON PK Fc 143 Hz Gain -5.2 dB Q 1.10\nFilter 3: OFF PK Fc 1 Hz Gain 1 dB Q 1\nFilter 4: ON PK Fc x Hz Gain NaN dB Q 1\nFilter 5: ON HP Fc 30 Hz",
         );
-        assert_eq!(f, [Filter { shape: Shape::Low, hz: 105.0, db: -4.2, q: 0.7 }, Filter { shape: Shape::Peak, hz: 143.0, db: -5.2, q: 1.1 }]);
+        let is = |shape, hz, db, q| Filter { shape, hz, db, q };
+        assert_eq!(f, [is(Shape::Low, 105.0, -4.2, 0.7), is(Shape::Peak, 143.0, -5.2, 1.1), is(Shape::LowCut, 30.0, 0.0, 0.71)]);
     }
 
     /// cargo test -- --ignored headphones_live

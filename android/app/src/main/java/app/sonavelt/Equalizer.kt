@@ -7,6 +7,7 @@ import android.media.AudioDeviceInfo
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.drawText
@@ -159,10 +161,23 @@ private const val HIGH = 22000f
 private fun sweep(n: Int) = List(n) { LOW * (HIGH / LOW).pow(it / (n - 1f)) }
 private fun placeOf(hz: Float) = ln(hz / LOW) / ln(HIGH / LOW)
 
+/** How much louder music sounds with these, in dB. Most of it is below 1 kHz, and the ear hears little of the deepest. */
+fun louder(filters: List<EqFilter>): Float {
+    var with = 0.0
+    var without = 0.0
+    for (hz in sweep(96)) {
+        val much = 10.0.pow(if (hz < 80) 1.2 * ln(hz / 80) / ln(2f) else -0.25 * maxOf(ln(hz / 1000) / ln(2f), 0f))
+        without += much
+        with += much * 10.0.pow(total(filters, hz) / 10.0)
+    }
+    return (10 * log10(with / without)).toFloat()
+}
+
 private const val MAX = 26
 private const val CHANNELS = 8
 
-/** Everything done to the sound. `volume` turns it down by as much as the loudest part is turned up, so nothing clips. */
+/** Everything done to the sound. `volume` keeps the music as loud as it was: a curve is chosen for how it sounds, not
+ *  for being louder or quieter. */
 class Chain(val filters: List<EqFilter>, val volume: Double)
 
 object Sound {
@@ -170,11 +185,61 @@ object Sound {
     @Volatile var wanted = Chain(emptyList(), 1.0)
         private set
 
-    /** `bare`: as it was, but no louder, to compare the two fairly. */
-    fun apply(s: Settings, output: String?, bare: Boolean = false) {
-        val list = if (!s.equalizes) emptyList() else (through(s.gains).filter { it.db != 0f } + s.headphones[output]?.filters.orEmpty()).take(MAX)
-        val loudest = if (list.isEmpty()) 0f else maxOf(sweep(160).maxOf { total(list, it) }, 0f)
-        wanted = Chain(if (bare) emptyList() else list, 10.0.pow(-loudest / 20.0))
+    /** `bare`: as it was, to compare the two. */
+    fun apply(s: Settings, output: String?, bare: Boolean = false) =
+        play(if (bare || !s.equalizes) emptyList() else through(s.gains).filter { it.db != 0f } + s.headphones[output]?.filters.orEmpty())
+
+    fun play(filters: List<EqFilter>) {
+        val list = filters.take(MAX)
+        wanted = Chain(list, 10.0.pow(-louder(list) / 20.0))
+    }
+}
+
+/** Turns the loudest peaks down for a moment where the curve takes them past what can be played. The sound waits two
+ *  milliseconds in it, so it's already turned down when a peak comes out. */
+class Limiter(rate: Int, channels: Int, private val most: Double) {
+    private val len = maxOf(rate / 500, 1)
+    private val waiting = Array(len) { DoubleArray(channels) }
+    /** How far each waiting frame has to be turned down, kept as low until it has left */
+    private val needs = DoubleArray(len) { 1.0 }
+    private var sum = len.toDouble()
+    private var need = 1.0
+    private var hold = 0
+    private var at = 0
+    private val release = 1 - kotlin.math.exp(-1 / (0.12 * rate))
+    /** The frames in it. */
+    var held = 0
+        private set
+
+    /** Puts the frame that went in two milliseconds ago in place of this one; false while there is none yet. */
+    fun next(frame: DoubleArray): Boolean {
+        val peak = frame.maxOf { abs(it) }
+        val now = if (peak > most) most / peak else 1.0
+        if (now <= need) { need = now; hold = len }
+        else if (hold > 0) hold--
+        else need = minOf(need + (1 - need) * release, now).let { if (it > 0.9999) 1.0 else it }
+        sum += need - needs[at]
+        needs[at] = need
+        val old = waiting[at]
+        for (c in frame.indices) { val v = frame[c]; frame[c] = old[c]; old[c] = v }
+        at = (at + 1) % len
+        // what adding and taking away leaves behind
+        if (at == 0) sum = needs.sum()
+        val gain = sum / len
+        if (gain < 1) for (c in frame.indices) frame[c] = (frame[c] * gain).coerceIn(-most, most)
+        if (held < len) { held++; return false }
+        return true
+    }
+
+    /** Takes out what still waits, first in first out. */
+    fun rest(take: (DoubleArray) -> Unit) {
+        for (i in 0 until held) take(waiting[(at - held + i + 2 * len) % len].also { f -> for (c in f.indices) f[c] = f[c].coerceIn(-most, most) })
+        held = 0
+        at = 0
+        need = 1.0
+        hold = 0
+        needs.fill(1.0)
+        sum = len.toDouble()
     }
 }
 
@@ -235,31 +300,48 @@ class Voice(private val rate: Int, first: Chain) {
 @OptIn(UnstableApi::class)
 class EqProcessor : BaseAudioProcessor() {
     private var voice: Voice? = null
+    private var limiter: Limiter? = null
+    private var frame = DoubleArray(0)
+    private val floats get() = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
 
     override fun onConfigure(format: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
         if (format.encoding == C.ENCODING_PCM_16BIT || format.encoding == C.ENCODING_PCM_FLOAT) format else AudioProcessor.AudioFormat.NOT_SET
 
     override fun onFlush(metadata: AudioProcessor.StreamMetadata) {
-        voice = inputAudioFormat.sampleRate.takeIf { it > 0 }?.let { Voice(it, Sound.wanted) }
+        val rate = inputAudioFormat.sampleRate
+        voice = if (rate > 0) Voice(rate, Sound.wanted) else null
+        frame = DoubleArray(maxOf(inputAudioFormat.channelCount, 0))
+        limiter = if (rate > 0) Limiter(rate, frame.size, if (floats) 0.99 else 0.99 * 32767) else null
+    }
+
+    private fun ByteBuffer.write(f: DoubleArray) {
+        for (v in f) if (floats) putFloat(v.toFloat()) else putShort(Math.round(v).coerceIn(-32768, 32767).toInt().toShort())
     }
 
     override fun queueInput(input: ByteBuffer) {
         if (!input.hasRemaining()) return
-        val out = replaceOutputBuffer(input.remaining())
         val v = voice
+        val l = limiter
+        // what waited comes out too, before what goes through as it is
+        val out = replaceOutputBuffer(input.remaining() + (l?.held ?: 0) * inputAudioFormat.bytesPerFrame)
         v?.listen(Sound.wanted)
-        if (v == null || v.idle) out.put(input)
-        else {
-            val channels = inputAudioFormat.channelCount
-            val float = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        if (v == null || l == null || v.idle) {
+            l?.rest { out.write(it) }
+            out.put(input)
+        } else {
             while (input.remaining() >= inputAudioFormat.bytesPerFrame) {
-                for (c in 0 until channels) {
-                    if (float) out.putFloat(v.sample(c, input.float.toDouble()).toFloat())
-                    else out.putShort(Math.round(v.sample(c, input.short.toDouble())).coerceIn(-32768, 32767).toInt().toShort())
-                }
+                for (c in frame.indices) frame[c] = v.sample(c, if (floats) input.float.toDouble() else input.short.toDouble())
                 v.step()
+                if (l.next(frame)) out.write(frame)
             }
         }
+        out.flip()
+    }
+
+    override fun onQueueEndOfStream() {
+        val l = limiter?.takeIf { it.held > 0 } ?: return
+        val out = replaceOutputBuffer(l.held * inputAudioFormat.bytesPerFrame)
+        l.rest { out.write(it) }
         out.flip()
     }
 }
@@ -373,8 +455,11 @@ fun drawn(gains: List<Float>, from: Pair<Int, Float>, to: Pair<Int, Float>): Lis
 fun EqualizerPage(app: AppState) {
     val s = app.lib.settings
     var bare by remember { mutableStateOf(false) }
-    LaunchedEffect(bare) { Sound.apply(app.lib.settings, app.output, bare) }
-    DisposableEffect(Unit) { onDispose { if (bare) Sound.apply(app.lib.settings, app.output) } }
+    // another output has its own curve, so the questions asked about the last one end
+    var ear by remember(app.output) { mutableStateOf<Ear?>(null) }
+    LaunchedEffect(bare, app.output) { if (ear == null) Sound.apply(app.lib.settings, app.output, bare) }
+    DisposableEffect(Unit) { onDispose { Sound.apply(app.lib.settings, app.output) } }
+    ear?.let { e -> return EarPage(app, e) { gains -> ear = null; if (gains != null) app.updateSettings { it.copy(eqCurve = gains, eqOn = true) }; Sound.apply(app.lib.settings, app.output) } }
     Page {
         item {
             Row(verticalAlignment = Alignment.Top) {
@@ -389,9 +474,49 @@ fun EqualizerPage(app: AppState) {
             Graph(app, bare)
             Spacer(Modifier.height(16.dp))
             Presets(app)
+            Spacer(Modifier.height(16.dp))
+            Pill("Tune by ear", white(20), TEXT, Ic.EAR, Modifier.fillMaxWidth()) { if (app.playing) ear = Ear(System.nanoTime().toInt()) else app.toast("Play a song first") }
             T("Headphones", 22, TEXT, SemiBold, modifier = Modifier.padding(top = 28.dp, bottom = 12.dp))
             HeadphonePicker(app)
             Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+/** The song that's playing, two ways: the better one decides where the curve goes next. `done` gets the curve, or null when given up. */
+@Composable
+private fun EarPage(app: AppState, ear: Ear, done: (List<Float>?) -> Unit) {
+    var round by remember { mutableStateOf(0) }
+    var second by remember { mutableStateOf(false) }
+    val fix = app.lib.settings.headphones[app.output]?.filters.orEmpty()
+    LaunchedEffect(round, second) { Sound.play(through(ear.heard(second)) + fix) }
+    androidx.activity.compose.BackHandler { done(null) }
+    fun choose(better: Boolean?) {
+        val gains = ear.choose(better)
+        if (gains != null) done(gains) else { second = false; round = ear.round }
+    }
+    Page {
+        item {
+            Header("Which one sounds better?")
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 8.dp, bottom = 20.dp)) {
+                for ((label, is2) in listOf("A" to false, "B" to true)) {
+                    val here = second == is2
+                    Box(
+                        Modifier.weight(1f).height(200.dp).clip(RoundedCornerShape(14.dp)).background(white(if (here) 28 else 10))
+                            .border(2.dp, if (here) app.accent else androidx.compose.ui.graphics.Color.Transparent, RoundedCornerShape(14.dp)).tap { second = is2 }.semantics { selected = here },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        T(label, 56, if (here) TEXT else TEXT2, SemiBold)
+                        if (here) EqMark(app, Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp))
+                    }
+                }
+            }
+            Pill(if (second) "B is better" else "A is better", TEXT, INK, modifier = Modifier.fillMaxWidth()) { choose(second) }
+            Spacer(Modifier.height(10.dp))
+            Pill("No difference", white(20), TEXT, modifier = Modifier.fillMaxWidth()) { choose(null) }
+            Row(Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                repeat(EAR_ROUNDS) { n -> Box(Modifier.size(6.dp).clip(CircleShape).background(if (n <= round) TEXT else white(50))) }
+            }
         }
     }
 }

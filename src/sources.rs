@@ -1638,14 +1638,23 @@ pub fn station_moved(name: &str, dead: &str) -> Option<Track> {
 
 /// A song's words. Synced ones also keep LRCLIB's own timings (`raw`, for the album recording of `length` seconds), so
 /// they can be fitted to the upload by its sound.
-#[derive(Default)]
 pub struct Lyrics {
     pub synced: bool,
     pub lines: Vec<(f64, String)>,
+    /// The words of each line, where they were timed too
+    pub words: Vec<Vec<crate::words::Word>>,
+    /// How many seconds of the upload one of the recording takes
+    pub pace: f64,
     pub raw: Vec<(f64, String)>,
     pub length: f64,
     pub artist: String,
     pub title: String,
+}
+
+impl Default for Lyrics {
+    fn default() -> Self {
+        Self { synced: false, lines: vec![], words: vec![], pace: 1.0, raw: vec![], length: 0.0, artist: String::new(), title: String::new() }
+    }
 }
 
 pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
@@ -1665,7 +1674,11 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
     let sure = artist != channel || t.title.contains(" - ") && !speed_edit(&t.title);
     let pick = |hits: &[Value], artist: &str, title: &str| {
         let length = if speed_edit(&t.title) { usual_length(hits, artist, title) } else { t.duration };
-        best_lyrics(hits, artist, sure, title, length).cloned()
+        let hit = best_lyrics(hits, artist, sure, title, length)?;
+        // the words may have been timed for another entry of the same song
+        let by = |h: &Value| crate::library::artist_key(h["artistName"].as_str().unwrap_or_default());
+        let files = hits.iter().filter(|h| h["hasWordSync"] == true && names(h, title) && by(h) == by(hit));
+        Some((hit.clone(), files.filter_map(|h| h["lyricsfile"].as_str().map(str::to_owned)).collect::<Vec<_>>()))
     };
     let mut hits = if artist.is_empty() { vec![] } else { search(&[("track_name", &title), ("artist_name", lead(&artist))])? };
     // "poker face - lady gaga": when few know it this way round, the other way may be the song
@@ -1683,7 +1696,8 @@ pub fn lyrics(t: &Track) -> Result<Lyrics, String> {
             hit = pick(&search(&[("q", &q)])?, &artist, &title);
         }
     }
-    lyrics_from_hit(t, &hit.ok_or("No lyrics found")?)
+    let (hit, files) = hit.ok_or("No lyrics found")?;
+    lyrics_from_hit(t, &hit, &files)
 }
 
 /// The singer without the guests: lyrics are listed under the one or with them all.
@@ -1717,10 +1731,15 @@ pub fn speed_edit(title: &str) -> bool {
     ["slowed", "slower", "sped up", "speed up", "nightcore"].iter().any(|s| lower.contains(s))
 }
 
-fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
+fn lyrics_from_hit(t: &Track, hit: &Value, files: &[String]) -> Result<Lyrics, String> {
     if let Some(synced) = hit["syncedLyrics"].as_str() {
-        let raw = parse_lrc(synced);
+        let mut raw = parse_lrc(synced);
+        let mut words = vec![];
+        if let Some(sheet) = crate::words::best(files.iter().map(String::as_str), &raw) {
+            (raw, words) = (sheet.lines, sheet.words);
+        }
         let mut lines = raw.clone();
+        let mut pace = 1.0;
         // Only a speed edit stretches the entire recording. A video intro or outro doesn't.
         let mut reliable = true;
         if let (Some(actual), Some(original)) = (t.duration, hit["duration"].as_f64())
@@ -1732,6 +1751,7 @@ fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
             let tail = if plain(&t.title).to_lowercase().contains("reverb") { 2.5 } else { 0.0 };
             let ratio = (actual - tail) / original;
             if speed_edit(&t.title) && (0.65..=1.5).contains(&ratio) {
+                pace = ratio;
                 for (ts, _) in &mut lines {
                     *ts *= ratio;
                 }
@@ -1742,7 +1762,7 @@ fn lyrics_from_hit(t: &Track, hit: &Value) -> Result<Lyrics, String> {
         if !lines.is_empty() {
             let name = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
             let length = hit["duration"].as_f64().unwrap_or(0.0);
-            return Ok(Lyrics { synced: reliable, lines, raw, length, artist: name("artistName"), title: name("trackName") });
+            return Ok(Lyrics { synced: reliable, lines, words, pace, raw, length, artist: name("artistName"), title: name("trackName") });
         }
     }
     let plain = hit["plainLyrics"].as_str().filter(|s| !s.trim().is_empty()).ok_or("No lyrics found")?;
@@ -1866,7 +1886,7 @@ fn segments_of(list: &Value, id: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn parse_lrc(s: &str) -> Vec<(f64, String)> {
+pub(crate) fn parse_lrc(s: &str) -> Vec<(f64, String)> {
     let mut lines: Vec<(f64, String)> = vec![];
     let mut offset = 0.0;
     for l in s.lines() {
@@ -2468,7 +2488,7 @@ mod tests {
         };
         assert_eq!(clean_title(&t), ("Demo Artist".into(), "Song".into()));
         let hit = serde_json::json!({"duration": 220.0, "syncedLyrics": "[01:50.50]halfway\n[offset:+500]"});
-        let l = lyrics_from_hit(&t, &hit).unwrap();
+        let l = lyrics_from_hit(&t, &hit, &[]).unwrap();
         assert!(l.synced);
         assert!((l.lines[0].0 - 132.25).abs() < 0.001);
         // measured on a real upload: 308 s from a 265 s song, really slowed 1.153 times
@@ -2476,14 +2496,14 @@ mod tests {
         t.duration = Some(308.0);
         assert_eq!(clean_title(&t), ("lana del rey".into(), "summertime sadness".into()));
         let real = serde_json::json!({"duration": 265.0, "syncedLyrics": "[01:39.32]Oh, oh-oh, oh-oh"});
-        assert!((lyrics_from_hit(&t, &real).unwrap().lines[0].0 - 99.32 * 1.153).abs() < 0.15);
+        assert!((lyrics_from_hit(&t, &real, &[]).unwrap().lines[0].0 - 99.32 * 1.153).abs() < 0.15);
         t.title = "Song (sped-up)".into();
         t.duration = Some(180.0);
-        assert_eq!(lyrics_from_hit(&t, &hit).unwrap().lines[0].0, 90.0);
+        assert_eq!(lyrics_from_hit(&t, &hit, &[]).unwrap().lines[0].0, 90.0);
         t.title = "Song (Official Video)".into();
-        assert!(!lyrics_from_hit(&t, &hit).unwrap().synced);
+        assert!(!lyrics_from_hit(&t, &hit, &[]).unwrap().synced);
         t.duration = Some(224.0);
-        assert_eq!(lyrics_from_hit(&t, &hit).unwrap().lines[0].0, 110.0);
+        assert_eq!(lyrics_from_hit(&t, &hit, &[]).unwrap().lines[0].0, 110.0);
     }
 
     #[test]

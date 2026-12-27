@@ -64,18 +64,80 @@ class EqualizerTest {
         assertTrue("$most", most < 0.008)
     }
 
-    @Test fun nothingClips() {
+    @Test fun theCorrectionGoesWithItsPair() {
         val h = Headphones("X", "Y", listOf(EqFilter(Shape.Peak, 100f, 5f, 1f)))
-        Sound.apply(Settings(eqCurve = preset("Deep bass"), eqOn = true, headphones = mapOf("X" to h)), "X")
-        val loudest = (20..20000 step 10).maxOf { total(Sound.wanted.filters, it.toFloat()) }
-        assertTrue(loudest + 20 * log10(Sound.wanted.volume) < 0.1)
-        // the correction goes with its own pair only
+        Sound.apply(Settings(eqOn = true, headphones = mapOf("X" to h)), "X")
+        assertEquals(1, Sound.wanted.filters.size)
         Sound.apply(Settings(eqOn = true, headphones = mapOf("X" to h)), null)
         assertTrue(Sound.wanted.filters.isEmpty())
         Sound.apply(Settings(eqOn = true, headphones = mapOf("X" to h)), "X", bare = true)
-        assertTrue(Sound.wanted.filters.isEmpty() && Sound.wanted.volume < 0.6)
+        assertTrue(Sound.wanted.filters.isEmpty())
         Sound.apply(Settings(), null)
         assertEquals(1.0, Sound.wanted.volume, 0.0)
+    }
+
+    @Test fun aCurveIsNeitherLouderNorQuieter() {
+        assertEquals(0f, louder(emptyList()), 1e-4f)
+        assertEquals(6f, louder(through(List(10) { 6f })), 0.6f)
+        // bass alone adds far less to what's heard than its own six decibels
+        assertTrue(louder(through(preset("Bass"))) in 1f..4f)
+        assertTrue(louder(through(preset("Late night"))) < 0)
+    }
+
+    @Test fun peaksStayWithinWhatCanBePlayed() {
+        val l = Limiter(48000, 2, 0.99)
+        val out = mutableListOf<Double>()
+        for (i in 0 until 48000) {
+            // quiet, then three times too loud, then quiet again
+            val v = sin(2 * Math.PI * 80 * i / 48000) * if (i in 16000 until 32000) 3.0 else 0.5
+            val f = doubleArrayOf(v, -v)
+            if (l.next(f)) { out += f[0]; assertEquals(f[0], -f[1], 0.0) }
+        }
+        assertTrue(out.all { abs(it) <= 0.99 })
+        assertEquals(0.5, out.take(15000).maxOf { abs(it) }, 1e-3)
+        // nothing is lost or added on the way, also when it's emptied
+        val quiet = Limiter(48000, 1, 0.99)
+        val back = mutableListOf<Double>()
+        repeat(2) { n ->
+            for (i in 0 until 500) doubleArrayOf((n * 500 + i) / 2000.0).let { if (quiet.next(it)) back += it[0] }
+            quiet.rest { back += it[0] }
+        }
+        assertEquals(List(1000) { it / 2000.0 }, back)
+        // and when it was emptied before it was full
+        for (i in 0 until 10) quiet.next(doubleArrayOf(i / 100.0))
+        back.clear()
+        quiet.rest { back += it[0] }
+        assertEquals(List(10) { it / 100.0 }, back)
+    }
+
+    @Test fun everyOutputHasItsOwn() {
+        var s = Settings(eqOn = true, eqCurve = preset("Bass")).eqGoesTo(null)
+        assertEquals("Bass", s.eqSaid(null))
+        s = s.eqGoesTo("Buds")
+        assertEquals("a new one keeps the curve", "Bass", s.eqSaid("Buds"))
+        s = s.copy(eqCurve = preset("Vocal")).eqGoesTo(null)
+        assertEquals("Bass", s.eqSaid(null))
+        s = s.copy(eqOn = false).eqGoesTo("Buds")
+        assertEquals("Vocal", s.eqSaid("Buds"))
+        assertTrue(!s.eqGoesTo(null).equalizes)
+        assertEquals(s, s.eqGoesTo("Buds"))
+    }
+
+    @Test fun tuningEndsNearWhatSomebodyLikes() {
+        fun tuned(likes: List<Float>, turned: Int): List<Float> {
+            val e = Ear(turned)
+            fun far(second: Boolean) = e.heard(second).zip(likes) { a, b -> ((a - b) * (a - b)).toDouble() }.sum()
+            while (true) {
+                val (a, b) = far(false) to far(true)
+                e.choose(if (abs(a - b) > 1e-3) b < a else null)?.let { return it }
+            }
+        }
+        val bass = listOf(4f, 4f, 3f, 1f, 0f, 0f, 0f, 0f, 0f, 0f)
+        for (turned in listOf(0, 0b10110101, 255, -1)) tuned(bass, turned).let { assertTrue("$it", it[0] > it[5] + 2 && it[0] > it[9] + 2) }
+        assertEquals(tuned(bass, 0), tuned(bass, 0b01011010))
+        val same = Ear(3)
+        repeat(EAR_ROUNDS - 1) { assertEquals(null, same.choose(null)) }
+        assertEquals(FLAT, same.choose(null))
     }
 
     @Test fun presetsOfBeforeStay() {

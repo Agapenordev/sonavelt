@@ -468,6 +468,10 @@ class Lyrics(
     val artist: String = "",
     val title: String = "",
     val fit: Fit? = null,
+    /** The words of each line, where they were timed too */
+    val words: List<List<Word>> = emptyList(),
+    /** How many seconds of the upload one of the recording takes */
+    val pace: Double = 1.0,
 )
 
 fun lyrics(t: Track): Lyrics {
@@ -480,7 +484,14 @@ fun lyrics(t: Track): Lyrics {
     }
     val channel = t.artist.removeSuffix(" - Topic")
     val sure = artist != channel || " - " in t.title && !speedEdit(t.title)
-    fun pick(hits: List<JSONObject>) = bestLyrics(hits, artist, sure, title, if (speedEdit(t.title)) usualLength(hits, artist, title) else t.duration)
+    var files = emptyList<String>()
+    fun pick(hits: List<JSONObject>): JSONObject? {
+        val hit = bestLyrics(hits, artist, sure, title, if (speedEdit(t.title)) usualLength(hits, artist, title) else t.duration) ?: return null
+        // the words may have been timed for another entry of the same song
+        fun by(h: JSONObject) = artistKey(h.optString("artistName"))
+        files = hits.filter { it.optBoolean("hasWordSync") && names(it, title) && by(it) == by(hit) }.mapNotNull { it.str("lyricsfile") }
+        return hit
+    }
     var hits = if (artist.isEmpty()) emptyList() else search("track_name" to title, "artist_name" to lead(artist))
     // "poker face - lady gaga": when few know it this way round, the other way may be the song
     if (hits.size < 10 && artist != channel) {
@@ -489,7 +500,7 @@ fun lyrics(t: Track): Lyrics {
     }
     // the channel isn't always the artist (lyrics channels, re-uploads)
     val hit = pick(hits) ?: pick(search("q" to "$artist $title")) ?: pick(search("q" to title)) ?: throw java.io.IOException("No lyrics found")
-    return lyricsFrom(t, hit)
+    return lyricsFrom(t, hit, files)
 }
 
 /** The singer without the guests: lyrics are listed under the one or with them all. */
@@ -520,10 +531,13 @@ fun speedEdit(title: String): Boolean {
 }
 
 /** A hit's lines; a speed edit's timings stretched to its own length. Out of step lyrics show unsynced. */
-fun lyricsFrom(t: Track, hit: JSONObject): Lyrics {
+fun lyricsFrom(t: Track, hit: JSONObject, files: List<String> = emptyList()): Lyrics {
     hit.str("syncedLyrics")?.let { synced ->
-        var lines = parseLrc(synced)
+        val sheet = bestWords(files, parseLrc(synced))
+        val raw = sheet?.lines ?: parseLrc(synced)
+        var lines = raw
         var reliable = true
+        var pace = 1.0
         val actual = t.duration ?: 0.0
         val original = hit.optDouble("duration", 0.0)
         if (actual > 0 && original > 0 && kotlin.math.abs(actual - original) > 2) {
@@ -531,10 +545,14 @@ fun lyricsFrom(t: Track, hit: JSONObject): Lyrics {
             val tail = if ("reverb" in unstyled(t.title).lowercase()) 2.5 else 0.0
             val ratio = (actual - tail) / original
             // only a speed edit stretches the whole recording; a video's intro or outro doesn't
-            if (speedEdit(t.title) && ratio in 0.65..1.5) lines = lines.map { (ts, l) -> ts * ratio to l }
-            else reliable = kotlin.math.abs(actual - original) < 8
+            if (speedEdit(t.title) && ratio in 0.65..1.5) {
+                pace = ratio
+                lines = lines.map { (ts, l) -> ts * ratio to l }
+            } else reliable = kotlin.math.abs(actual - original) < 8
         }
-        if (lines.isNotEmpty()) return Lyrics(reliable, lines, parseLrc(synced), original, hit.optString("artistName"), hit.optString("trackName"))
+        if (lines.isNotEmpty()) {
+            return Lyrics(reliable, lines, raw, original, hit.optString("artistName"), hit.optString("trackName"), words = sheet?.words.orEmpty(), pace = pace)
+        }
     }
     val plain = hit.str("plainLyrics")?.takeIf { it.isNotBlank() } ?: throw java.io.IOException("No lyrics found")
     return Lyrics(false, plain.lines().map { 0.0 to it })

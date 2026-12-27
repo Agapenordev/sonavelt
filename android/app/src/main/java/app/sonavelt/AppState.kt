@@ -1088,7 +1088,7 @@ class AppState(val ctx: Context) {
                 if (speedEdit(t.title) && lyrics[t.key] === l) lyrics[t.key] = Lyrics(false, l.lines)
                 return@task
             }
-            if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit)
+            if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit, l.words, fit.ratio)
         }
     }
 
@@ -1410,8 +1410,9 @@ class AppState(val ctx: Context) {
 
     private fun heardThrough() {
         val now = listeningThrough(ctx.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS))
-        if (now == output) return
+        if (now == output && raw.settings.eqOutput != null) return
         output = now
+        updateSettings { it.eqGoesTo(now) }
         Sound.apply(raw.settings, now)
     }
 

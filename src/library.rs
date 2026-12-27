@@ -417,6 +417,14 @@ pub struct Settings {
     pub eq_curve: Option<crate::eq::Gains>,
     /// Your own equalizer presets.
     pub eq_saved: BTreeMap<String, crate::eq::Gains>,
+    /// Points put anywhere, used in place of the ten bands when `eq_free`.
+    pub eq_points: Vec<crate::eq::Filter>,
+    pub eq_free: bool,
+    /// Your own presets made of points.
+    pub eq_saved_points: BTreeMap<String, Vec<crate::eq::Filter>>,
+    /// What the sound comes out of, and the equalizers of the outputs used before.
+    pub eq_output: Option<String>,
+    pub eq_outputs: BTreeMap<String, crate::eq::Setup>,
     /// The correction for your headphones.
     pub headphones: Option<crate::eq::Headphones>,
     /// Skip the parts of music videos that aren't music (SponsorBlock).
@@ -476,7 +484,8 @@ impl Settings {
 
     /// On, and not flat: something is different with it.
     pub fn eq_heard(&self) -> bool {
-        self.eq_on() && (self.headphones.is_some() || self.gains().iter().any(|g| *g != 0.0))
+        let own = if self.eq_free { !self.eq_points.is_empty() } else { self.gains().iter().any(|g| *g != 0.0) };
+        self.eq_on() && (self.headphones.is_some() || own)
     }
 
     /// The equalizer's ten bands, on or off.
@@ -495,8 +504,15 @@ impl Settings {
             return String::new();
         }
         let gains = self.gains();
-        let name = crate::eq::PRESETS.iter().find(|p| p.1 == gains).map(|p| p.0);
-        let name = name.or_else(|| self.eq_saved.iter().find(|p| *p.1 == gains).map(|p| p.0.as_str())).unwrap_or("Custom");
+        let name = match self.eq_free {
+            true if self.eq_points.is_empty() => Some("Flat"),
+            true => self.eq_saved_points.iter().find(|p| *p.1 == self.eq_points).map(|p| p.0.as_str()),
+            false => {
+                let known = crate::eq::PRESETS.iter().find(|p| p.1 == gains).map(|p| p.0);
+                known.or_else(|| self.eq_saved.iter().find(|p| *p.1 == gains).map(|p| p.0.as_str()))
+            }
+        };
+        let name = name.unwrap_or("Custom");
         match &self.headphones {
             Some(h) if name == "Flat" => h.name.clone(),
             Some(h) => format!("{name} · {}", h.name),
@@ -505,7 +521,24 @@ impl Settings {
     }
 
     pub fn set_gains(&mut self, gains: crate::eq::Gains) {
-        (self.eq, self.eq_curve) = (Eq::Custom, Some(gains));
+        (self.eq, self.eq_curve, self.eq_free) = (Eq::Custom, Some(gains), false);
+    }
+
+    pub fn set_points(&mut self, points: Vec<crate::eq::Filter>) {
+        (self.eq, self.eq_points, self.eq_free) = (Eq::Custom, points, true);
+    }
+
+    /// The sound comes out of something else now: its own equalizer, as it was left there. One that's new keeps your curve,
+    /// without the correction made for another pair.
+    pub fn eq_goes_to(&mut self, output: &str) {
+        let Some(before) = self.eq_output.replace(output.to_owned()).filter(|b| b != output) else { return };
+        let gains = self.gains();
+        let now = crate::eq::Setup { on: self.eq_on(), gains, free: self.eq_free, points: self.eq_points.clone(), headphones: self.headphones.take() };
+        self.eq_outputs.insert(before, now);
+        if let Some(s) = self.eq_outputs.get(output).cloned() {
+            (self.eq_curve, self.eq_free, self.eq_points, self.headphones) = (Some(s.gains), s.free, s.points, s.headphones);
+            self.eq = if s.on { Eq::Custom } else { Eq::Off };
+        }
     }
 
     pub fn turn_eq(&mut self, on: bool) {
@@ -542,6 +575,11 @@ impl Default for Settings {
             eq_bands: [0.0; 5],
             eq_curve: None,
             eq_saved: BTreeMap::new(),
+            eq_points: vec![],
+            eq_free: false,
+            eq_saved_points: BTreeMap::new(),
+            eq_output: None,
+            eq_outputs: BTreeMap::new(),
             headphones: None,
             skip_offtopic: true,
             speed: 1.0,
@@ -1725,6 +1763,21 @@ mod tests {
         assert_eq!(s.gains()[0], 3.0, "it comes back as it was");
         s.eq = Eq::Bass;
         assert_eq!(s.eq_said(), "Bass");
+
+        // every output has its own; the first one takes what was there
+        s.eq_goes_to("Speakers");
+        assert_eq!(s.eq_said(), "Bass");
+        s.headphones = Some(serde_json::from_str(r#"{"name":"Pair","by":"x","filters":[]}"#).unwrap());
+        s.eq_goes_to("Headphones");
+        assert_eq!(s.eq_said(), "Bass", "a new one keeps the curve, not the other's correction");
+        s.set_gains(crate::eq::preset("Vocal"));
+        s.eq_goes_to("Speakers");
+        assert_eq!(s.eq_said(), "Bass · Pair");
+        s.turn_eq(false);
+        s.eq_goes_to("Headphones");
+        assert_eq!(s.eq_said(), "Vocal");
+        s.eq_goes_to("Speakers");
+        assert!(!s.eq_on() && s.headphones.is_some());
 
         let yt = Track {
             title: "Song".into(),

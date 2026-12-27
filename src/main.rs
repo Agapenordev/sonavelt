@@ -11,6 +11,7 @@ mod clips;
 mod comments;
 mod discord;
 mod discover;
+mod ear;
 mod edge;
 mod elsewhere;
 mod empty;
@@ -23,6 +24,7 @@ mod lists;
 mod live;
 mod logo;
 mod mpris;
+mod output;
 mod outside;
 mod picker;
 mod pieces;
@@ -45,6 +47,7 @@ mod updater;
 mod video;
 mod viz;
 mod when;
+mod words;
 mod youtube;
 
 use art::ArtCache;
@@ -1239,6 +1242,7 @@ impl App {
         self.save_position();
         library::flush();
         self.share_leaving();
+        output::stop();
     }
 
     /// On quit: remember how far into the last song you were, so the next launch picks up there.
@@ -1840,6 +1844,7 @@ impl App {
             self.spawn("net", || Msg::Online(sources::online()));
         }
         self.sync_tick();
+        self.eq_tick(ctx);
         let hover = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(WARM)));
         let hover = hover.filter(|id| !matches!(self.current.as_ref().map(|t| &t.source), Some(Source::YouTube(cur)) if cur == id && self.playing()));
         if hover != self.hovered_song {
@@ -2046,6 +2051,7 @@ impl App {
                     match (fit, self.lyrics.get_mut(&k)) {
                         (Some(fit), Some(Ok(l))) => {
                             l.lines = l.raw.iter().map(|(at, s)| ((at * fit.ratio + fit.offset).max(0.0), s.clone())).collect();
+                            l.pace = fit.ratio;
                             l.synced = true;
                         }
                         // the words alone rather than a line lit seconds too early or late
@@ -3496,13 +3502,26 @@ impl App {
                             None if l.synced => white(110),
                             None => TEXT2,
                         };
-                        let rich = RichText::new(line).font(FontId::new(if l.synced { 32.0 } else { 26.0 }, serif())).color(col);
-                        let r = ui.add(egui::Label::new(rich).wrap().sense(if l.synced { Sense::click() } else { Sense::hover() }));
-                        if l.synced && Some(i) == cur {
+                        let font = FontId::new(if l.synced { 32.0 } else { 26.0 }, serif());
+                        let galley = words::layout(ui.painter(), line, font, ui.available_width());
+                        let (rect, r) = ui.allocate_exact_size(galley.size(), if l.synced { Sense::click() } else { Sense::hover() });
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, line));
+                        let p = ui.painter();
+                        let timed = l.words.get(i).filter(|w| !w.is_empty() && l.synced);
+                        if let Some(words) = timed.filter(|_| Some(i) == cur) {
+                            // the line itself is there a moment early; its words are lit as they're heard
+                            let sung = words::sung(words, (pos - 0.27 - *ts) / l.pace);
+                            words::paint(p, rect.min, &galley, sung, white(120), TEXT);
+                            if self.engine.as_ref().is_ok_and(|e| !e.paused()) {
+                                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                            }
+                        } else {
+                            p.galley_with_override_text_color(rect.min, galley, col);
+                        }
+                        if l.synced && Some(i) == cur && timed.is_none() {
                             let end = l.lines.get(i + 1).map(|(next, _)| *next).unwrap_or(*ts + 4.0);
                             let frac = ((pos - *ts) / (end - *ts).max(0.25)).clamp(0.0, 1.0) as f32;
                             let y = r.rect.bottom() + 4.0;
-                            let p = ui.painter();
                             p.hline(r.rect.x_range(), y, Stroke::new(2.0, white(28)));
                             p.hline(r.rect.left()..=r.rect.left() + r.rect.width() * frac, y, Stroke::new(2.0, accent));
                             ui.ctx().request_repaint_after(Duration::from_millis(50));

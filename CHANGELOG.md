@@ -6,10 +6,15 @@ with `- `.
 
 ## 0.11.0
 
+- Lyrics light up word by word as they're sung, for songs whose words were timed. The others still go line by line
 - A new equalizer: draw the sound you like on a curve, with the music's own spectrum behind it. You hear every change while you drag, on songs, radio and videos
+- Tune by ear: your song plays two ways, you pick the better one a few times, and the curve is made for you
+- For full control, put points anywhere on the curve, choose their shape and width, or open an Equalizer APO file
+- Speakers and headphones each keep an equalizer of their own, and it changes with them
+- More bass doesn't turn the rest of the music down
 - More equalizer presets, and you can save your own
 - Tuned for your headphones: pick yours from about 6,000 models, measured by the AutoEq project
-- On Android, the same equalizer. It remembers the headphones you connect and corrects each pair by itself
+- On Android, the same equalizer with its ten bands, Tune by ear, and a correction for each pair of headphones you connect
 - On Android, download songs, albums and playlists and play them without a connection. They're in Library > Downloads
 - On Android, live streams on the YouTube side, with Back to live after a pause
 - On Android, your artists on Discover can be listed A to Z

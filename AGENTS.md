@@ -39,7 +39,10 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/discover.rs` | Discover pages: your artists (also from before your history begins, by the play counts) and ones like them, a search for any artist, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General. Those who don't get it see its light once on the button that switches sides |
 | `src/edge.rs` | The window's edge on Windows: the buttons in the corner, the strip to move it by, and resizing |
-| `src/eq.rs` | The equalizer: ten bands and a correction for your headphones (AutoEq), run on the samples in the audio callback so changes are heard at once, and its window |
+| `src/eq.rs` | The equalizer: ten bands or free points, and a correction for your headphones (AutoEq), run on the samples in the audio callback so changes are heard at once, kept as loud as without it, with a limiter for the peaks; and its window |
+| `src/ear.rs` | Tune by ear: the questions, and the curve the answers make |
+| `src/output.rs` | What the sound comes out of (`pactl` on Linux), so each output keeps its own equalizer |
+| `src/words.rs` | Lyrics word by word: LRCLIB's word timings, checked against the lines timed by hand before they're used, and drawing a line partly sung |
 | `src/empty.rs` | Empty places: the small moving scenes, without words, and the next-step buttons a page shows when there is nothing on it or it couldn't be read |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |

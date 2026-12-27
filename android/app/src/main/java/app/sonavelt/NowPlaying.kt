@@ -148,7 +148,9 @@ private fun SungLine(app: AppState, t: Track, l: Lyrics, open: () -> Unit) {
     // between lines (or before the first): the next one, dimmed
     val line = now ?: l.lines.drop((i ?: -1) + 1).firstOrNull { it.second.isNotBlank() }?.second ?: return
     Row(Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 32.dp).tap(onClick = open), verticalAlignment = Alignment.CenterVertically) {
-        T(line, 15, if (now != null) TEXT else TEXT2, modifier = Modifier.weight(1f, fill = false))
+        val words = i?.takeIf { now != null }?.let { l.words.getOrNull(it) }.orEmpty()
+        if (words.isNotEmpty()) SungText(line, words, 15, Sans, 1, Modifier.weight(1f, fill = false)) { intoLine(app, t, l, i!!) }
+        else T(line, 15, if (now != null) TEXT else TEXT2, modifier = Modifier.weight(1f, fill = false))
         Icon(Ic.CARET_RIGHT, 14, TEXT2, Modifier.padding(start = 6.dp))
     }
 }
@@ -156,6 +158,9 @@ private fun SungLine(app: AppState, t: Track, l: Lyrics, open: () -> Unit) {
 /** Which synced line is sung at `pos`, shown a moment early so the eye is there when the voice is. */
 private fun sungIndex(app: AppState, t: Track, l: Lyrics, pos: Double): Int? =
     if (l.synced) l.lines.indexOfLast { app.lyricTime(t, it.first) <= pos + 0.3 }.takeIf { it >= 0 } else null
+
+/** How far into line `i` the song is, in the recording's seconds. */
+private fun intoLine(app: AppState, t: Track, l: Lyrics, i: Int) = (app.position() + 0.08 - app.lyricTime(t, l.lines[i].first)) / l.pace
 
 /** The time, then shuffle, back, play, forward and repeat. */
 @Composable
@@ -228,6 +233,12 @@ private fun Words(app: AppState, t: Track, l: Lyrics) {
     LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(top = 24.dp, bottom = 240.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         itemsIndexed(l.lines) { i, (ts, line) ->
             if (line.isBlank()) { Spacer(Modifier.height(4.dp)); return@itemsIndexed }
+            val seek = Modifier.tap { app.seek(app.lyricTime(t, ts)) }
+            val words = l.words.getOrNull(i).orEmpty()
+            if (l.synced && cur == i && words.isNotEmpty()) {
+                SungText(line, words, 28, SemiBold, 6, seek) { intoLine(app, t, l, i) }
+                return@itemsIndexed
+            }
             val target = when {
                 !l.synced -> TEXT
                 cur == i -> TEXT
@@ -235,7 +246,7 @@ private fun Words(app: AppState, t: Track, l: Lyrics) {
                 else -> white(110)
             }
             val col by animateColorAsState(target, tween(250), label = "line")
-            T(line, if (l.synced) 28 else 20, col, SemiBold, lines = 6, modifier = if (l.synced) Modifier.tap { app.seek(app.lyricTime(t, ts)) } else Modifier)
+            T(line, if (l.synced) 28 else 20, col, SemiBold, lines = 6, modifier = if (l.synced) seek else Modifier)
         }
     }
 }

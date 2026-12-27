@@ -91,10 +91,10 @@ engine inside. The Android app is Kotlin.
 - **Songs, radio and your own files in one queue.** Search YouTube for a song, tune in to thousands of stations or point Sonavelt at your music folder or your own Navidrome server.
 - **Discover new music.** Find artists related to your favorites, browse their releases and get song picks that skip tracks you've already played or saved.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
-- **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
+- **Follow the lyrics.** They light up word by word where the words were timed, and line by line elsewhere. Select a line to jump straight to it.
 - **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
 - **Listen offline.** Right-click a song, or hold it on Android, and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
-- **Make it yours.** The player takes its colors from the cover. Adjust the background, shape the sound with a ten-band equalizer tuned for your headphones, or turn on a private session to keep plays out of your history.
+- **Make it yours.** The player takes its colors from the cover. Adjust the background, shape the sound with an equalizer that's tuned by ear and corrected for your headphones, or turn on a private session to keep plays out of your history.
 
 On **Android**, control playback from your lock screen, notification or headphones.
 On **desktop**, use your media keys, drag tracks to reorder the queue, save it as a playlist, or crossfade between songs.

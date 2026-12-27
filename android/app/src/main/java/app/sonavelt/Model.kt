@@ -46,6 +46,10 @@ data class Track(
 @Serializable enum class Palette { Artwork, Midnight, Ember, Forest, Rose, Mono }
 @Serializable enum class Eq { Off, Bass, Vocal, Bright }
 
+/** The equalizer of an output that isn't used now. */
+@Serializable
+data class EqSetup(val on: Boolean, val gains: List<Float>)
+
 @Serializable
 data class Settings(
     val background: Background = Background.Aura,
@@ -67,6 +71,9 @@ data class Settings(
     val eqSaved: Map<String, List<Float>> = emptyMap(),
     /** What evens out each pair of headphones, by the name it connects with. */
     val headphones: Map<String, Headphones> = emptyMap(),
+    /** What the sound came out of last, "" for the phone's speaker, and the curves of the outputs used before. */
+    val eqOutput: String? = null,
+    val eqOutputs: Map<String, EqSetup> = emptyMap(),
     /** Jump over the parts of music videos that aren't music, as marked on SponsorBlock. */
     val skipOfftopic: Boolean = true,
     /** Playback speed for songs (pitch kept); stations always play at 1. */
@@ -89,6 +96,16 @@ data class Settings(
     val gains get() = eqCurve?.takeIf { it.size == BANDS.size } ?: PRESETS.firstOrNull { it.first == eq.name }?.second ?: FLAT
     /** On, and not flat: something is different with it. */
     fun eqHeard(output: String?) = equalizes && (output in headphones || gains.any { it != 0f })
+
+    /** The sound comes out of something else now: its own curve, as it was left there. One that's new keeps this one. */
+    fun eqGoesTo(output: String?): Settings {
+        val to = output.orEmpty()
+        if (eqOutput == to) return this
+        if (eqOutput == null) return copy(eqOutput = to)
+        val kept = eqOutputs + (eqOutput to EqSetup(equalizes, gains))
+        val new = kept[to] ?: EqSetup(equalizes, gains)
+        return copy(eqOutput = to, eqOutputs = kept, eqOn = new.on, eqCurve = new.gains)
+    }
 
     /** The equalizer in a few words: its preset, and your headphones. */
     fun eqSaid(output: String?): String {
