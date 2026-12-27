@@ -6,7 +6,7 @@ one matters to you, open an issue or add a thumbs-up to an existing one. Want to
 
 ## Shipped in 0.1
 
-- YouTube search and playback, with optional offline downloads on desktop
+- YouTube search and playback, with optional offline downloads
 - Internet radio: curated picks, most loved, 14 genres, search by name
 - Local files, with embedded cover art
 - Favorites, playlists with an Add songs picker, queue, recently played, Smart Shuffle

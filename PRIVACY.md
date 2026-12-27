@@ -28,6 +28,7 @@ Sonavelt connects to these services:
 | [Return YouTube Dislike](https://returnyoutubedislike.com) | You open a video on the YouTube side, unless *Show dislikes* is off in Settings > YouTube | The video's ID |
 | Nostr relays you sync through | Sync is on (it's off unless you turn it on in your profile) | A stable public key shared by your paired devices, when and how much you sync, encrypted data they can't read, your IP address |
 | [GitHub](https://github.com/Agapenordev/sonavelt/releases) | At start, to check for a new version; when you install one | Only the request for the latest release |
+| [GitHub (AutoEq)](https://github.com/jaakkopasanen/AutoEq) | You open the equalizer or choose headphones in it | Only the requests for the list of models and for the correction of the one you pick |
 | [GitHub (yt-dlp)](https://github.com/yt-dlp/yt-dlp/releases) | Once a day on desktop, if Sonavelt downloaded yt-dlp for you, to keep it current | Only the request for the latest release |
 
 Artist and song names from your local files are sent to the services above when a feature looks them up. The files

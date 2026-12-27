@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
@@ -454,9 +455,10 @@ fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Bool
     val src = remember { MutableInteractionSource() }
     val h = pressed(src)
     WarmOnPress(app, t, src)
+    val away = app.offline && !t.isRadio && remember(t.key, app.downloads.has(t)) { !app.playsOffline(t) }
     val openMenu = { app.menu = TrackMenu(list, i, view, removable, suggested, null) }
     Row(
-        Modifier.bleed(8.dp).height(ROW_H.dp).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
+        Modifier.bleed(8.dp).height(ROW_H.dp).alpha(if (away) 0.4f else 1f).clip(RoundedCornerShape(12.dp)).background(if (current) SELECTED else white((13 * h).toInt()))
             // in the queue a hold picks the song up; let go without moving it, and this tap still arrives
             .tap(src, onLong = openMenu.takeIf { longMenu }) { if (app.queueDrag != null) openMenu() else app.apply(RowAct.Play(i), list, view) }.padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -467,7 +469,10 @@ fun TrackRow(app: AppState, list: List<Track>, i: Int, view: View, current: Bool
         }
         Column(Modifier.weight(1f).padding(start = 14.dp, end = 12.dp)) {
             T(title, 16, if (current) app.accent else TEXT, SemiBold)
-            T(artist, 13, TEXT2, modifier = Modifier.padding(top = 2.dp))
+            Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (app.downloads.has(t)) FillIcon(Ic.ARROW_CIRCLE_DOWN, 13, MUTED)
+                T(artist, 13, TEXT2)
+            }
         }
         if (app.lib.isFav(t)) Box(Modifier.size(36.dp).tap { app.apply(RowAct.Fav(i), list, view) }, contentAlignment = Alignment.Center) { Heart(true, 16) }
         // one width for most lengths, so the hearts line up

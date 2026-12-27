@@ -29,6 +29,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -131,7 +132,8 @@ class Playback(ctx: Context) {
         val other = ResolvingDataSource.Factory(plain) { spec ->
             if (spec.uri.scheme != "server") spec else spec.withUri(Uri.parse(Subsonic.stream(spec.uri.lastPathSegment.orEmpty())))
         }
-        val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, other)))
+        // what you downloaded plays from its file, on both ways
+        val sources = Router(ProgressiveMediaSource.Factory { OrFile(ctx.filesDir, cached.createDataSource()) }, DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx) { OrFile(ctx.filesDir, other.createDataSource()) }))
         player = ExoPlayer.Builder(ctx, renderers(ctx, scope))
             .setMediaSourceFactory(sources)
             // a song starts on its first third of a second of sound; after a stall, more, so it doesn't stall again
@@ -162,6 +164,13 @@ class Playback(ctx: Context) {
     fun precache(id: String) {
         val spec = DataSpec.Builder().setUri("yt://$id").setKey(cacheKey(id)).setLength(HEAD_BYTES).build()
         runCatching { CacheWriter(cached.createDataSource(), spec, null, null).cache() }
+    }
+
+    /** A song that is whole in the replay cache, to read from there; null when it isn't. */
+    fun replayed(id: String): Pair<DataSource, DataSpec>? {
+        val key = cacheKey(id)
+        val size = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        return if (size > 0 && cache.isCached(key, 0, size)) cached.createDataSource() to DataSpec.Builder().setUri("yt://$id").setKey(key).setLength(size).build() else null
     }
 
     fun clearCache() = cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }

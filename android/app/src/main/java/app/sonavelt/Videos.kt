@@ -33,6 +33,8 @@ data class Clip(
     val seen: Long = 0,
     /** YouTube showed it as a Short */
     val short: Boolean = false,
+    /** It was live when it was listed. Not saved: by the next start it may be over */
+    @Transient val live: Boolean = false,
 ) {
     val isShort get() = short || length > 0 && length <= 60 || title.contains("#short", ignoreCase = true)
 
@@ -170,7 +172,7 @@ class VideoPage(
 )
 
 /** What a video can have, and its place in YouTube's filter. */
-val FEATURES = listOf("4K" to 14, "HD" to 4, "HDR" to 25, "Subtitles" to 5, "Creative Commons" to 6, "360°" to 15)
+val FEATURES = listOf("Live" to 8, "4K" to 14, "HD" to 4, "HDR" to 25, "Subtitles" to 5, "Creative Commons" to 6, "360°" to 15)
 val DATES = listOf("Any time", "Today", "This week", "This month", "This year")
 val LENGTHS = listOf("Any length", "Under 3 min", "3 to 20 min", "Over 20 min", "Over an hour")
 
@@ -631,7 +633,7 @@ fun short(n: Long): String {
 /** "1,848,951,425 views" as lists word it: "1.8B views". */
 fun brief(views: String): String = views.substringBefore(' ').replace(",", "").toLongOrNull()?.let { "${short(it)} ${views.substringAfter(' ')}" } ?: views
 
-/** A search result. Live streams and premieres have no length, and are left out: they can't be played yet. */
+/** A search result. One without a length that isn't live hasn't begun yet, and is left out. */
 private fun fromSearch(v: Any?): Clip? = Clip(
     id = (v["videoId"] as? String)?.takeIf(::isId) ?: return null,
     title = words(v["title"]),
@@ -640,14 +642,19 @@ private fun fromSearch(v: Any?): Clip? = Clip(
     avatar = largest(v["channelThumbnailSupportedRenderers"]["channelThumbnailWithLinkRenderer"]["thumbnail"]["thumbnails"]),
     views = words(v["shortViewCountText"]),
     age = words(v["publishedTimeText"]),
-    length = seconds(words(v["lengthText"])) ?: return null,
+    length = if (liveNow(v)) 0.0 else seconds(words(v["lengthText"])) ?: return null,
+    live = liveNow(v),
 )
+
+private fun liveNow(v: Any?) = items(v["badges"]).any { it["metadataBadgeRenderer"]["style"] == "BADGE_STYLE_TYPE_LIVE_NOW" }
 
 /** A related video, or one in any of YouTube's newer lists. */
 fun fromLockup(v: Any?): Clip? {
     if (v["contentType"] != "LOCKUP_CONTENT_TYPE_VIDEO") return null
     val id = (v["contentId"] as? String)?.takeIf(::isId) ?: return null
-    val length = under(v["contentImage"], "thumbnailBadgeViewModel").firstNotNullOfOrNull { (it["text"] as? String)?.let(::seconds) } ?: return null
+    val badges = under(v["contentImage"], "thumbnailBadgeViewModel")
+    val live = badges.any { it["badgeStyle"] == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" }
+    val length = if (live) 0.0 else badges.firstNotNullOfOrNull { (it["text"] as? String)?.let(::seconds) } ?: return null
     val meta = v["metadata"]["lockupMetadataViewModel"]
     var (channel, views, age) = listOf("", "", "")
     for (part in under(meta["metadata"], "metadataParts").flatMap(::items)) {
@@ -655,13 +662,14 @@ fun fromLockup(v: Any?): Clip? {
         val label = part["accessibilityLabel"] as? String ?: text
         when {
             label.endsWith(" ago") -> age = label
+            live && text.endsWith(" watching") -> views = text
             " view" in label || " view" in text -> views = if (" view" in text) text else "$text views"
             channel.isEmpty() -> channel = text
         }
     }
     // the still of a Short is cut in a way of its own
     val short = under(v["contentImage"], "url").any { "sqp=-oaymwF" in it.toString() }
-    return Clip(id, words(meta["title"]), channel, channelId(meta), largest(under(meta["image"], "sources").firstOrNull()), views, age, length, short = short)
+    return Clip(id, words(meta["title"]), channel, channelId(meta), largest(under(meta["image"], "sources").firstOrNull()), views, age, length, short = short, live = live)
 }
 
 fun parsePage(answer: JSONObject, id: String): VideoPage? {

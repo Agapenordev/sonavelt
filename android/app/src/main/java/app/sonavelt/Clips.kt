@@ -318,7 +318,7 @@ fun LazyListScope.ghostCards(width: Dp) {
 fun Still(app: AppState, c: Clip, radius: Int, modifier: Modifier, size: Int = ArtCache.CARD) = Box(modifier.aspectRatio(16 / 9f)) {
     ArtImage(still(c), radius, Modifier.fillMaxSize(), size)
     val seen = app.lib.watched.firstOrNull { it.id == c.id && it.length > 0 }?.let { (it.stopped / it.length).toFloat().coerceIn(0f, 1f) } ?: 0f
-    if (c.length > 0) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = if (seen > 0.005f) 14.dp else 6.dp).clip(RoundedCornerShape(5.dp)).background(black(200)).padding(horizontal = 6.dp, vertical = 2.dp)) { T(fmtTime(c.length), 12, TEXT, SemiBold) }
+    if (c.length > 0 || c.live) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = if (seen > 0.005f) 14.dp else 6.dp).clip(RoundedCornerShape(5.dp)).background(black(200)).padding(horizontal = 6.dp, vertical = 2.dp)) { T(if (c.live) "Live" else fmtTime(c.length), 12, TEXT, SemiBold) }
     if (seen > 0.005f) Canvas(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(6.dp).height(3.dp).clip(CircleShape).background(black(120))) {
         drawRect(white(110))
         drawRect(VIDEO_RED, size = Size(this.size.width * seen, this.size.height))

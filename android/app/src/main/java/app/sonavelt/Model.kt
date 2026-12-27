@@ -54,6 +54,8 @@ data class Settings(
     val motion: Boolean = true,
     val beat: Boolean = true,
     val uiScale: Float = 1f,
+    /** Your artists on Discover from A to Z, not those you play most first. */
+    val artistsByName: Boolean = false,
     /** Even out loudness between songs. */
     val level: Boolean = true,
     /** The equalizer's preset, as 0.10 and before kept it: it holds until the bands or the switch are touched. */
@@ -172,6 +174,8 @@ class Library(
     /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
     var pinned: MutableSet<String> = mutableSetOf(),
     var profile: Profile = Profile(),
+    /** Songs to keep on this phone, to play offline: here once they have a file (`Downloads`). */
+    val downloads: MutableList<Track> = mutableListOf(),
 ) {
     /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
     @Volatile @Transient var loadFailed = false

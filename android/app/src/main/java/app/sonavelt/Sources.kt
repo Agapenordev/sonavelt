@@ -23,6 +23,7 @@ import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeStreamLinkHandlerFactory
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.File
@@ -207,12 +208,13 @@ object YouTube {
      *  when it has none to give (a video for some countries only, or a new refusal): the extractor may know a way. */
     private fun quickUrl(id: String): String? = if (quickWorks) visionOs(id, ::bestAudio) else null
 
-    /** Where a video's pictures are, best first, and its sound, and what it has subtitles in. */
-    class Addresses(val pictures: List<Picture>, val sound: String, val captions: List<Caption> = emptyList())
+    /** Where a video's pictures are, best first, and its sound, and what it has subtitles in. A live stream has one list of all its parts instead. */
+    class Addresses(val pictures: List<Picture>, val sound: String, val captions: List<Caption> = emptyList(), val live: String? = null)
 
     fun video(id: String): Addresses {
-        if (quickWorks) runCatching { visionOs(id) { a -> bestAudio(a)?.let { sound -> bestVideo(a, QUALITY_MOST).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound, parseCaptions(a)) } } } }.getOrNull()?.let { return it }
+        if (quickWorks) runCatching { visionOs(id) { a -> liveList(a)?.let { Addresses(emptyList(), "", live = it) } ?: bestAudio(a)?.let { sound -> bestVideo(a, QUALITY_MOST).takeIf { it.isNotEmpty() }?.let { Addresses(it, sound, parseCaptions(a)) } } } }.getOrNull()?.let { return it }
         val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+        if (info.streamType == StreamType.LIVE_STREAM && !info.hlsUrl.isNullOrEmpty()) return Addresses(emptyList(), "", live = info.hlsUrl)
         val pictures = info.videoOnlyStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.height <= QUALITY_MOST }.sortedByDescending { it.height }.map { Picture(it.content, it.height) }
         if (pictures.isEmpty()) throw java.io.IOException("No picture for this video")
         // each language comes once for every format there is; without one named, YouTube sends the kind read here
@@ -274,7 +276,7 @@ object YouTube {
     }
 }
 
-private const val VISION_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+const val VISION_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
 /** Why a video didn't open, in words. */
 fun whyNot(e: Throwable) = when (e) {
@@ -290,6 +292,10 @@ fun bestAudio(player: JSONObject): String? {
         .filter { it.optString("mimeType").startsWith("audio/") && it.has("url") && !it.optBoolean("isDrc") && it.optJSONObject("audioTrack")?.optBoolean("audioIsDefault") != false }
         .maxByOrNull { it.optInt("averageBitrate", it.optInt("bitrate")) }?.getString("url")
 }
+
+/** The list of a broadcast that's on now. */
+fun liveList(player: JSONObject): String? =
+    if (player.optJSONObject("videoDetails")?.optBoolean("isLive") == true) player.optJSONObject("streamingData")?.optString("hlsManifestUrl")?.takeIf { it.startsWith("https://") } else null
 
 /** One picture of a video, as tall as "720p" says. */
 data class Picture(val url: String, val height: Int)

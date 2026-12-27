@@ -70,6 +70,7 @@ sealed interface View {
     data object Recent : View
     data object Heard : View
     data object Queue : View
+    data object Downloads : View
     data object Settings : View
     data class Playlist(val name: String) : View
     /** A playlist made for you, by its place in `Home.mixes`. */
@@ -193,6 +194,9 @@ fun recover(t: Track, online: Boolean, retries: Int) = when {
     t.isRadio && retries == 1 -> Recover.Move
     else -> Recover.Tell
 }
+
+/** The next song of the queue that can play without a connection. */
+fun nextOffline(queue: List<Track>, at: Int, plays: (Track) -> Boolean): Int? = (at + 1 until queue.size).firstOrNull { plays(queue[it]) }
 
 fun count(n: Int, word: String) = if (n == 1) "1 $word" else "$n ${word}s"
 
@@ -363,6 +367,11 @@ class AppState(val ctx: Context) {
     var syncReplace by mutableStateOf<(() -> Unit)?>(null)
     val listens = Listens(this)
     val server = MusicServer(this)
+    val downloads = Downloads(this)
+    /** Asks before these downloads go. */
+    var dropping by mutableStateOf<List<Track>?>(null)
+    /** Without a connection: what isn't on the phone can't play. */
+    var offline by mutableStateOf(false); private set
     private val syncClock = SyncClock()
     /** What another device was playing, as the relays have it; how far this one's own is there, and on its way there. */
     private var elsewhere by mutableStateOf<Playing?>(null)
@@ -412,6 +421,7 @@ class AppState(val ctx: Context) {
             override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = heardThrough()
             override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = heardThrough()
         }, null)
+        downloads.find(raw.downloads, sure = !raw.loadFailed)
         // pick up where you left off: last song loaded, paused, ready to start at once
         if (raw.settings.music) raw.recent.firstOrNull()?.let { t ->
             setQueue(listOf(t), 0, (raw.resume * 1000).toLong())
@@ -772,7 +782,11 @@ class AppState(val ctx: Context) {
         main.launch { try { work() } finally { busy.remove(tag) } }
     }
 
-    private fun online() = ctx.getSystemService(ConnectivityManager::class.java).activeNetwork != null
+    fun online() = ctx.getSystemService(ConnectivityManager::class.java).activeNetwork != null
+    /** On mobile data, or a Wi-Fi that counts what you use. */
+    fun metered() = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+
+    fun playsOffline(t: Track) = t.isLocal && !t.isServer || downloads.has(t) || t.isYouTube && playback.replayed(t.ref) != null
 
     suspend fun <T> io(f: () -> T): Result<T> = withContext(Dispatchers.IO) { runCatching(f) }
 
@@ -1106,7 +1120,7 @@ class AppState(val ctx: Context) {
 
     /** Look up the audio addresses of YouTube songs likely to play next, so they start at once. */
     fun warmUp(tracks: List<Track>, heads: Int = 3) {
-        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(2) // asked for many at once, YouTube refuses
+        val ids = tracks.filter { it.isYouTube && !downloads.has(it) }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(2) // asked for many at once, YouTube refuses
         if (ids.isEmpty() || warming.size >= 6 || YouTube.refusedLately) return
         warming += ids
         main.launch(warmers) {
@@ -1322,6 +1336,7 @@ class AppState(val ctx: Context) {
     fun apply(act: RowAct, list: List<Track>, from: View) {
         when (act) {
             is RowAct.Play -> when {
+                !online() && !list[act.i].isRadio && !playsOffline(list[act.i]) -> toast("Not downloaded. It plays again once you're online")
                 from == View.Queue -> { player.seekTo(act.i, 0); start() }
                 from in listOf(View.YouTube, View.Radio, View.NowPlaying) || list[act.i].isRadio -> playNow(list[act.i])
                 else -> playList(list, act.i)
@@ -1356,6 +1371,7 @@ class AppState(val ctx: Context) {
                 is View.Playlist -> { raw.playlists[from.name]?.let { pl -> pl.indexOfFirst { it.src == list[act.i].src }.takeIf { it >= 0 }?.let(pl::removeAt) }; changed() }
                 View.Favorites -> toggleFav(list[act.i])
                 View.Recent -> { raw.forget(list[act.i]); changed() }
+                View.Downloads -> downloads.remove(listOf(list[act.i]))
                 else -> {}
             }
         }
@@ -1794,6 +1810,8 @@ class AppState(val ctx: Context) {
         lastPos = position()
         tube.tick(open)
         if (++saveClock % 15 == 0) saveNow()
+        offline = !online()
+        if (saveClock % 10 == 0) downloads.tick()
         syncTick()
         if (asked != plays && lastPos >= 1 && player.isPlaying && !player.hasNextMediaItem() && keepsPlaying()) findSimilar()
         // Home has no reload button: while the app is on screen it brings new picks itself
@@ -1900,7 +1918,12 @@ class AppState(val ctx: Context) {
             retriedAt = now
             val why = error.cause?.message ?: error.errorCodeName
             when (recover(t, online(), retries++)) {
-                Recover.Wait -> { waitsForNet = true; toast("No internet connection") }
+                Recover.Wait -> {
+                    // about to begin: a downloaded song further down can play now. One that stopped halfway goes on later
+                    val at = if (position() < 1) nextOffline(queue, qpos, ::playsOffline) else null
+                    if (at != null) { player.seekTo(at, 0); player.prepare() } else waitsForNet = true
+                    toast(if (at != null) "Offline: playing what's downloaded" else "No internet connection")
+                }
                 Recover.Again -> {
                     if (t.isYouTube) YouTube.forget(t.ref)
                     // a station goes on from now, not from where it stopped: that part is gone

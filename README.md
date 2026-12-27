@@ -93,7 +93,7 @@ engine inside. The Android app is Kotlin.
 - **Find a song you heard on the radio.** Open **Heard on radio** to revisit tracks that stations identified while you listened.
 - **Follow the lyrics.** The current line lights up as the song plays. Select a line to jump straight to it.
 - **Let it play.** When the queue ends, similar songs follow. Choose **Play similar songs** on any song to start from that one, or turn it off with **Keep playing** in Settings.
-- **Listen offline.** On desktop, right-click a song and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
+- **Listen offline.** Right-click a song, or hold it on Android, and choose **Download for offline listening**, or use the download arrow on a playlist. Clearing the playback cache keeps your downloads.
 - **Make it yours.** The player takes its colors from the cover. Adjust the background, shape the sound with a ten-band equalizer tuned for your headphones, or turn on a private session to keep plays out of your history.
 
 On **Android**, control playback from your lock screen, notification or headphones.

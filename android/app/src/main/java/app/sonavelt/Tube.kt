@@ -91,7 +91,9 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Tracks
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
@@ -100,6 +102,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import java.io.File
@@ -479,7 +482,13 @@ class Tube(private val app: AppState) {
     private var found by mutableStateOf<YouTube.Addresses?>(null)
     /** The picture that's loaded, of those there are. */
     var picture by mutableStateOf<Picture?>(null); private set
-    val qualities get() = found?.pictures.orEmpty().map { it.height }.distinct()
+    val qualities get() = if (live) liveHeights else found?.pictures.orEmpty().map { it.height }.distinct()
+    /** A broadcast that's on now: no end, nowhere to go but now. */
+    val live get() = found?.live != null
+    private var liveHeights by mutableStateOf(emptyList<Int>())
+    private var liveHeight by mutableIntStateOf(0)
+    /** How tall the picture is that's loaded. */
+    val height get() = if (live) liveHeight else picture?.height ?: 0
     val captions get() = found?.captions.orEmpty()
     /** The subtitles that are on, and their words once loaded. */
     var caption by mutableStateOf<Caption?>(null); private set
@@ -564,7 +573,7 @@ class Tube(private val app: AppState) {
     /** Keep where the open video is, to go on from there next time. True when that's another place than before. */
     fun keepPlace(): Boolean {
         sinceKept = 0
-        val p = player ?: return false
+        val p = player?.takeIf { !live } ?: return false
         // nothing loaded yet: it isn't anywhere
         if (p.mediaItemCount == 0 || p.duration <= 0) return false
         return app.stoppedAt(clip?.id ?: return false, if (ended) duration() else position(), duration())
@@ -596,7 +605,8 @@ class Tube(private val app: AppState) {
     fun quality(height: Int) {
         app.lib.videoQuality = height
         app.changed()
-        if (found?.pictures?.let { pictureFor(it, height) } != picture) player?.let { prepare(it.currentPosition) }
+        if (live) player?.let(::limit)
+        else if (found?.pictures?.let { pictureFor(it, height) } != picture) player?.let { prepare(it.currentPosition) }
     }
 
     private fun load(at: Long, wait: Long = 0) {
@@ -612,7 +622,7 @@ class Tube(private val app: AppState) {
     }
 
     private fun item() = clip!!.let { c ->
-        MediaItem.Builder().setMediaId("yt:${c.id}").setUri(picture!!.url).setMediaMetadata(
+        MediaItem.Builder().setMediaId("yt:${c.id}").setUri(found?.live ?: picture!!.url).setMediaMetadata(
             MediaMetadata.Builder().setTitle(c.title).setArtist(c.channel).setArtworkUri(Uri.parse(coverUrls(c.id).first())).setIsPlayable(true).setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build(),
         ).build()
     }
@@ -620,6 +630,16 @@ class Tube(private val app: AppState) {
     /** The picture and the sound come as two files, played as one. */
     private fun prepare(at: Long) {
         val f = found ?: return
+        player?.setPlaybackSpeed(if (live) 1f else speed)
+        player?.let(::limit)
+        if (f.live != null) {
+            liveHeights = emptyList(); liveHeight = 0
+            player?.run {
+                setMediaSource(HlsMediaSource.Factory(DefaultHttpDataSource.Factory().setUserAgent(VISION_UA)).createMediaSource(item()), true)
+                prepare()
+            }
+            return
+        }
         val shows = pictureFor(f.pictures, app.lib.videoQuality) ?: return
         picture = shows
         fun source(url: String, item: MediaItem): ProgressiveMediaSource {
@@ -632,6 +652,22 @@ class Tube(private val app: AppState) {
         }
     }
 
+    /** The parts of a broadcast come in every quality: which it may take. */
+    private fun limit(p: ExoPlayer) {
+        val most = if (!live) Int.MAX_VALUE else app.lib.videoQuality.takeIf { it > 0 } ?: 720
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setMaxVideoSize(Int.MAX_VALUE, most).build()
+    }
+
+    /** Seconds a broadcast is ahead of what's on screen, after a pause; 0 while you're with it. */
+    fun behind(): Double {
+        val p = player?.takeIf { live && !it.currentTimeline.isEmpty } ?: return 0.0
+        val now = p.currentTimeline.getWindow(p.currentMediaItemIndex, Timeline.Window()).defaultPositionMs
+        return ((now - p.currentPosition) / 1000.0).takeIf { it > 15 } ?: 0.0
+    }
+
+    /** To what's happening now. */
+    fun goLive() { player?.run { seekToDefaultPosition(); play() } }
+
     fun toggle() {
         val p = player ?: return
         if (p.playWhenReady && error == null && !ended) return p.pause()
@@ -643,7 +679,7 @@ class Tube(private val app: AppState) {
     fun pause() { player?.pause() }
     fun position() = (player?.currentPosition ?: 0) / 1000.0
     fun duration() = player?.duration?.takeIf { it > 0 }?.div(1000.0) ?: clip?.length ?: 0.0
-    fun seek(secs: Double) { player?.seekTo((secs.coerceIn(0.0, maxOf(duration(), 0.0)) * 1000).toLong()) }
+    fun seek(secs: Double) { if (!live) player?.seekTo((secs.coerceIn(0.0, maxOf(duration(), 0.0)) * 1000).toLong()) }
     fun speed(v: Float) { speed = v; player?.setPlaybackSpeed(v) }
 
     /** Off screen only the sound is loaded. */
@@ -675,13 +711,19 @@ class Tube(private val app: AppState) {
             if (state != Player.STATE_IDLE) loading = state == Player.STATE_BUFFERING
             if (ended) along(1)?.let { app.stayAwake(); goOn(it) }
         }
-        override fun onVideoSizeChanged(size: VideoSize) { if (size.height > 0) aspect = size.width * size.pixelWidthHeightRatio / size.height }
+        override fun onVideoSizeChanged(size: VideoSize) { if (size.height > 0) { aspect = size.width * size.pixelWidthHeightRatio / size.height; liveHeight = size.height } }
+        override fun onTracksChanged(tracks: Tracks) {
+            if (live) liveHeights = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }.flatMap { g -> (0 until g.length).filter(g::isTrackSupported).map { g.getTrackFormat(it).height } }
+                .filter { it in 1..QUALITY_MOST }.distinct().sortedDescending()
+        }
         override fun onRenderedFirstFrame() { shown = true }
 
         override fun onPlayerError(e: PlaybackException) {
             val at = player?.currentPosition ?: 0
             val rest = found?.pictures.orEmpty() - setOfNotNull(picture)
             when {
+                // paused for longer than the broadcast is kept
+                e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> player?.run { seekToDefaultPosition(); prepare() }
                 // an address refused, which YouTube does at times for a moment, or run out after some hours
                 e.errorCode in 2000..2999 && again < 2 -> {
                     if ((e.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode == 403) YouTube.refusedQuickWay()
@@ -867,7 +909,7 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
                 if (tube.captions.isNotEmpty()) IconBtn(Ic.CLOSED_CAPTIONING, if (tube.caption != null) ON else TEXT, 44.dp, 20) { choosing = Choice.Subtitles }
                 if (tube.qualities.isNotEmpty()) IconBtn(Ic.GEAR_SIX, TEXT, 44.dp, 20) { choosing = Choice.Quality }
-                IconBtn(Ic.GAUGE, if (tube.speed != 1f) ON else TEXT, 44.dp, 20) { choosing = Choice.Speed }
+                if (!tube.live) IconBtn(Ic.GAUGE, if (tube.speed != 1f) ON else TEXT, 44.dp, 20) { choosing = Choice.Speed }
             }
             if (tube.error != null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 T(tube.error.orEmpty(), 15, TEXT, modifier = Modifier.padding(horizontal = 24.dp))
@@ -877,16 +919,19 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
                 }
             } else Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (tube.line != null && !full) 8.dp else 28.dp)) {
                 if (tube.line != null) IconBtn(Ic.SKIP_BACK, TEXT, 48.dp, 24) { tube.last() }
-                IconBtn(Ic.REWIND, TEXT, 48.dp, 24) { jump(-10) }
+                if (!tube.live) IconBtn(Ic.REWIND, TEXT, 48.dp, 24) { jump(-10) }
                 Box(Modifier.size(64.dp).tap { tube.toggle() }, contentAlignment = Alignment.Center) { if (wait) Spinner(36.dp, TEXT) else FillIcon(if (tube.playing) Ic.PAUSE else Ic.PLAY, 44, TEXT) }
-                IconBtn(Ic.FAST_FORWARD, TEXT, 48.dp, 24) { jump(10) }
+                if (!tube.live) IconBtn(Ic.FAST_FORWARD, TEXT, 48.dp, 24) { jump(10) }
                 if (tube.line != null) tube.along(1).let { next -> IconBtn(Ic.SKIP_FORWARD, if (next == null) MUTED else TEXT, 48.dp, 24) { next?.let(tube::goOn) } }
             }
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 12.dp)) {
                 val at = rememberVideoPosition(tube)
                 val length = tube.duration()
                 chapterAt(chapters, at)?.let { T(it.title, 13, TEXT) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (tube.live) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { LiveLabel(tube) }
+                    IconBtn(if (full) Ic.ARROWS_IN else Ic.ARROWS_OUT, TEXT, 44.dp, 20, resize)
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
                     T(fmtTime(at), 13, TEXT)
                     Box(Modifier.weight(1f).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                         Slider(if (length > 0) (at / length).toFloat() else 0f, VIDEO_RED) { tube.seek(it * tube.duration()); touched++ }
@@ -908,10 +953,21 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
         Choice.Quality -> {
             // this video may have less than what you chose on another
             val chosen = app.lib.videoQuality
-            Choices("Quality", listOf(0) + tube.qualities, if (chosen == 0) 0 else tube.picture?.height, { if (it != 0) "${it}p" else if (chosen == 0) "Auto (${tube.picture?.height}p)" else "Auto" }, tube::quality, done)
+            Choices("Quality", listOf(0) + tube.qualities, if (chosen == 0) 0 else tube.height, { if (it != 0) "${it}p" else if (chosen == 0) "Auto (${tube.height}p)" else "Auto" }, tube::quality, done)
         }
         Choice.Subtitles -> Choices("Subtitles", listOf(null) + tube.captions, tube.caption, { it?.name ?: "Off" }, tube::subtitles, done)
         null -> {}
+    }
+}
+
+/** "Live", or the way back there once it was paused. */
+@Composable
+private fun LiveLabel(tube: Tube) {
+    val behind by produceState(false, tube.clip) { while (true) { value = tube.behind() > 0; delay(500) } }
+    if (!behind) return T("Live", 13, TEXT, SemiBold)
+    Row(Modifier.tap { tube.goLive() }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        T("Back to live", 13, TEXT, SemiBold)
+        Icon(Ic.SKIP_FORWARD, 14, TEXT)
     }
 }
 
@@ -971,7 +1027,7 @@ fun VideoDock(app: AppState) {
         val at = rememberVideoPosition(tube)
         Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)) {
             val length = tube.duration()
-            if (length > 0) drawRect(VIDEO_RED, Offset.Zero, Size(size.width * (at / length).toFloat().coerceIn(0f, 1f), size.height))
+            if (length > 0 && !tube.live) drawRect(VIDEO_RED, Offset.Zero, Size(size.width * (at / length).toFloat().coerceIn(0f, 1f), size.height))
         }
     }
 }
