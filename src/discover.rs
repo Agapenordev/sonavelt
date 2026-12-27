@@ -179,13 +179,14 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
 /// Keep the filter and order together even with the queue open.
 fn discover_bar<T: Copy + PartialEq>(ui: &mut Ui, top: egui::Pos2, query: &mut String, hint: &str, order: &mut T, choices: &[(T, &str)]) -> bool {
     let before = *order;
-    let narrow = ui.available_width() < 840.0;
-    let y = if narrow { ui.cursor().top() } else { top.y + 28.0 };
-    let line = Rect::from_min_max(pos2(top.x, y), pos2(ui.max_rect().right() - 12.0, y + 40.0));
+    let narrow = ui.available_width() < 592.0;
+    let y = if narrow { ui.cursor().top() } else { top.y };
+    let left = if narrow { top.x } else { top.x + 152.0 };
+    let line = Rect::from_min_max(pos2(left, y), pos2(ui.max_rect().right() - 12.0, y + 40.0));
     let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
     let mut bar = ui.new_child(right);
     bar.spacing_mut().item_spacing.x = 12.0;
-    if line.width() < 452.0 {
+    if narrow && line.width() < 452.0 {
         let label = choices.iter().find(|c| c.0 == *order).unwrap().1;
         let text = if line.width() < 244.0 { icon::SORT_ASCENDING.to_owned() } else { format!("{label}  {}", icon::CARET_DOWN) };
         bar.menu_button(text, |ui| {
@@ -200,7 +201,7 @@ fn discover_bar<T: Copy + PartialEq>(ui: &mut Ui, top: egui::Pos2, query: &mut S
     } else {
         segmented(&mut bar, order, choices);
     }
-    let width = bar.available_width().min(220.0);
+    let width = if narrow { bar.available_width() } else { bar.available_width().min(220.0) };
     let edited = bar.add(input(query, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), width, 14.0)).changed();
     if narrow {
         ui.add_space(56.0);
@@ -467,19 +468,21 @@ impl App {
         }
     }
 
+    fn loading_songs(&self) -> bool {
+        self.busy.contains("home") || self.song_picks.artists.iter().take(self.song_picks.limit).any(|(key, _)| self.finding.contains(key))
+    }
+
+    pub(crate) fn next_songs(&mut self) {
+        if self.song_picks.limit < self.song_picks.artists.len() && !self.loading_songs() && !self.offline && !sources::refused_lately() {
+            self.song_picks.limit += ARTISTS_PER_BATCH;
+            self.more_songs(None);
+        }
+    }
+
     pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
         use library::SongOrder;
-        let loading = self.busy.contains("home") || self.song_picks.artists.iter().any(|(key, _)| self.finding.contains(key));
         let top = ui.cursor().min;
-        self.header(ui, "Songs", &count(self.songs.len(), "song"));
-        let width = ui.available_width();
-        let buttons_at = if width < 312.0 {
-            let pos = ui.cursor().min;
-            ui.add_space(60.0);
-            pos
-        } else {
-            top + vec2(124.0, 4.0)
-        };
+        self.header(ui, "Songs", "");
         let mut order = self.lib.settings.song_order;
         let choices = [(SongOrder::Picks, "For you"), (SongOrder::Title, "By title"), (SongOrder::Artist, "By artist")];
         if discover_bar(ui, top, &mut self.filter, "Filter songs", &mut order, &choices) {
@@ -490,23 +493,8 @@ impl App {
             }
             self.songs = song_results(&self.song_picks.all, &self.filter, order);
         }
-        let row = Rect::from_min_size(buttons_at, vec2(220.0, 48.0));
-        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(Align::Center)));
-        if !self.songs.is_empty() {
-            self.play_buttons(&mut buttons, View::Songs);
-        }
-        if loading {
-            buttons.add(egui::Spinner::new().size(16.0));
-        } else if self.song_picks.limit < self.song_picks.artists.len()
-            && !self.offline
-            && !sources::refused_lately()
-            && buttons.button(if width < 352.0 { "More" } else { "More songs" }).clicked()
-        {
-            self.song_picks.limit += ARTISTS_PER_BATCH;
-            self.more_songs(None);
-        }
         if self.songs.is_empty() {
-            if loading {
+            if self.loading_songs() {
                 return ghost_cards(ui, 2, false);
             }
             if !self.filter.trim().is_empty() {

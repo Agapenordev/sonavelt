@@ -3736,7 +3736,7 @@ impl App {
             compact: false,
         };
         let mut moved = None;
-        let act = if grid {
+        let (act, near_end) = if grid {
             let since = match which {
                 View::Radio => self.radio_since,
                 View::Songs => self.view_since,
@@ -3745,7 +3745,7 @@ impl App {
             let reset = which == View::Songs && std::mem::take(&mut self.song_picks.reset_scroll);
             card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since, reset)
         } else {
-            track_list(ui, list, &idx, &row, &mut self.art, &mut moved)
+            (track_list(ui, list, &idx, &row, &mut self.art, &mut moved), false)
         };
         if moved.is_some() {
             if let (Some((from, to)), View::Playlist(name)) = (moved, &which)
@@ -3796,6 +3796,9 @@ impl App {
                 self.apply(act, &list);
             }
             None => {}
+        }
+        if which == View::Songs && near_end && self.filter.trim().is_empty() {
+            self.next_songs();
         }
     }
 
@@ -3894,7 +3897,6 @@ impl App {
                 return;
             }
             let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
-                && (which != View::Songs || self.queue.iter().map(|t| &t.source).eq(list.iter().map(|t| &t.source)))
                 && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
             // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
             let saved = matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites).then(|| self.lib.all_downloaded(list)).flatten();
@@ -5237,9 +5239,13 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     act
 }
 
-/// Artwork cards: 16:9 for YouTube videos, square for radio stations.
+fn near_grid_end(visible: &std::ops::Range<usize>, rows: usize) -> bool {
+    visible.start > 0 && visible.end + 2 >= rows
+}
+
+/// Artwork cards: 16:9 for YouTube videos, square for songs and radio stations.
 /// `since`: when this list arrived; its cards fade and rise in, row by row.
-fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64, reset: bool) -> Option<RowAct> {
+fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64, reset: bool) -> (Option<RowAct>, bool) {
     let mut act = None;
     let gap = 20.0;
     let width = ui.available_width() - 12.0;
@@ -5251,13 +5257,15 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
     if reset {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let mut near_end = false;
     scroll.show_rows(ui, ch + gap, rows, |ui, range| {
+        near_end = near_grid_end(&range, rows);
         for row in range {
             let (band, _) = ui.allocate_exact_size(vec2(width, ch + gap), Sense::hover());
             for col in 0..cols {
                 let i = row * cols + col;
                 let Some(t) = list.get(i) else { break };
-                let k = rise(ui, since, row + col);
+                let k = rise(ui, since, row.min(3) + col);
                 let rect = Rect::from_min_size(band.min + vec2(col as f32 * (cw + gap), 12.0 * (1.0 - k)), vec2(cw, ch));
                 // opacity set and restored in place: a scope per card would add item spacing under every row
                 let o = ui.opacity();
@@ -5269,7 +5277,7 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
             }
         }
     });
-    act
+    (act, near_end)
 }
 
 /// How strongly placeholders show: a slow breath, so a page still loading doesn't look broken.
@@ -7893,6 +7901,15 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_prefetch_needs_a_scroll_and_two_or_fewer_rows_left() {
+        assert!(!near_grid_end(&(0..3), 3));
+        assert!(!near_grid_end(&(5..9), 12));
+        assert!(near_grid_end(&(6..10), 12));
+        assert!(near_grid_end(&(8..12), 12));
+        assert!(!near_grid_end(&(8..12), 30));
+    }
 
     /// Windows has fonts of its own for most of these.
     #[cfg(not(windows))]
