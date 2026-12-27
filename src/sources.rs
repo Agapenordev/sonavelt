@@ -1544,12 +1544,7 @@ pub fn radio_search(query: &str, by_tag: bool) -> Result<Vec<Track>, String> {
     let list: Vec<Value> = req.set("User-Agent", UA).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
     // a name search is a station you asked for; lists and genres should hold music only
     let stations: Vec<Track> = list.iter().filter(|s| !query.is_empty() && !by_tag || music_station(s)).filter_map(station).collect();
-    // radio-browser still lists some streams that have moved or died; check them all at once
-    let alive: Vec<bool> = std::thread::scope(|s| {
-        let jobs: Vec<_> = stations.iter().map(|t| s.spawn(move || stream_alive(&t.source))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or(None) != Some(false)).collect()
-    });
-    let stations: Vec<Track> = stations.into_iter().zip(alive).filter_map(|(t, ok)| ok.then_some(t)).collect();
+    let stations = playable_stations(stations);
     if let Some(file) = radio_list_file(query, by_tag)
         && let Ok(json) = serde_json::to_vec(&stations)
     {
@@ -1601,6 +1596,14 @@ fn station(s: &Value) -> Option<Track> {
         duration: None,
         art: (!art.is_empty()).then(|| art.join(" ")),
         album: None,
+    })
+}
+
+/// Radio-browser still lists some streams that have moved or died. Check them together, keeping the directory's order.
+fn playable_stations(stations: Vec<Track>) -> Vec<Track> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = stations.into_iter().map(|t| s.spawn(move || (stream_alive(&t.source) != Some(false)).then_some(t))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     })
 }
 
@@ -2264,6 +2267,13 @@ mod tests {
     }
 
     #[test]
+    fn radio_search_drops_unreachable_streams() {
+        // The resolver refuses this address without going out on the network.
+        let blocked = station(&serde_json::json!({"name": "Blocked", "url_resolved": "http://127.0.0.1/stream"})).unwrap();
+        assert!(playable_stations(vec![blocked]).is_empty());
+    }
+
+    #[test]
     fn talk_and_untagged_stations_are_not_music() {
         let tagged = |tags: &str| serde_json::json!({ "tags": tags });
         assert!(music_station(&tagged("club dance electronic house trance")));
@@ -2560,15 +2570,11 @@ mod net_tests {
 
     #[test]
     #[ignore]
-    fn radio_search_drops_dead_streams() {
+    fn radio_search_finds_live_stations() {
         let found = super::radio_search("lofi", true).unwrap();
         eprintln!("{} live lofi stations", found.len());
         assert!(found.len() > 10);
-        let dead = ["stream.0nlineradio.com/lo-fi", "0nlineradio.radioho.st/0r-lo-fi", "stream.epic-lounge.com/workday-lounge"];
-        for t in &found {
-            let super::Source::Radio(url) = &t.source else { continue };
-            assert!(!dead.iter().any(|d| url.contains(d)), "dead stream listed: {url}");
-        }
+        assert!(found.iter().any(|t| super::stream_alive(&t.source) == Some(true)));
     }
 
     #[test]

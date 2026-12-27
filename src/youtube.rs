@@ -333,11 +333,12 @@ impl Filter {
 }
 
 pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
+    let videos = || ask("search", json!({ "query": query, "params": filter.params() })).map(|a| fitting(found(&a), filter));
+    if filter != Filter::default() {
+        return videos().map(|f| Found { channels: vec![], ..f });
+    }
     let q = query.to_owned();
     let ask_channels = std::thread::spawn(move || {
-        if filter != Filter::default() {
-            return vec![];
-        }
         // a search for everything says whether a channel is meant; then there are more like it
         let of = |body| ask("search", body).map(|a| found(&a).channels).unwrap_or_default();
         let meant = of(json!({ "query": q }));
@@ -347,7 +348,7 @@ pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
         let mut seen = std::collections::HashSet::new();
         meant.into_iter().chain(more.into_iter().filter(known)).filter(|c| seen.insert(c.id.clone())).take(12).collect()
     });
-    let videos = ask("search", json!({ "query": query, "params": filter.params() })).map(|a| fitting(found(&a), filter));
+    let videos = videos();
     let channels = ask_channels.join().unwrap_or_default();
     videos.map(|f| Found { channels, ..f })
 }
@@ -1464,7 +1465,7 @@ mod tests {
         assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         let found = search("practical engineering", Filter::default()).unwrap();
         assert!(found.channels[0].id == id && found.channels.len() > 3);
-        let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1, unwatched: false }).unwrap();
+        let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1 << 2, unwatched: false }).unwrap();
         assert!(long.clips.len() >= 5 && long.clips.iter().all(|c| c.length > 1190.0), "{:?}", long.clips);
         assert!(topic("Science").unwrap().clips.len() >= 10);
         assert!(

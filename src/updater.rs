@@ -361,7 +361,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("sonavelt");
         std::fs::write(&exe, b"old").unwrap();
-        super::install(&super::Release { version: "test".into(), url, notes: vec![] }, &exe).unwrap();
+        super::install(&super::Release { version: super::VERSION.into(), url, notes: vec![] }, &exe).unwrap();
         let new = std::fs::read(&exe).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(new.starts_with(b"\x7fELF") && new.len() > 1 << 20);
