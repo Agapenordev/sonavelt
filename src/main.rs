@@ -85,6 +85,8 @@ const GENRES: &[(&str, &str)] = &[
 const ROW_H: f32 = 56.0;
 /// A song's line under its album's cover.
 const COMPACT_H: f32 = 30.0;
+/// The line of buttons in a collection's header.
+const HEAD_BUTTONS: f32 = 40.0;
 /// Seconds from which a track counts as a mix or set, whose place is remembered.
 const LONG: f64 = 20.0 * 60.0;
 /// What each program Sonavelt plays through does, for the install screen.
@@ -3615,11 +3617,35 @@ impl App {
             .find(|&s| p.layout_no_wrap(title.to_owned(), FontId::new(s, semibold()), TEXT).size().x <= room)
             .unwrap_or(40.0);
         let x = cover.right() + 28.0;
-        let y = cover.bottom() - big * 1.15;
+        // the buttons go under it, level with the cover's foot
+        let y = cover.bottom() - HEAD_BUTTONS - 16.0 - big * 1.15;
         text(p, pos2(x, y), title, big, TEXT, room, semibold());
         text(p, pos2(x, y - 20.0), kind, 13.0, TEXT2, room, FontFamily::Proportional);
         ui.add_space(24.0);
         ui.interact(r, ui.id().with(("cover_header", title)), Sense::click())
+    }
+
+    /// A collection's buttons, under its name, with the filter at the end of their line; or on lines of their own, without a
+    /// cover to stand beside and where the window is too narrow.
+    fn head_buttons(&mut self, ui: &mut Ui, head: &egui::Response, filter: bool, buttons: impl FnOnce(&mut Self, &mut Ui)) {
+        let r = head.rect;
+        let beside = r.height() >= 168.0;
+        let line = Rect::from_min_max(pos2(r.left() + r.height() + 28.0, r.bottom() - HEAD_BUTTONS), r.right_bottom());
+        let mut own = (!beside).then(|| ui.available_rect_before_wrap()).map(|a| Rect::from_min_size(a.min, vec2(a.width(), HEAD_BUTTONS)));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(own.unwrap_or(line)).layout(egui::Layout::left_to_right(Align::Center)));
+        bar.spacing_mut().item_spacing.x = 8.0;
+        buttons(self, &mut bar);
+        if filter && bar.available_width() >= 240.0 {
+            filter_box(&mut bar, &mut self.filter);
+        } else if filter {
+            let top = ui.cursor().min + vec2(0.0, if beside { 0.0 } else { HEAD_BUTTONS + 12.0 });
+            let below = Rect::from_min_size(top, vec2(ui.available_width(), HEAD_BUTTONS));
+            filter_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(below)), &mut self.filter);
+            own = Some(own.map_or(below, |o| o.union(below)));
+        }
+        if let Some(own) = own {
+            ui.add_space(own.height() + 20.0);
+        }
     }
 
     fn list(&mut self, ui: &mut Ui, which: View) {
@@ -3918,7 +3944,7 @@ impl App {
                     self.play_list(songs(self), 0);
                 }
             }
-            if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 40.0)).on_hover_text("Shuffle play").clicked() {
+            if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 36.0)).on_hover_text("Shuffle play").clicked() {
                 // turns shuffle on and starts anywhere in the list
                 let list = songs(self);
                 let start = (seed() % list.len().max(1) as u64) as usize;
@@ -3942,7 +3968,7 @@ impl App {
         } else {
             "Save to your library"
         };
-        if !soft(ui, |ui| heart_btn(ui, kept, 40.0)).on_hover_text(tip).clicked() {
+        if !soft(ui, |ui| heart_btn(ui, kept, 36.0)).on_hover_text(tip).clicked() {
             return;
         }
         if own {
@@ -4640,12 +4666,11 @@ impl App {
                 self.list(ui, View::Radio);
             }
             View::Favorites => {
-                self.cover_header(ui, (icon::HEART, FAVORITES_TILE), &[], "Playlist", "Favorites", &count(self.lib.favorites.len(), "song"));
-                ui.horizontal(|ui| {
-                    self.play_buttons(ui, View::Favorites);
-                    filter_box(ui, &mut self.filter);
+                let head = self.cover_header(ui, (icon::HEART, FAVORITES_TILE), &[], "Playlist", "Favorites", &count(self.lib.favorites.len(), "song"));
+                let any = !self.lib.favorites.is_empty();
+                self.head_buttons(ui, &head, any, |app, ui| {
+                    app.play_buttons(ui, View::Favorites);
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Favorites);
             }
             View::Artist(name) => self.artist_page(ui, &name),
@@ -4687,31 +4712,26 @@ impl App {
                 let kind = if self.lib.pinned.contains(&name) { "Pinned playlist" } else { "Playlist" };
                 let head = self.cover_header(ui, (icon::PLAYLIST, white(24)), &covers, kind, &name, &meta);
                 self.playlist_menu(&head, &name);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    self.play_buttons(ui, View::Playlist(name.clone()));
-                    if soft(ui, |ui| icon_btn(ui, icon::PLUS, None, 40.0)).on_hover_text("Add songs").clicked() {
-                        self.picker = Some(name.clone());
-                        self.pick_query.clear();
-                    }
+                self.head_buttons(ui, &head, count > 0, |app, ui| {
                     if count > 0 {
-                        filter_box(ui, &mut self.filter);
+                        app.play_buttons(ui, View::Playlist(name.clone()));
+                    }
+                    if soft(ui, |ui| icon_btn(ui, icon::PLUS, None, 36.0)).on_hover_text("Add songs").clicked() {
+                        app.picker = Some(name.clone());
+                        app.pick_query.clear();
                     }
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Playlist(name.clone()));
                 self.suggestions(ui, &name);
             }
             View::Mix(i) => {
                 let Some(mix) = self.home.mixes.get(i).cloned() else { return self.set_view(View::Home) };
                 let covers: Vec<Track> = mix.tracks.iter().take(4).cloned().collect();
-                self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
-                ui.horizontal(|ui| {
-                    self.play_buttons(ui, View::Mix(i));
-                    self.keep_button(ui, &mix.title, &mix.tracks);
-                    filter_box(ui, &mut self.filter);
+                let head = self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
+                self.head_buttons(ui, &head, true, |app, ui| {
+                    app.play_buttons(ui, View::Mix(i));
+                    app.keep_button(ui, &mix.title, &mix.tracks);
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Mix(i));
             }
         }
@@ -5169,7 +5189,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     if is_cur {
         viz::eq(p, num - vec2(4.0, 0.0), t_now, c.level, c.playing, c.accent);
     } else if hover > 0.5 {
-        p.text(num, egui::Align2::RIGHT_CENTER, fill::PLAY, FontId::new(14.0, filled()), TEXT);
+        p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY_FULL, FontId::proportional(14.0), TEXT);
     } else {
         p.text(num, egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(12.0), MUTED);
     }
@@ -5692,13 +5712,13 @@ fn soft(ui: &mut Ui, button: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Re
 
 /// The large round play button of a collection page.
 fn round_play(ui: &mut Ui, accent: Color32, pause: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-    let rad = if resp.is_pointer_button_down_on() { 23.0 } else { 24.0 + 1.0 * h };
+    let rad = if resp.is_pointer_button_down_on() { 19.0 } else { 20.0 + 1.0 * h };
     let p = ui.painter();
     p.circle_filled(r.center(), rad, accent);
-    play_glyph(p, r.center(), 20.0, INK, pause);
+    play_glyph(p, r.center(), 18.0, INK, pause);
     resp
 }
 
@@ -5782,9 +5802,7 @@ fn play_btn(ui: &mut Ui, playing: bool, loading: bool) -> egui::Response {
         let pts: Vec<egui::Pos2> = (0..20).map(|i| r.center() + Vec2::angled(t * 5.0 + i as f32 * 0.22) * 8.0).collect();
         p.add(egui::Shape::line(pts, Stroke::new(2.0, INK)));
     } else {
-        let ic = if playing { fill::PAUSE } else { fill::PLAY };
-        let nudge = if playing { 0.0 } else { 1.0 }; // optical centering of the triangle
-        p.text(r.center() + vec2(nudge, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::new(20.0, filled()), INK);
+        play_glyph(p, r.center(), 21.0, INK, playing);
     }
     resp
 }
@@ -5998,7 +6016,11 @@ fn play_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, color: Color32, pause: b
         // a triangle's middle is a third of its width from the flat side
         let w = h * 0.87;
         let x = c.x - w / 3.0;
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, c.y - h / 2.0), pos2(x + w, c.y), pos2(x, c.y + h / 2.0)], color, Stroke::NONE));
+        // its corners a little round, like the icons'
+        let k = h * 0.13;
+        let corners = [(pos2(x + k, c.y - h / 2.0 + k), 6), (pos2(x + w - k, c.y), 10), (pos2(x + k, c.y + h / 2.0 - k), 14)];
+        let edge = corners.iter().flat_map(|&(at, first)| (first..first + 5).map(move |i| at + Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0) * k));
+        p.add(egui::Shape::convex_polygon(edge.collect(), color, Stroke::NONE));
     }
 }
 

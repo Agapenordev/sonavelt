@@ -828,12 +828,10 @@ impl App {
         let Some((name, artist)) = own_album(&self.local_albums, first).map(|a| (a.name.clone(), a.meta.clone())) else { return };
         let cover: Vec<Track> = self.songs.iter().take(1).cloned().collect();
         let meta = format!("{artist} · {}", count(self.songs.len(), "song"));
-        self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &cover, "Album", &name, &meta);
-        ui.horizontal(|ui| {
-            self.play_buttons(ui, View::OwnAlbum(first.to_owned()));
-            filter_box(ui, &mut self.filter);
+        let head = self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &cover, "Album", &name, &meta);
+        self.head_buttons(ui, &head, true, |app, ui| {
+            app.play_buttons(ui, View::OwnAlbum(first.to_owned()));
         });
-        ui.add_space(20.0);
         self.list(ui, View::OwnAlbum(first.to_owned()));
     }
 
@@ -843,7 +841,7 @@ impl App {
         let artist = release.as_ref().map(|a| a.artist.clone()).or_else(|| self.songs.first().map(song_artist)).unwrap_or_default();
         let kind = release.as_ref().map_or("Album", |a| a.kind.as_str());
         let meta = if self.songs.is_empty() { artist } else { format!("{artist} · {}", count(self.songs.len(), "song")) };
-        self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &covers, kind, name, &meta);
+        let head = self.cover_header(ui, (icon::VINYL_RECORD, white(24)), &covers, kind, name, &meta);
         if self.songs.is_empty() && release.is_some() {
             if self.busy.contains("album") {
                 ui.add_space(64.0);
@@ -859,14 +857,12 @@ impl App {
             }
             return;
         }
-        ui.horizontal(|ui| {
-            self.play_buttons(ui, View::Album(name.to_string()));
+        self.head_buttons(ui, &head, true, |app, ui| {
+            app.play_buttons(ui, View::Album(name.to_string()));
             if release.is_some() {
-                self.keep_button(ui, name, &self.songs.clone());
+                app.keep_button(ui, name, &app.songs.clone());
             }
-            filter_box(ui, &mut self.filter);
         });
-        ui.add_space(20.0);
         self.list(ui, View::Album(name.to_string()));
     }
 

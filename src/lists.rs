@@ -444,21 +444,21 @@ impl App {
                 if round_play(ui, TEXT, false).on_hover_text("Play all").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), false));
                 }
-                if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, None, 40.0)).on_hover_text("Shuffle").clicked() {
+                if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, None, 36.0)).on_hover_text("Shuffle").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), true));
                 }
             }
             match view {
                 View::LinkedList(id) => {
-                    if soft(ui, |ui| heart_btn(ui, false, 40.0)).on_hover_text("Save playlist").clicked() {
+                    if soft(ui, |ui| heart_btn(ui, false, 36.0)).on_hover_text("Save playlist").clicked() {
                         *act = Some(Do::KeepLinked(id.clone()));
                     }
                 }
                 View::VideoList(id) => {
-                    if soft(ui, |ui| icon_btn(ui, icon::PENCIL_SIMPLE, None, 40.0)).on_hover_text("Rename").clicked() {
+                    if soft(ui, |ui| icon_btn(ui, icon::PENCIL_SIMPLE, None, 36.0)).on_hover_text("Rename").clicked() {
                         *act = Some(Do::NameList(Some(id.clone())));
                     }
-                    if soft(ui, |ui| icon_btn(ui, icon::TRASH, None, 40.0)).on_hover_text("Delete playlist").clicked() {
+                    if soft(ui, |ui| icon_btn(ui, icon::TRASH, None, 36.0)).on_hover_text("Delete playlist").clicked() {
                         *act = Some(Do::DeleteList(id.clone()));
                     }
                 }

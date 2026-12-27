@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Makes assets/fonts/Icons.ttf and src/icon.rs: the Lucide icons the app uses, under the names below.
 
-To add one, add its line here and run (needs `pip install fonttools`):
+Shuffle and repeat are drawn here, with solid arrowheads: Lucide's are crowded at 18 px. To add one of Lucide's, add its line here and run (needs `pip install fonttools`):
     curl -L $(curl -s https://registry.npmjs.org/lucide-static/latest | jq -r .dist.tarball) | tar xz package/font
     packaging/icons.py package/font
 """
+import math
 import re
 import sys
 from pathlib import Path
@@ -90,10 +91,7 @@ PROHIBIT ban
 PUSH_PIN pin
 QUEUE list-video
 RADIO radio-tower
-REPEAT repeat
-REPEAT_ONCE repeat-1
 REWIND rewind
-SHUFFLE shuffle
 SIDEBAR_SIMPLE panel-left
 SKIP_BACK skip-back
 SKIP_FORWARD skip-forward
@@ -142,10 +140,72 @@ def outline(name, only_first=False):
 
 
 made = {".notdef": TTGlyphPen(None).glyph()} | {name: outline(name) for name in new}
-# the heart of a song you kept: the outline's outer edge, filled
-made["heart-full"] = outline("heart", only_first=True)
-new["heart-full"] = FIRST + len(new)
 size = font["head"].unitsPerEm
+
+
+def curve(a, b, c, d):
+    """Points along a cubic curve."""
+    along = [i / 16 for i in range(17)]
+    return [tuple((1 - t) ** 3 * p + 3 * (1 - t) ** 2 * t * q + 3 * (1 - t) * t * t * r + t**3 * s for p, q, r, s in zip(a, b, c, d)) for t in along]
+
+
+def stroke(points, half=1.0):
+    """A line's edge, with round ends."""
+    points = [p for i, p in enumerate(points) if i == 0 or math.dist(p, points[i - 1]) > 1e-6]
+
+    def side(line):
+        for i, (x, y) in enumerate(line):
+            before, after = line[max(i - 1, 0)], line[min(i + 1, len(line) - 1)]
+            turn = math.atan2(after[1] - before[1], after[0] - before[0]) + math.pi / 2
+            yield x + half * math.cos(turn), y + half * math.sin(turn)
+        for step in range(1, 8):
+            yield x + half * math.cos(turn - math.pi * step / 8), y + half * math.sin(turn - math.pi * step / 8)
+
+    return [*side(points), *side(points[::-1])]
+
+
+def drawn(*edges):
+    pen = TTGlyphPen(None)
+    for edge in edges:
+        area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(edge, edge[1:] + edge[:1]))
+        # all the same way round, so where they cross stays filled; 24 to the em, y down
+        edge = [(round(x * size / 24), round((24 - y) * size / 24)) for x, y in (edge if area > 0 else edge[::-1])]
+        pen.moveTo(edge[0])
+        for point in edge[1:]:
+            pen.lineTo(point)
+        pen.closePath()
+    return pen.glyph()
+
+
+def head(x, y, way):
+    """An arrowhead with its flat side at x, its corners rounded a little."""
+    corners = [((0, -3.2), 6), ((4.4, 0), 10), ((0, 3.2), 2)]
+    turns = [(cx + 0.6 * math.cos(math.tau * i / 12), cy + 0.6 * math.sin(math.tau * i / 12)) for (cx, cy), first in corners for i in range(first, first + 5)]
+    return [(x + dx * way, y + dy) for dx, dy in turns]
+
+
+loop = [
+    stroke([(3.5, 11.5), (3.5, 10.5), *curve((3.5, 10.5), (3.5, 8), (5, 6.5), (7.5, 6.5)), (17, 6.5)]),
+    head(17, 6.5, 1),
+    stroke([(20.5, 12.5), (20.5, 13.5), *curve((20.5, 13.5), (20.5, 16), (19, 17.5), (16.5, 17.5)), (7, 17.5)]),
+    head(7, 17.5, -1),
+]
+own = {
+    # the heart of a song you kept and the play button's triangle: the outline's outer edge, filled
+    "HEART_FULL": outline("heart", only_first=True),
+    "PLAY_FULL": outline("play", only_first=True),
+    "REPEAT": drawn(*loop),
+    "REPEAT_ONCE": drawn(*loop, stroke([(10.9, 10.7), (12.4, 9.8)], 0.8), stroke([(12.4, 9.8), (12.4, 14.2)], 0.8)),
+    "SHUFFLE": drawn(
+        stroke([(2.5, 17.5), (4, 17.5), *curve((4, 17.5), (11.5, 17.5), (9.5, 6.5), (17, 6.5))]),
+        head(17, 6.5, 1),
+        stroke([(2.5, 6.5), (4, 6.5), *curve((4, 6.5), (11.5, 6.5), (9.5, 17.5), (17, 17.5))]),
+        head(17, 17.5, 1),
+    ),
+}
+for name, glyph in own.items():
+    made[name] = glyph
+    new[name] = FIRST + len(new)
 build = FontBuilder(size, isTTF=True)
 build.setupGlyphOrder(list(made))
 build.setupCharacterMap({code: name for name, code in new.items()})
@@ -158,7 +218,7 @@ build.setupPost(keepGlyphNames=False)
 build.save(root / "assets/fonts/Icons.ttf")
 
 lines = [
-    "//! The app's icons, from Lucide, and the logos of other places, which only Phosphor has. Written by `packaging/icons.py`.",
+    "//! The app's icons, from Lucide but for the last few, and the logos of other places, which only Phosphor has. Written by `packaging/icons.py`.",
     "",
     "pub use egui_phosphor::regular::{",
     "    DISCORD_LOGO, FACEBOOK_LOGO, GITHUB_LOGO, INSTAGRAM_LOGO, LINKEDIN_LOGO, PATREON_LOGO, PAYPAL_LOGO, REDDIT_LOGO, SOUNDCLOUD_LOGO, SPOTIFY_LOGO,",
@@ -167,5 +227,5 @@ lines = [
     "",
 ]
 lines += [f'pub const {name}: &str = "\\u{{{new[lucide]:X}}}";' for name, lucide in icons]
-lines += ["/// The heart, filled.", f'pub const HEART_FULL: &str = "\\u{{{new["heart-full"]:X}}}";']
+lines += [f'pub const {name}: &str = "\\u{{{new[name]:X}}}";' for name in own]
 (root / "src/icon.rs").write_text("\n".join(lines) + "\n")
