@@ -4,7 +4,7 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
-## 0.11.0
+## 0.10.1
 
 - Sonavelt for Mac, as a beta: for Macs with an M1 or newer, from the releases page or sonavelt.org. There's no menu bar icon and no media keys yet
 - When YouTube refuses to send a song or a video, the app says so instead of an unclear error
@@ -13,6 +13,7 @@ with `- `.
 - Sharper pictures: the covers on Home, and the logos of many radio stations
 - Now playing opens with the sharp cover right away, instead of swapping it in while you look
 - A video its channel blocks in your country says so
+- Videos and posts no longer have an Open on YouTube button. Copy link is still there
 
 ## 0.10.0
 
