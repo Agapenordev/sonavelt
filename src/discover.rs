@@ -176,37 +176,50 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
     out
 }
 
-/// Keep the filter and order together even with the queue open.
+/// The filter beside a page's title, and the button for its order at its right; on a line of their own where the title leaves no room.
 fn discover_bar<T: Copy + PartialEq>(ui: &mut Ui, top: egui::Pos2, query: &mut String, hint: &str, order: &mut T, choices: &[(T, &str)]) -> bool {
     let before = *order;
-    let narrow = ui.available_width() < 592.0;
+    let narrow = ui.available_width() < 340.0;
     let y = if narrow { ui.cursor().top() } else { top.y };
     let left = if narrow { top.x } else { top.x + 152.0 };
     let line = Rect::from_min_max(pos2(left, y), pos2(ui.max_rect().right() - 12.0, y + 40.0));
     let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
     let mut bar = ui.new_child(right);
-    bar.spacing_mut().item_spacing.x = 12.0;
-    if narrow && line.width() < 452.0 {
-        let label = choices.iter().find(|c| c.0 == *order).unwrap().1;
-        let text = if line.width() < 244.0 { icon::SORT_ASCENDING.to_owned() } else { format!("{label}  {}", icon::CARET_DOWN) };
-        bar.menu_button(text, |ui| {
-            for &(value, name) in choices {
-                if ui.selectable_value(order, value, name).clicked() {
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .on_hover_text(format!("Sort: {label}"));
-    } else {
-        segmented(&mut bar, order, choices);
-    }
+    order_button(&mut bar, order, choices);
     let width = if narrow { bar.available_width() } else { bar.available_width().min(220.0) };
     let edited = bar.add(input(query, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), width, 14.0)).changed();
     if narrow {
         ui.add_space(56.0);
     }
     edited || before != *order
+}
+
+/// An icon that opens the orders a page can have; they grow out of it.
+fn order_button<T: Copy + PartialEq>(ui: &mut Ui, order: &mut T, choices: &[(T, &str)]) {
+    let now = choices.iter().find(|c| c.0 == *order).map_or("", |c| c.1);
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Sort: {now}")));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let h = ui.ctx().animate_bool_with_time(resp.id, open || resp.hovered() || resp.has_focus(), 0.15);
+    let grown = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("open"), open, 0.18, egui::emath::easing::cubic_out);
+    ui.painter().rect_filled(r, 8, white(16 + (18.0 * h) as u8));
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon::SORT_ASCENDING, FontId::proportional(18.0), lerp(TEXT2, TEXT, h));
+    let menu = egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).gap(8.0).show(|ui| {
+        for &(value, name) in choices {
+            if clips::ticked(ui, name, value == *order) {
+                *order = value;
+            }
+        }
+    });
+    if let Some(menu) = menu {
+        let corner = menu.response.rect.right_top().to_vec2();
+        let k = 0.8 + 0.2 * grown;
+        ui.ctx().transform_layer_shapes(menu.response.layer_id, egui::emath::TSTransform::new(corner * (1.0 - k), k));
+    }
+    if !open {
+        resp.on_hover_text(format!("Sort: {now}"));
+    }
 }
 
 #[derive(Default)]
@@ -481,8 +494,10 @@ impl App {
 
     pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
         use library::SongOrder;
+        ui.add_space(20.0);
         let top = ui.cursor().min;
         self.header(ui, "Songs", "");
+        ui.add_space(16.0);
         let mut order = self.lib.settings.song_order;
         let choices = [(SongOrder::Picks, "For you"), (SongOrder::Title, "By title"), (SongOrder::Artist, "By artist")];
         if discover_bar(ui, top, &mut self.filter, "Filter songs", &mut order, &choices) {
@@ -539,6 +554,7 @@ impl App {
 
     pub(crate) fn artists_page(&mut self, ui: &mut Ui) {
         let yours = self.yours();
+        ui.add_space(20.0);
         let top = ui.cursor().min;
         self.header(ui, "Artists", "");
         let mut by_name = self.lib.settings.artists_by_name;
@@ -737,6 +753,7 @@ impl App {
     }
 
     pub(crate) fn albums_page(&mut self, ui: &mut Ui) {
+        ui.add_space(20.0);
         let top = ui.cursor().min;
         self.header(ui, "Albums", "");
         let settings = &mut self.lib.settings;
