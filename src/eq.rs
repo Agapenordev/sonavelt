@@ -612,7 +612,8 @@ impl App {
                     }
                     if self.lib.settings.eq_heard() {
                         let hold = icon_btn(ui, icon::EAR, self.desk.bare.then_some(TEXT), 32.0).on_hover_text("Hold to hear it without");
-                        self.desk.bare = hold.is_pointer_button_down_on();
+                        // as a drag too: egui lets go of a click that is held for long
+                        self.desk.bare = hold.interact(Sense::drag()).is_pointer_button_down_on();
                     }
                     let mut free = self.lib.settings.eq_free;
                     segmented(ui, &mut free, &[(false, "Bands"), (true, "Points")]);
