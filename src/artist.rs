@@ -481,9 +481,7 @@ impl App {
         ui.set_opacity(k);
 
         // its name, and the button that plays just these songs
-        let here = !songs.is_empty()
-            && self.queue.first().map(|t| &t.source) == songs.first().map(|t| &t.source)
-            && self.current.as_ref().is_some_and(|c| songs.iter().any(|t| t.source == c.source));
+        let here = self.plays(songs);
         let btn = Rect::from_min_size(r.min + vec2(0.0, 20.0), Vec2::splat(48.0));
         let sense = if songs.is_empty() { Sense::hover() } else { Sense::click() };
         let play = ui.interact(btn, ui.id().with("play"), sense).on_hover_cursor(egui::CursorIcon::PointingHand);

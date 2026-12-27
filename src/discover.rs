@@ -180,14 +180,15 @@ fn group(songs: &[Track], by: impl Fn(&Track) -> Option<(String, String)>) -> Ve
 fn discover_bar<T: Copy + PartialEq>(ui: &mut Ui, top: egui::Pos2, query: &mut String, hint: &str, order: &mut T, choices: &[(T, &str)]) -> bool {
     let before = *order;
     let narrow = ui.available_width() < 340.0;
-    let y = if narrow { ui.cursor().top() } else { top.y };
+    // level with the middle of the title's letters
+    let y = if narrow { ui.cursor().top() } else { top.y.round() + 1.0 };
     let left = if narrow { top.x } else { top.x + 152.0 };
     let line = Rect::from_min_max(pos2(left, y), pos2(ui.max_rect().right() - 12.0, y + 40.0));
     let right = egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(Align::Center));
     let mut bar = ui.new_child(right);
     order_button(&mut bar, order, choices);
     let width = if narrow { bar.available_width() } else { bar.available_width().min(220.0) };
-    let edited = bar.add(input(query, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), width, 14.0)).changed();
+    let edited = tall_input(&mut bar, query, hint, vec2(width, 36.0)).changed();
     if narrow {
         ui.add_space(56.0);
     }
@@ -494,7 +495,7 @@ impl App {
 
     pub(crate) fn songs_page(&mut self, ui: &mut Ui) {
         use library::SongOrder;
-        ui.add_space(20.0);
+        ui.add_space(32.0);
         let top = ui.cursor().min;
         self.header(ui, "Songs", "");
         ui.add_space(16.0);
@@ -554,7 +555,7 @@ impl App {
 
     pub(crate) fn artists_page(&mut self, ui: &mut Ui) {
         let yours = self.yours();
-        ui.add_space(20.0);
+        ui.add_space(32.0);
         let top = ui.cursor().min;
         self.header(ui, "Artists", "");
         let mut by_name = self.lib.settings.artists_by_name;
@@ -753,7 +754,7 @@ impl App {
     }
 
     pub(crate) fn albums_page(&mut self, ui: &mut Ui) {
-        ui.add_space(20.0);
+        ui.add_space(32.0);
         let top = ui.cursor().min;
         self.header(ui, "Albums", "");
         let settings = &mut self.lib.settings;

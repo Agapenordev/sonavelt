@@ -1040,6 +1040,12 @@ impl App {
         self.start();
     }
 
+    /// Whether this list is what's playing, in whatever order.
+    fn plays(&self, list: &[Track]) -> bool {
+        self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source))
+            && same_songs(list, self.queue.iter().filter(|t| self.follow.added.is_empty() || !self.follow.added.contains(&t.key())))
+    }
+
     fn toggle_shuffle(&mut self) {
         match self.shuffle.take() {
             None => {
@@ -3968,8 +3974,7 @@ impl App {
             if list.is_empty() {
                 return;
             }
-            let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
-                && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
+            let here = self.plays(list);
             if round_play(ui, accent, here && self.playing()).on_hover_text(if here { "Play or pause" } else { "Play" }).clicked() {
                 if here {
                     self.toggle_play();
@@ -4965,6 +4970,13 @@ fn song_input(lib: &Library, warm: &mut HashMap<String, (sources::Address, Insta
     })
 }
 
+/// Whether the queue is mostly this list's songs and the other way around: it can be shuffled, or a few changed since.
+fn same_songs<'a>(list: &[Track], queue: impl Iterator<Item = &'a Track>) -> bool {
+    let list: HashSet<&Source> = list.iter().map(|t| &t.source).collect();
+    let queue: HashSet<&Source> = queue.map(|t| &t.source).collect();
+    list.intersection(&queue).count() * 2 > list.len().max(queue.len())
+}
+
 /// Offline: the songs of `list` that can play, and where the one asked for (or the next playable one) is among them.
 fn playable(list: Vec<Track>, i: usize, ok: impl Fn(&Track) -> bool) -> Option<(Vec<Track>, usize)> {
     let at = list.iter().skip(i).filter(|t| ok(t)).map(Track::key).next()?;
@@ -5947,10 +5959,15 @@ fn filter_box(ui: &mut Ui, s: &mut String) {
     ui.set_max_width(ui.available_width() - 12.0);
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         // as tall as the play button on its line
-        let (r, _) = ui.allocate_exact_size(vec2(220.0, HEAD_BUTTONS), Sense::hover());
-        let field = input(s, &format!("{}  Filter", icon::MAGNIFYING_GLASS), r.width(), 14.0).vertical_align(Align::Center);
-        ui.put(r, field.min_size(r.size()));
+        tall_input(ui, s, "Filter", vec2(220.0, HEAD_BUTTONS));
     });
+}
+
+/// A search field of exactly this size, to stand in line with buttons.
+fn tall_input(ui: &mut Ui, s: &mut String, hint: &str, size: Vec2) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let field = input(s, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), size.x, 14.0).vertical_align(Align::Center);
+    ui.put(r, field.min_size(size))
 }
 
 /// A search beside a page's title, which began at `top`: lower than it, clear of the buttons in the corner.
@@ -7991,6 +8008,23 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_plays_in_any_order_but_not_as_part_of_another() {
+        let songs = |r: std::ops::Range<u32>| -> Vec<Track> {
+            let song =
+                |i: u32| Track { title: String::new(), artist: String::new(), source: Source::YouTube(i.to_string()), duration: None, art: None, album: None };
+            r.map(song).collect()
+        };
+        let (all, album) = (songs(0..20), songs(3..9));
+        let mut mixed = all.clone();
+        mixed.reverse();
+        assert!(same_songs(&all, mixed.iter()));
+        // a song was added to it, another left it
+        assert!(same_songs(&songs(1..21), mixed.iter()));
+        assert!(!same_songs(&album, all.iter()) && !same_songs(&all, album.iter()));
+        assert!(!same_songs(&[], all.iter()));
+    }
 
     #[test]
     fn grid_prefetch_needs_a_scroll_and_two_or_fewer_rows_left() {
