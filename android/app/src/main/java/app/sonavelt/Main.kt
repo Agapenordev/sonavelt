@@ -179,6 +179,7 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Heard -> HeardPage(app)
     View.Settings -> SettingsPage(app)
     is View.SettingsCat -> SettingsCatPage(app, view.cat)
+    View.Equalizer -> EqualizerPage(app)
     is View.Playlist -> PlaylistPage(app, view.name)
     is View.Mix -> MixPage(app, view.i)
     View.Discover -> DiscoverPage(app)

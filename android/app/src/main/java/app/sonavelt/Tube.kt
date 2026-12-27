@@ -551,7 +551,10 @@ class Tube(private val app: AppState) {
     /** How many disliked the open video, as far as known. */
     var dislikes by mutableStateOf(""); private set
 
-    private fun build() = ExoPlayer.Builder(app.ctx)
+    /** What the video sounds like, for the equalizer's picture of it. */
+    val scope = Scope()
+
+    private fun build() = ExoPlayer.Builder(app.ctx, renderers(app.ctx, scope))
         .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(50_000, 50_000, 500, 1_500).build())
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         .setHandleAudioBecomingNoisy(true)

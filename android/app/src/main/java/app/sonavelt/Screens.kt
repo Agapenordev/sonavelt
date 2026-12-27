@@ -621,6 +621,9 @@ internal fun SettingRow(title: String, desc: String, below: Boolean = false, con
 @Composable
 private fun PrivateRow(app: AppState) = SettingRow("Private session", "Nothing is remembered while it's on") { Toggle(app.private) { app.togglePrivate() } }
 
+@Composable
+private fun EqualizerRow(app: AppState) = SettingRow("Equalizer", app.lib.settings.eqSaid(app.output)) { Pill("Open", white(26), TEXT) { app.go(View.Equalizer) } }
+
 /** What you've hidden from the picks and the videos, and a way to have it all back. */
 @Composable
 private fun HiddenRow(app: AppState) {
@@ -740,9 +743,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 Category.Music -> {
                     Panel("Sound") {
                         SettingRow("Even out loudness", "") { Toggle(s.level) { set { it.copy(level = !it.level) } } }
-                        SettingRow("Equalizer", "", below = true) {
-                            Segmented(s.eq, listOf(Eq.Off to "Off", Eq.Bass to "Bass", Eq.Vocal to "Vocal", Eq.Bright to "Bright")) { v -> set { it.copy(eq = v) } }
-                        }
+                        EqualizerRow(app)
                     }
                     Panel("Listening") {
                         SettingRow("Keep playing", "Similar songs follow the queue") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
@@ -779,6 +780,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             SettingRow(name, if (n == 0) "" else count(n, what)) { Pill("Import", white(26), TEXT) { app.openBring(name) } }
                         }
                     }
+                    Panel("Sound") { EqualizerRow(app) }
                     Panel("Watching") {
                         SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
                         // on the Music page otherwise, which isn't there

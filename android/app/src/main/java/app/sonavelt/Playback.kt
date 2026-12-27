@@ -9,7 +9,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.audiofx.DynamicsProcessing
-import android.media.audiofx.Equalizer
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -100,6 +99,13 @@ class Scope : TeeAudioProcessor.AudioBufferSink {
     }
 }
 
+/** Sound through the equalizer; what comes out of it goes into `scope` too. */
+@OptIn(UnstableApi::class)
+fun renderers(ctx: Context, scope: Scope) = object : DefaultRenderersFactory(ctx) {
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+        DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(EqProcessor(), TeeAudioProcessor(scope))).build()
+}
+
 @OptIn(UnstableApi::class)
 class Playback(ctx: Context) {
     val scope = Scope()
@@ -107,14 +113,9 @@ class Playback(ctx: Context) {
     val cache = SimpleCache(File(ctx.cacheDir, "youtube"), LeastRecentlyUsedCacheEvictor(1L shl 30), StandaloneDatabaseProvider(ctx))
     val player: ExoPlayer
     private val cached: CacheDataSource.Factory
-    private var eq: Equalizer? = null
     private var dyn: DynamicsProcessing? = null
 
     init {
-        val renderers = object : DefaultRenderersFactory(ctx) {
-            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
-                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(TeeAudioProcessor(scope))).build()
-        }
         // the browser's name as a default only: setUserAgent would override the one a YouTube stream must be fetched with
         val http = DefaultHttpDataSource.Factory().setUserAgent(null).setDefaultRequestProperties(mapOf("User-Agent" to BROWSER_UA))
             .setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
@@ -131,7 +132,7 @@ class Playback(ctx: Context) {
             if (spec.uri.scheme != "server") spec else spec.withUri(Uri.parse(Subsonic.stream(spec.uri.lastPathSegment.orEmpty())))
         }
         val sources = Router(ProgressiveMediaSource.Factory(cached), DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, other)))
-        player = ExoPlayer.Builder(ctx, renderers)
+        player = ExoPlayer.Builder(ctx, renderers(ctx, scope))
             .setMediaSourceFactory(sources)
             // a song starts on its first third of a second of sound; after a stall, more, so it doesn't stall again
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(50_000, 50_000, 300, 1_500).build())
@@ -142,24 +143,9 @@ class Playback(ctx: Context) {
         player.audioSessionId = Util.generateAudioSessionIdV21(ctx)
     }
 
-    /** Sound settings onto the player's audio session: an equalizer preset and loudness evening. */
+    /** Loudness evening onto the player's audio session. */
     @Synchronized // first run is on a background thread at launch; the session id must be read on main
-    fun applySound(s: Settings, session: Int = player.audioSessionId) {
-        runCatching {
-            val e = eq ?: Equalizer(0, session).also { eq = it }
-            val (lo, hi) = e.bandLevelRange.let { it[0].toInt() to it[1].toInt() }
-            for (b in 0 until e.numberOfBands) {
-                val hz = e.getCenterFreq(b.toShort()) / 1000f
-                val db = when (s.eq) {
-                    Eq.Off -> 0f
-                    Eq.Bass -> if (hz <= 150) 6f else if (hz <= 400) 3f else 0f
-                    Eq.Vocal -> if (hz in 150f..400f) -3f else if (hz in 1500f..5000f) 4f else 0f
-                    Eq.Bright -> if (hz >= 5000) 5f else if (hz >= 2500) 2f else 0f
-                }
-                e.setBandLevel(b.toShort(), (db * 100).toInt().coerceIn(lo, hi).toShort())
-            }
-            e.enabled = s.eq != Eq.Off
-        }
+    fun evenOut(on: Boolean, session: Int = player.audioSessionId) {
         runCatching {
             // a gentle compressor with makeup gain, like ffmpeg's dynaudnorm on desktop: works on live streams too
             val d = dyn ?: run {
@@ -168,7 +154,7 @@ class Playback(ctx: Context) {
                 cfg.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(true, true, 0, 1f, 60f, 10f, -1f, 0f))
                 DynamicsProcessing(0, session, cfg).also { dyn = it }
             }
-            d.enabled = s.level
+            d.enabled = on
         }
     }
 

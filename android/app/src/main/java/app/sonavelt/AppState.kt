@@ -8,6 +8,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
@@ -76,6 +79,7 @@ sealed interface View {
     data class Artist(val name: String) : View
     data class Album(val name: String) : View
     data class SettingsCat(val cat: Category) : View
+    data object Equalizer : View
     /** YouTube mode: its home page and search, what your channels put out, what you keep, a channel, and a video. */
     data object Videos : View
     data object VideoSearch : View
@@ -92,9 +96,9 @@ sealed interface View {
     data class Channel(val id: String) : View
     data class Watch(val clip: Clip) : View
 
-    /** On the YouTube side (true) or the music side; Settings belongs to both. */
+    /** On the YouTube side (true) or the music side; Settings and the equalizer belong to both. */
     val videos: Boolean? get() = when (this) {
-        Settings, is SettingsCat -> null
+        Settings, is SettingsCat, Equalizer -> null
         Videos, VideoSearch, Subscriptions, Channels, You, Watched, Later, Liked, VideoLists, is VideoList, is LinkedList, is Channel, is Watch -> true
         else -> false
     }
@@ -340,6 +344,9 @@ class AppState(val ctx: Context) {
     var level by mutableFloatStateOf(0f)
     val aura = Aura()
     var cacheBytes by mutableStateOf<Long?>(null)
+    /** What you listen through, by its name; null for the phone's speaker. */
+    var output by mutableStateOf<String?>(null); private set
+    var headphoneModels by mutableStateOf<Result<List<HeadphoneModel>>?>(null); private set
     var update by mutableStateOf<Update>(Update.Idle)
 
     private val syncFile = File(ctx.filesDir, "sync.json")
@@ -398,7 +405,13 @@ class AppState(val ctx: Context) {
         player.addListener(listener)
         // audio effects take 20-350 ms to set up: not before the first frame
         val session = player.audioSessionId
-        main.launch(Dispatchers.Default) { playback.applySound(raw.settings, session) }
+        main.launch(Dispatchers.Default) { playback.evenOut(raw.settings.level, session) }
+        Sound.apply(raw.settings, output)
+        // told at once what's connected, and then of every change
+        ctx.getSystemService(AudioManager::class.java).registerAudioDeviceCallback(object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = heardThrough()
+            override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = heardThrough()
+        }, null)
         // pick up where you left off: last song loaded, paused, ready to start at once
         if (raw.settings.music) raw.recent.firstOrNull()?.let { t ->
             setQueue(listOf(t), 0, (raw.resume * 1000).toLong())
@@ -1371,10 +1384,34 @@ class AppState(val ctx: Context) {
     fun updateSettings(f: (Settings) -> Settings) {
         val before = raw.settings
         raw.settings = f(before)
-        if (raw.settings.eq != before.eq || raw.settings.level != before.level) playback.applySound(raw.settings)
+        if (raw.settings.level != before.level) playback.evenOut(raw.settings.level)
+        if (raw.settings.run { listOf(eqCurve, equalizes, headphones) } != before.run { listOf(eqCurve, equalizes, headphones) }) Sound.apply(raw.settings, output)
         if (raw.settings.speed != before.speed) applySpeed()
         changed()
     }
+
+    // ---------- equalizer ----------
+
+    private fun heardThrough() {
+        val now = listeningThrough(ctx.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS))
+        if (now == output) return
+        output = now
+        Sound.apply(raw.settings, now)
+    }
+
+    fun loadHeadphones() {
+        if (headphoneModels?.isSuccess == true || "headphones" in busy) return
+        headphoneModels = null
+        task("headphones") { headphoneModels = io { allHeadphones(ctx.cacheDir) } }
+    }
+
+    /** Even out this pair: remembered for whenever it's connected. */
+    fun correct(output: String, m: HeadphoneModel) = task("correction") {
+        io { correction(m) }.onSuccess { h -> updateSettings { it.copy(headphones = it.headphones + (output to h), eqOn = true) } }.onFailure { toast(why(it)) }
+    }
+
+    /** What's playing, video or song, for the equalizer's bars. */
+    fun scopeHeard(): Scope? = if (tube.playing) tube.scope else playback.scope.takeIf { playing }
 
     fun resetFeedback() {
         // keep blocked genres: that's a setting, not something the picks learned

@@ -56,7 +56,15 @@ data class Settings(
     val uiScale: Float = 1f,
     /** Even out loudness between songs. */
     val level: Boolean = true,
+    /** The equalizer's preset, as 0.10 and before kept it: it holds until the bands or the switch are touched. */
     val eq: Eq = Eq.Off,
+    /** Its ten bands, and whether it's on. */
+    val eqCurve: List<Float>? = null,
+    val eqOn: Boolean? = null,
+    /** Presets of your own. */
+    val eqSaved: Map<String, List<Float>> = emptyMap(),
+    /** What evens out each pair of headphones, by the name it connects with. */
+    val headphones: Map<String, Headphones> = emptyMap(),
     /** Jump over the parts of music videos that aren't music, as marked on SponsorBlock. */
     val skipOfftopic: Boolean = true,
     /** Playback speed for songs (pitch kept); stations always play at 1. */
@@ -75,6 +83,18 @@ data class Settings(
     val music get() = sides != Sides.YouTube
     val youtube get() = sides != Sides.Music
     val startsOnYoutube get() = youtube && (opensYoutube || !music)
+    val equalizes get() = eqOn ?: (eq != Eq.Off)
+    val gains get() = eqCurve?.takeIf { it.size == BANDS.size } ?: PRESETS.firstOrNull { it.first == eq.name }?.second ?: FLAT
+    /** On, and not flat: something is different with it. */
+    fun eqHeard(output: String?) = equalizes && (output in headphones || gains.any { it != 0f })
+
+    /** The equalizer in a few words: its preset, and your headphones. */
+    fun eqSaid(output: String?): String {
+        if (!eqHeard(output)) return ""
+        val name = (PRESETS + eqSaved.toList()).firstOrNull { it.second == gains }?.first ?: "Custom"
+        val pair = headphones[output]?.name ?: return name
+        return if (name == "Flat") pair else "$name · $pair"
+    }
 }
 
 /** What Sonavelt is used for: a side that isn't is out of sight and does nothing. */
