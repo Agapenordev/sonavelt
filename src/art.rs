@@ -8,7 +8,7 @@ use crate::outside::OUTSIDE;
 use eframe::egui::{self, Color32, Rect, TextureHandle, pos2};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,6 +32,15 @@ enum Slot {
     Ready(Art, u64),
     /// When it last failed and how often: a network blip must not leave a stand-in for the whole session.
     Failed(Instant, u32),
+}
+
+impl Slot {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Ready(a, _) => a.tex.byte_size() + a.blur.byte_size(),
+            _ => 0,
+        }
+    }
 }
 
 type Job = (String, Track, u32);
@@ -82,6 +91,7 @@ impl Drop for ArtCache {
 
 pub struct ArtCache {
     map: HashMap<String, Slot>,
+    bytes: usize,
     jobs: Arc<Jobs>,
     done: Receiver<Done>,
     frame: u64,
@@ -90,13 +100,17 @@ pub struct ArtCache {
 impl ArtCache {
     pub fn new(ctx: &egui::Context) -> Self {
         let jobs = Arc::new(Jobs::default());
-        let (done_tx, done) = channel::<Done>();
-        for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
-            let _ = std::fs::remove_dir_all(dirs::cache_dir().unwrap_or_default().join("sonavelt").join(old));
-        }
+        // Two frames of uploads. Don't pile up decoded images while the window isn't drawing.
+        let (done_tx, done) = sync_channel::<Done>(12);
         // only with a real cache folder: without one the path is relative, and pruning deletes files
-        if dirs::cache_dir().is_some() {
-            std::thread::spawn(|| prune(&art_dir(), DISK));
+        if let Some(dir) = dirs::cache_dir() {
+            std::thread::spawn(move || {
+                let dir = dir.join("sonavelt");
+                for old in ["art", "art-v2", "art-v3", "art-v4", "art-v5", "art-v6", "art-v7", "art-v8"] {
+                    let _ = std::fs::remove_dir_all(dir.join(old));
+                }
+                prune(&dir.join(ART_DIR), DISK);
+            });
         }
         // network-bound, so more workers than cores: one slow logo server can't stall the grid
         for _ in 0..12 {
@@ -120,13 +134,15 @@ impl ArtCache {
                             let clear = see_through(&img) > 0.12;
                             Some((img, tiny, grid, clear))
                         });
-                        let _ = tx.send((key.clone(), done));
+                        if tx.send((key, done)).is_err() {
+                            break;
+                        }
                         ctx.request_repaint();
                     }
                 })
                 .expect("spawn art worker");
         }
-        Self { map: HashMap::new(), jobs, done, frame: 0 }
+        Self { map: HashMap::new(), bytes: 0, jobs, done, frame: 0 }
     }
 
     /// Thumbnail artwork for a track, queuing a fetch the first time it's asked for.
@@ -165,7 +181,10 @@ impl ArtCache {
     /// Pixels on the thumbnail's shorter side, once it has loaded.
     fn short_side(&self, t: &Track) -> Option<usize> {
         match self.map.get(&t.key()) {
-            Some(Slot::Ready(a, _)) => Some(a.tex.size()[0].min(a.tex.size()[1])),
+            Some(Slot::Ready(a, _)) => {
+                let [w, h] = a.tex.size();
+                Some(w.min(h))
+            }
             _ => None,
         }
     }
@@ -185,7 +204,6 @@ impl ArtCache {
 
     fn get_sized(&mut self, t: &Track, key: String, size: u32) -> Option<&Art> {
         let frame = self.frame;
-        let name = key.clone();
         match self.map.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 self.jobs.0.lock().unwrap().0.push_back((v.key().clone(), t.clone(), size));
@@ -193,29 +211,35 @@ impl ArtCache {
                 v.insert(Slot::Loading);
                 None
             }
-            std::collections::hash_map::Entry::Occupied(o) => match o.into_mut() {
-                Slot::Ready(a, used) => {
-                    *used = frame;
-                    Some(a)
-                }
-                // the stand-in stays while it's asked for again
-                Slot::Failed(at, times) if at.elapsed() >= retry_after(*times) => {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if let Slot::Failed(at, times) = o.get_mut()
+                    && at.elapsed() >= retry_after(*times)
+                {
                     *at = Instant::now();
-                    self.jobs.0.lock().unwrap().0.push_back((name, t.clone(), size));
+                    self.jobs.0.lock().unwrap().0.push_back((o.key().clone(), t.clone(), size));
                     self.jobs.1.notify_one();
-                    None
                 }
-                _ => None,
-            },
+                match o.into_mut() {
+                    Slot::Ready(a, used) => {
+                        *used = frame;
+                        Some(a)
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        let ready = self.map.iter().filter_map(|(k, s)| if let Slot::Ready(a, used) = s { Some((*used, a.tex.byte_size(), k)) } else { None });
         // forget the least recently drawn; they reload from the disk cache if seen again
-        for k in excess(ready.collect(), ROOM, self.frame.saturating_sub(2)) {
-            self.map.remove(&k);
+        if self.bytes > ROOM {
+            let ready = self.map.iter().filter_map(|(k, s)| if let Slot::Ready(_, used) = s { Some((*used, s.bytes(), k)) } else { None });
+            for k in excess(ready.collect(), ROOM, self.frame.saturating_sub(2)) {
+                if let Some(removed) = self.map.remove(&k) {
+                    self.bytes -= removed.bytes();
+                }
+            }
         }
         let now = ctx.input(|i| i.time);
         // a few uploads per frame: a page full of new covers fills in over a few frames instead of freezing one
@@ -242,7 +266,10 @@ impl ArtCache {
                 }
                 None => Slot::Failed(Instant::now(), if let Some(Slot::Failed(_, times)) = self.map.get(&key) { times + 1 } else { 0 }),
             };
-            self.map.insert(key, slot);
+            self.bytes += slot.bytes();
+            if let Some(previous) = self.map.insert(key, slot) {
+                self.bytes -= previous.bytes();
+            }
             if n == 5 {
                 break;
             }
@@ -1351,6 +1378,22 @@ mod tests {
         picture("cover.png", 5);
         assert_eq!(folder_cover(&song).map(|i| i.width()), Some(5));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_texture_budget_tracks_uploads_and_replacements() {
+        let ctx = egui::Context::default();
+        let (tx, done) = sync_channel(1);
+        let mut cache = ArtCache { map: HashMap::new(), bytes: 0, jobs: Arc::default(), done, frame: 0 };
+        for side in [24, 16] {
+            let image = (image::RgbaImage::new(side, side), image::RgbaImage::new(BLUR, BLUR), [Color32::WHITE; 16], false);
+            tx.send(("cover".into(), Some(image))).unwrap();
+            cache.poll(&ctx);
+            assert_eq!(cache.bytes, 4 * (side * side + BLUR * BLUR) as usize);
+        }
+        tx.send(("cover".into(), None)).unwrap();
+        cache.poll(&ctx);
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
