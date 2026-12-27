@@ -219,6 +219,8 @@ enum Msg {
     Downloaded(Track, Result<(), String>),
     Removed(Track, Result<(), String>),
     MissingDownloads(Vec<String>),
+    /// How long songs kept without their length are, by `Track::key`.
+    Lengths(HashMap<String, f64>),
     Cache(Result<u64, String>),
     Lyrics(Track, Result<Lyrics, String>),
     /// Where the lyrics fall in this upload, by its sound.
@@ -469,6 +471,9 @@ struct App {
     local_albums: Vec<discover::Group>,
     /// Your library by artist, and the artist on screen
     yours: Rc<discover::Yours>,
+    /// The library whose songs without a length were looked up, and the ones already asked about.
+    lengths_of: u64,
+    lengths_asked: HashSet<String>,
     artist: Rc<artist::ArtistSongs>,
     opened: artist::Opened,
     yt: Vec<Track>,
@@ -813,6 +818,8 @@ impl App {
             local: vec![],
             local_albums: vec![],
             yours: Default::default(),
+            lengths_of: u64::MAX,
+            lengths_asked: HashSet::new(),
             artist: Default::default(),
             opened: Default::default(),
             yt: vec![],
@@ -930,6 +937,29 @@ impl App {
             let _ = tx.send(f());
             ctx.request_repaint();
         });
+    }
+
+    /// Looks up the length of the songs you keep that came without it, a hundred at a time.
+    fn find_lengths(&mut self) {
+        if self.lengths_of == library::changes() || self.busy.contains("lengths") || self.offline || sources::refused_lately() || !self.lib.settings.music() {
+            return;
+        }
+        let ids: Vec<String> = self.lib.without_length().into_iter().filter(|id| !self.lengths_asked.contains(*id)).take(100).map(str::to_owned).collect();
+        if ids.is_empty() {
+            self.lengths_of = library::changes();
+            return;
+        }
+        self.lengths_asked.extend(ids.iter().cloned());
+        self.spawn("lengths", move || Msg::Lengths(youtube::lengths(&ids).into_iter().map(|(id, secs)| (format!("y:{id}"), secs)).collect()));
+    }
+
+    fn learn_lengths(&mut self, found: &HashMap<String, f64>) {
+        for t in self.queue.iter_mut().chain(&mut self.current).filter(|t| t.duration.is_none()) {
+            t.duration = found.get(&t.key()).copied();
+        }
+        if self.lib.learn_lengths(found) {
+            self.lib.save();
+        }
     }
 
     fn toast(&mut self, s: impl Into<String>) {
@@ -2020,6 +2050,10 @@ impl App {
                         self.lib.save();
                     }
                 }
+                Msg::Lengths(found) => {
+                    self.busy.remove("lengths");
+                    self.learn_lengths(&found);
+                }
                 Msg::Cache(result) => {
                     self.busy.remove("cache");
                     match result {
@@ -2439,15 +2473,11 @@ impl App {
         // a song that came without its length has it from now on
         if heard > 0.0
             && let Some(secs) = self.duration().filter(|d| *d > 0.0)
-            && let Some(t) = self.current.as_mut().filter(|t| t.duration.is_none() && !t.is_radio())
+            && let Some(t) = self.current.as_ref().filter(|t| t.duration.is_none() && !t.is_radio())
         {
-            t.duration = Some(secs);
-            let key = t.key();
-            self.queue.iter_mut().filter(|t| t.key() == key).for_each(|t| t.duration = Some(secs));
-            if self.lib.learn_length(&key, secs) {
-                self.lib.save();
-            }
+            self.learn_lengths(&HashMap::from([(t.key(), secs)]));
         }
+        self.find_lengths();
         self.listens_send();
         if self.home_again && !self.busy.contains("home") && self.lib.settings.music() {
             self.home_again = false;
@@ -3630,10 +3660,13 @@ impl App {
     fn head_buttons(&mut self, ui: &mut Ui, head: &egui::Response, filter: bool, buttons: impl FnOnce(&mut Self, &mut Ui)) {
         let r = head.rect;
         let beside = r.height() >= 168.0;
-        let line = Rect::from_min_max(pos2(r.left() + r.height() + 28.0, r.bottom() - HEAD_BUTTONS), r.right_bottom());
+        let top = (r.bottom() - HEAD_BUTTONS).round();
+        let line = Rect::from_min_max(pos2(r.left() + r.height() + 28.0, top), pos2(r.right(), top + HEAD_BUTTONS));
         let mut own = (!beside).then(|| ui.available_rect_before_wrap()).map(|a| Rect::from_min_size(a.min, vec2(a.width(), HEAD_BUTTONS)));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(own.unwrap_or(line)).layout(egui::Layout::left_to_right(Align::Center)));
         bar.spacing_mut().item_spacing.x = 8.0;
+        // a row inside starts this tall and would grow downwards, off the line's middle
+        bar.spacing_mut().interact_size.y = HEAD_BUTTONS;
         buttons(self, &mut bar);
         if filter && bar.available_width() >= 240.0 {
             filter_box(&mut bar, &mut self.filter);
@@ -5203,8 +5236,8 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     let theirs = c.by.is_some_and(|by| library::artist_key(&artist) == by);
     if c.compact {
         // the time stands where the plus comes up
-        (download, heart, plus) = (from_right(88.0), from_right(56.0), from_right(20.0));
-        let room = r.width() - 44.0 - if online { 104.0 } else { 74.0 };
+        (download, heart, plus) = (from_right(98.0), from_right(20.0), from_right(58.0));
+        let room = r.width() - 44.0 - if online { 114.0 } else { 84.0 };
         let y = r.center().y - 9.0;
         text(p, pos2(r.left() + 44.0, y), &title, 14.0, title_col, room, if is_cur { semibold() } else { FontFamily::Proportional });
         if !theirs {
@@ -5214,18 +5247,25 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
             }
         }
         if let Some(d) = t.duration {
-            p.text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), TEXT2.gamma_multiply(1.0 - hover));
+            p.text(
+                pos2(r.right() - 44.0, r.center().y),
+                egui::Align2::RIGHT_CENTER,
+                fmt_time(d),
+                FontId::proportional(13.0),
+                TEXT2.gamma_multiply(1.0 - hover),
+            );
         }
     } else {
-        (download, heart, plus) = (from_right(152.0), from_right(120.0), from_right(88.0));
+        (download, heart, plus) = (from_right(152.0), from_right(24.0), from_right(120.0));
         let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
         art_img(p, cache, t, thumb, 8);
         let text_w = r.width() - if online { 276.0 } else { 244.0 };
         text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
         let under = t.album.as_ref().filter(|_| theirs).unwrap_or(&artist);
         text(p, thumb.right_top() + vec2(14.0, 21.0), under, 13.0, TEXT2, text_w, FontFamily::Proportional);
-        if let Some(d) = t.duration {
-            p.text(pos2(r.right() - 16.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
+        let time = t.duration.map(fmt_time).or(t.is_radio().then(|| "Live".into()));
+        if let Some(time) = time {
+            p.text(pos2(r.right() - 52.0, r.center().y), egui::Align2::RIGHT_CENTER, time, FontId::proportional(13.0), MUTED);
         }
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
@@ -5905,7 +5945,12 @@ fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit
 
 fn filter_box(ui: &mut Ui, s: &mut String) {
     ui.set_max_width(ui.available_width() - 12.0);
-    find_box(ui, s, "Filter");
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        // as tall as the play button on its line
+        let (r, _) = ui.allocate_exact_size(vec2(220.0, HEAD_BUTTONS), Sense::hover());
+        let field = input(s, &format!("{}  Filter", icon::MAGNIFYING_GLASS), r.width(), 14.0).vertical_align(Align::Center);
+        ui.put(r, field.min_size(r.size()));
+    });
 }
 
 /// A search beside a page's title, which began at `top`: lower than it, clear of the buttons in the corner.

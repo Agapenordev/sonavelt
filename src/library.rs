@@ -1083,13 +1083,19 @@ impl Library {
         }
     }
 
-    /// Gives a song kept without its length the one it turned out to have when it played.
-    pub fn learn_length(&mut self, key: &str, secs: f64) -> bool {
+    /// The YouTube songs kept without their length, by id, each once.
+    pub fn without_length(&self) -> std::collections::BTreeSet<&str> {
+        let kept = self.favorites.iter().chain(&self.downloads).chain(&self.recent).chain(self.playlists.values().flatten());
+        kept.filter(|t| t.duration.is_none()).filter_map(|t| if let Source::YouTube(id) = &t.source { Some(id.as_str()) } else { None }).collect()
+    }
+
+    /// Gives songs kept without their length the one it turned out to be, by `Track::key`.
+    pub fn learn_lengths(&mut self, found: &HashMap<String, f64>) -> bool {
         let kept = self.favorites.iter_mut().chain(&mut self.downloads).chain(&mut self.recent).chain(self.playlists.values_mut().flatten());
         let mut learned = false;
-        for t in kept.filter(|t| t.duration.is_none() && t.key() == key) {
-            t.duration = Some(secs);
-            learned = true;
+        for t in kept.filter(|t| t.duration.is_none()) {
+            t.duration = found.get(&t.key()).copied();
+            learned |= t.duration.is_some();
         }
         learned
     }
@@ -1841,9 +1847,9 @@ mod tests {
             |id: &str, duration| Track { title: "a".into(), artist: String::new(), source: Source::YouTube(id.into()), duration, art: None, album: None };
         let mut lib = Library { favorites: vec![song("a", None), song("b", None)], recent: vec![song("a", Some(9.0))], ..Default::default() };
         lib.playlists.insert("Mine".into(), vec![song("a", None)]);
-        let key = lib.favorites[0].key();
-        assert!(lib.learn_length(&key, 60.0));
-        assert!(!lib.learn_length(&key, 70.0));
+        assert_eq!(lib.without_length().into_iter().collect::<Vec<_>>(), ["a", "b"]);
+        assert!(lib.learn_lengths(&HashMap::from([("y:a".into(), 60.0)])));
+        assert!(!lib.learn_lengths(&HashMap::from([("y:a".into(), 70.0)])));
         assert_eq!((lib.favorites[0].duration, lib.favorites[1].duration, lib.recent[0].duration), (Some(60.0), None, Some(9.0)));
         assert_eq!(lib.playlists["Mine"][0].duration, Some(60.0));
     }

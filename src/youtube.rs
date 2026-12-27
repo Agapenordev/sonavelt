@@ -575,6 +575,31 @@ pub fn songs(words: &str, more: Option<&str>) -> Result<(Vec<Song>, Option<Strin
     Ok((under(&answer, "musicResponsiveListItemRenderer").into_iter().filter_map(song).collect(), more))
 }
 
+/// How long songs are, by id, a hundred in one question. One that's gone spoils the answer for all it's asked with, so
+/// those are asked again in halves, for a while.
+pub fn lengths(ids: &[String]) -> Vec<(String, f64)> {
+    let mut found = vec![];
+    let mut left = vec![ids];
+    for _ in 0..24 {
+        let Some(part) = left.pop() else { break };
+        match ask_site("music", "WEB_REMIX", "1.20261201.01.00", "music/get_queue", json!({ "videoIds": part })) {
+            Ok(answer) => found.extend(queue_lengths(&answer)),
+            Err(_) if sources::refused_lately() => break,
+            Err(_) if part.len() > 1 => {
+                let (a, b) = part.split_at(part.len() / 2);
+                left.extend([b, a]);
+            }
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+fn queue_lengths(answer: &Value) -> Vec<(String, f64)> {
+    let songs = under(answer, "playlistPanelVideoRenderer");
+    songs.iter().filter_map(|s| Some((s["videoId"].as_str()?.to_owned(), seconds(s["lengthText"]["runs"][0]["text"].as_str()?)?))).collect()
+}
+
 fn song(row: &Value) -> Option<Song> {
     let id = row["playlistItemData"]["videoId"].as_str()?.to_owned();
     let about = column(row, 1);
@@ -1131,6 +1156,24 @@ mod tests {
         assert_eq!((s.artist.as_str(), s.album.as_deref(), s.length), ("Lana Del Rey", Some("Born To Die"), 265.0));
         assert_eq!(song(&row("Lana Del Rey • 4:25")).unwrap().album, None);
         assert_eq!(song(&row("Lana Del Rey")), None);
+    }
+
+    /// cargo test -- --ignored song_lengths
+    #[test]
+    #[ignore]
+    fn song_lengths_live() {
+        let ids = ["FGBhQbmPwH8", "aaaaaaaaaaa", "d_HlPboLRL8", "djV11Xbc914"].map(String::from);
+        let found = lengths(&ids);
+        println!("{found:?}");
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|(_, s)| (120.0..400.0).contains(s)));
+    }
+
+    #[test]
+    fn lengths_are_read_from_a_queue() {
+        let row = |id: &str, length: Value| json!({ "content": { "playlistPanelVideoRenderer": { "videoId": id, "lengthText": length } } });
+        let answer = json!({ "queueDatas": [row("a", json!({ "runs": [{ "text": "4:46" }] })), row("live", Value::Null), row("b", json!({ "runs": [{ "text": "1:00:02" }] }))] });
+        assert_eq!(queue_lengths(&answer), [("a".to_owned(), 286.0), ("b".to_owned(), 3602.0)]);
     }
 
     /// cargo test -- --ignored music_songs
