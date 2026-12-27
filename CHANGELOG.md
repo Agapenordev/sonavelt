@@ -14,6 +14,10 @@ with `- `.
 - More bass doesn't turn the rest of the music down
 - More equalizer presets, and you can save your own
 - Tuned for your headphones: pick yours from about 6,000 models, measured by the AutoEq project
+- Songs and Albums on Discover have a filter and can be sorted, and Songs brings more as you scroll
+- Every song you keep shows how long it is, also the ones that came without a length
+- New icons throughout the app, and a playlist's buttons sit right under its name
+- The play button on a playlist or an artist's page shows pause while its songs play shuffled
 - On Android, the same equalizer with its ten bands, Tune by ear, and a correction for each pair of headphones you connect
 - On Android, download songs, albums and playlists and play them without a connection. They're in Library > Downloads
 - On Android, live streams on the YouTube side, with Back to live after a pause
