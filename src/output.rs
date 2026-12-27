@@ -64,16 +64,19 @@ mod imp {
         let Ok(mut child) = pactl(&["subscribe"]).stdout(Stdio::piped()).spawn() else { return };
         let Some(events) = child.stdout.take() else { return };
         *LISTENING.lock().unwrap() = Some(child);
-        let mut asked = std::time::Instant::now();
-        for line in BufReader::new(events).lines().map_while(Result::ok) {
-            // "Event 'change' on sink #56": also for its volume, many times a second while that's dragged
-            if line.contains(" on server") || line.contains(" on sink #") {
-                if asked.elapsed().as_millis() < 300 {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+        // A volume drag can send hundreds of sink events. Only the current output matters.
+        let (tx, changes) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for line in BufReader::new(events).lines().map_while(Result::ok) {
+                if line.contains(" on server") || line.contains(" on sink #") {
+                    let _ = tx.try_send(());
                 }
-                super::is(ask(), ctx);
-                asked = std::time::Instant::now();
             }
+        });
+        while changes.recv().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = changes.try_recv();
+            super::is(ask(), ctx);
         }
     }
 

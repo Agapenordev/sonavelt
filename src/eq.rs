@@ -298,12 +298,33 @@ pub struct Voice {
     fade: u32,
     rate: u32,
     limiter: Limiter,
+    pending: usize,
 }
 
 impl Voice {
     pub fn new(rate: u32) -> Self {
         let run = Run { n: 0, by: [[0.0; 5]; MAX], kept: [[[0.0; 2]; CHANNELS]; MAX], volume: 1.0 };
-        Self { seen: 0, now: run, before: run, fade: 0, rate, limiter: Limiter::new(rate) }
+        Self { seen: 0, now: run, before: run, fade: 0, rate, limiter: Limiter::new(rate), pending: 0 }
+    }
+
+    /// A seek or a different recording mustn't play samples from the old position.
+    pub fn reset(&mut self) {
+        self.now.kept = [[[0.0; 2]; CHANNELS]; MAX];
+        self.fade = 0;
+        self.limiter = Limiter::new(self.rate);
+        self.pending = 0;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// Feed silence through the delay after the last decoded frame.
+    pub fn drain(&mut self, frame: &mut [f32], most: f32) {
+        if self.pending() {
+            self.limiter.frame(frame, most);
+            self.pending -= 1;
+        }
     }
 
     fn over(&self) -> u32 {
@@ -361,6 +382,7 @@ impl Voice {
             self.fade = self.fade.saturating_sub(1);
         }
         self.limiter.frame(frame, if untouched { f32::INFINITY } else { most });
+        self.pending = self.limiter.len;
     }
 }
 
@@ -420,15 +442,18 @@ fn all_models() -> Result<Vec<Model>, String> {
     let file = dirs::cache_dir().unwrap_or_default().join("sonavelt").join("headphones.md");
     let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 30 * 86400));
     let kept = || std::fs::read_to_string(&file).map(|t| models(&t)).ok().filter(|m| !m.is_empty());
-    if let Some(m) = kept().filter(|_| fresh) {
+    if fresh && let Some(m) = kept() {
         return Ok(m);
     }
     match fetch(&format!("{AUTOEQ}README.md")) {
-        Ok(text) if !models(&text).is_empty() => {
+        Ok(text) => {
+            let all = models(&text);
+            if all.is_empty() {
+                return kept().ok_or("AutoEq's list couldn't be read".into());
+            }
             let _ = std::fs::write(&file, &text);
-            Ok(models(&text))
+            Ok(all)
         }
-        Ok(_) => kept().ok_or("AutoEq's list couldn't be read".into()),
         Err(e) => kept().ok_or(e),
     }
 }
@@ -443,26 +468,27 @@ fn profile(m: &Model) -> Result<Headphones, String> {
 }
 
 /// The ones with every word of `q`, those that begin with it first.
-fn find<'a>(all: &'a [Model], q: &str) -> Vec<&'a Model> {
+fn find(all: &[Model], q: &str) -> Vec<usize> {
     let plain = |s: &str| s.to_lowercase().replace(['-', '_'], "");
     let q = plain(q);
     let words: Vec<&str> = q.split_whitespace().collect();
     if words.is_empty() {
         return vec![];
     }
-    let mut hits: Vec<(bool, usize, &Model)> = all
+    let mut hits: Vec<_> = all
         .iter()
-        .filter_map(|m| {
+        .enumerate()
+        .filter_map(|(i, m)| {
             let name = plain(&m.name);
-            words.iter().all(|w| name.contains(w)).then(|| (!name.split_whitespace().any(|n| n.starts_with(words[0])), name.len(), m))
+            words.iter().all(|w| name.contains(w)).then(|| (!name.split_whitespace().any(|n| n.starts_with(words[0])), name.len(), i))
         })
         .collect();
-    hits.sort_by_key(|h| (h.0, h.1));
+    hits.sort_unstable();
     hits.into_iter().map(|h| h.2).collect()
 }
 
 /// What a pair may be by the name it connects with: "WH-1000XM4", or "Sam's AirPods Pro" without whose they are.
-fn guess<'a>(all: &'a [Model], output: &str) -> Vec<&'a Model> {
+fn guess(all: &[Model], output: &str) -> Vec<usize> {
     // names that say nothing about the pair
     if ["Speakers", "Headphones", "Headset", "Line Out", "Built-in Audio Analog Stereo"].contains(&output) {
         return vec![];
@@ -480,6 +506,7 @@ pub struct Desk {
     pub open: bool,
     query: String,
     models: Option<Result<Vec<Model>, String>>,
+    hits: Option<Vec<usize>>,
     /// The name being given to a new preset
     naming: Option<String>,
     /// The bars behind the curve, falling slower than they rise
@@ -495,7 +522,7 @@ pub struct Desk {
 
 pub enum News {
     Models(Result<Vec<Model>, String>),
-    Profile(Result<Headphones, String>),
+    Profile(Option<String>, Result<Headphones, String>),
     File(Option<Result<Vec<Filter>, String>>),
 }
 
@@ -525,18 +552,23 @@ fn short_hz(hz: f32) -> String {
 impl App {
     pub(crate) fn open_equalizer(&mut self) {
         self.desk = Desk { open: true, models: self.desk.models.take().filter(|m| m.is_ok()), ..Default::default() };
-        if self.desk.models.is_none() {
+        if self.desk.models.is_none() && !self.busy.contains("headphones") {
             self.spawn("headphones", || Msg::Eq(News::Models(all_models())));
         }
     }
 
     pub(crate) fn eq_news(&mut self, news: News) {
-        self.busy.remove("headphones");
+        self.busy.remove(if matches!(news, News::File(_)) { "eq-file" } else { "headphones" });
         match news {
-            News::Models(m) => self.desk.models = Some(m),
-            News::Profile(Err(e)) => self.toast(e),
-            News::Profile(Ok(h)) => {
+            News::Models(m) => {
+                self.desk.models = Some(m);
+                self.desk.hits = None;
+            }
+            News::Profile(output, _) if output != self.lib.settings.eq_output => self.toast("Audio output changed. Choose your headphones again"),
+            News::Profile(_, Err(e)) => self.toast(e),
+            News::Profile(_, Ok(h)) => {
                 self.desk.query.clear();
+                self.desk.hits = None;
                 let s = &mut self.lib.settings;
                 s.turn_eq(true);
                 s.headphones = Some(h);
@@ -556,11 +588,14 @@ impl App {
 
     /// Follows what the sound comes out of, once there's an equalizer to keep for it.
     pub(crate) fn eq_tick(&mut self, ctx: &egui::Context) {
-        if self.lib.settings.eq_on() || self.desk.open {
+        if self.lib.settings.eq_on() || self.lib.settings.eq_output.is_some() || self.desk.open {
             output::watch(ctx);
         }
-        if let Some(name) = output::changed() {
+        if let Some(name) = output::changed()
+            && self.lib.settings.eq_output.as_ref() != Some(&name)
+        {
             (self.desk.ear, self.desk.held) = (None, None);
+            self.desk.hits = None;
             self.lib.settings.eq_goes_to(&name);
             apply(&self.lib.settings, false);
             self.lib.save();
@@ -581,9 +616,16 @@ impl App {
         }
         let before = self.lib.settings.clone();
         let bare = self.desk.bare;
+        let tuning = self.desk.ear.is_some();
         let engine = self.engine.as_ref().ok().filter(|e| e.active() && !e.paused());
         let engine = self.sound().or(engine);
-        let heard = engine.map(|e| spectrum(&e.scope().0, e.scope().1, BARS)).unwrap_or(vec![0.0; BARS]);
+        let heard = engine.map_or_else(
+            || vec![0.0; BARS],
+            |e| {
+                let (samples, rate) = e.scope();
+                spectrum(&samples, rate, BARS)
+            },
+        );
         self.desk.bars.resize(BARS, 0.0);
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         for (b, h) in self.desk.bars.iter_mut().zip(heard) {
@@ -643,10 +685,11 @@ impl App {
             ui.add_space(24.0);
             self.eq_headphones(ui);
         });
-        if self.desk.ear.is_none() && (self.lib.settings != before || self.desk.bare != bare) {
+        let changed = self.lib.settings != before;
+        if self.desk.ear.is_none() && (tuning || changed || self.desk.bare != bare) {
             apply(&self.lib.settings, self.desk.bare);
         }
-        if self.lib.settings != before {
+        if changed {
             self.desk.changed = true;
         }
         if out || close {
@@ -957,7 +1000,7 @@ impl App {
                 self.toast("Play a song first");
             }
         }
-        if import {
+        if import && !self.busy.contains("eq-file") {
             self.spawn("eq-file", || {
                 let read = |p: std::path::PathBuf| -> Result<Vec<Filter>, String> {
                     let mut points = parametric(&std::fs::read_to_string(p).map_err(|e| e.to_string())?);
@@ -1059,7 +1102,6 @@ impl App {
         }
         if back {
             self.desk.ear = None;
-            apply(&self.lib.settings, false);
         }
         close
     }
@@ -1067,7 +1109,7 @@ impl App {
     fn eq_headphones(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Headphones").font(FontId::new(15.0, semibold())).color(TEXT));
         ui.add_space(8.0);
-        if let Some(h) = self.lib.settings.headphones.clone() {
+        if let Some(h) = &self.lib.settings.headphones {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
             let p = ui.painter();
             p.rect_filled(r, 10, white(10));
@@ -1080,16 +1122,13 @@ impl App {
             }
             return;
         }
-        ui.add(input(&mut self.desk.query, &format!("{}  Find yours by its model", icon::HEADPHONES), ui.available_width(), 14.0));
-        let q = self.desk.query.trim().to_owned();
-        let guessed = match (&self.desk.models, &self.lib.settings.eq_output) {
-            (Some(Ok(all)), Some(output)) if q.is_empty() => guess(all, output),
-            _ => vec![],
-        };
-        if q.is_empty() && guessed.is_empty() {
+        if ui.add(input(&mut self.desk.query, &format!("{}  Find yours by its model", icon::HEADPHONES), ui.available_width(), 14.0)).changed() {
+            self.desk.hits = None;
+        }
+        let q = self.desk.query.trim();
+        if q.is_empty() && !matches!(self.desk.models, Some(Ok(_))) {
             return;
         }
-        ui.add_space(8.0);
         let mut pick = None;
         match &self.desk.models {
             None => {
@@ -1099,12 +1138,19 @@ impl App {
                 ui.label(RichText::new(e).size(13.0).color(MUTED));
             }
             Some(Ok(all)) => {
-                let hits = if q.is_empty() { guessed } else { find(all, &q) };
+                let hits = self.desk.hits.get_or_insert_with(|| {
+                    if q.is_empty() { self.lib.settings.eq_output.as_deref().map_or_else(Vec::new, |o| guess(all, o)) } else { find(all, q) }
+                });
+                if q.is_empty() && hits.is_empty() {
+                    return;
+                }
+                ui.add_space(8.0);
                 if hits.is_empty() {
                     ui.label(RichText::new("AutoEq doesn't have these").size(13.0).color(MUTED));
                 }
                 egui::ScrollArea::vertical().max_height(180.0).show_rows(ui, 36.0, hits.len(), |ui, rows| {
-                    for m in &hits[rows] {
+                    for &i in &hits[rows] {
+                        let m = &all[i];
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                         let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
                         let p = ui.painter();
@@ -1114,14 +1160,17 @@ impl App {
                         p.galley(pos2(r.right() - 12.0 - by.size().x, r.center().y - by.size().y / 2.0), by, MUTED);
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &m.name));
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            pick = Some((*m).clone());
+                            pick = Some(m.clone());
                         }
                     }
                 });
             }
         }
-        if let Some(m) = pick {
-            self.spawn("headphones", move || Msg::Eq(News::Profile(profile(&m))));
+        if let Some(m) = pick
+            && !self.busy.contains("headphones")
+        {
+            let output = self.lib.settings.eq_output.clone();
+            self.spawn("headphones", move || Msg::Eq(News::Profile(output, profile(&m))));
         }
     }
 }
@@ -1281,11 +1330,11 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert_eq!(all[1].path, "HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20On)");
         assert_eq!(all[2].by(), "Regan Cipher");
-        let names = |q| find(&all, q).iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
+        let names = |q| find(&all, q).into_iter().map(|i| all[i].name.as_str()).collect::<Vec<_>>();
         assert_eq!(names("wh1000xm4"), ["Sony WH-1000XM4", "Sony WH-1000XM4 (worn)"]);
         assert_eq!(names("aero 1more"), ["1MORE Aero (ANC On)"]);
         assert!(names("").is_empty());
-        let by = |o| guess(&all, o).iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
+        let by = |o| guess(&all, o).into_iter().map(|i| all[i].name.as_str()).collect::<Vec<_>>();
         assert_eq!(by("Headphones (WH-1000XM4)")[0], "Sony WH-1000XM4");
         assert_eq!(by("Sam's WH-1000XM4")[0], "Sony WH-1000XM4");
         assert!(by("Speakers").is_empty() && by("HDMI / DisplayPort").is_empty());
@@ -1304,7 +1353,7 @@ mod tests {
         let all = models(&fetch(&format!("{AUTOEQ}README.md")).unwrap());
         assert!(all.len() > 4000, "{}", all.len());
         for q in ["wh-1000xm4", "airpods pro 2", "1more aero anc on", "allen & heath"] {
-            let h = profile(find(&all, q)[0]).unwrap();
+            let h = profile(&all[find(&all, q)[0]]).unwrap();
             println!("{} by {}: {} filters", h.name, h.by, h.filters.len());
             assert!(h.filters.len() >= 5);
         }

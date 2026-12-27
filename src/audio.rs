@@ -158,7 +158,7 @@ impl Engine {
     /// Lines up the song to go on with once this one has played to its end, or none. Asked for all along, since what's
     /// next can change up to the last moment. `start` with the same song takes it over, whether or not it has begun.
     pub fn follow_with(&mut self, next: Option<Input>) {
-        if self.crossed() {
+        if self.follow.is_none() && next.is_none() || self.crossed() {
             return;
         }
         if self.follow.as_ref().zip(next.as_ref()).is_some_and(|(f, input)| f.is(input, 0.0, &self.filter)) {
@@ -224,7 +224,12 @@ impl Engine {
         next.volume.store(self.shared.volume.load(Relaxed), Relaxed);
         self.shared.cancelled.store(true, Relaxed);
         self.shared = next;
-        self.output.lock().unwrap().now = self.shared.clone();
+        let mut output = self.output.lock().unwrap();
+        // A gapless handoff has already started in the callback.
+        if !Arc::ptr_eq(&output.now, &self.shared) {
+            output.eq.reset();
+            output.now = self.shared.clone();
+        }
         self.input = Some(input);
         self.active = true;
         self.offset = seek;
@@ -285,14 +290,17 @@ impl Engine {
 
     pub fn seek(&mut self, t: f64) {
         // Discard already decoded samples without counting them as listening time.
+        let mut output = self.output.lock().unwrap();
         let mut buf = self.shared.buf.lock().unwrap();
         let delta = t - self.position();
         if let Some(samples) = buffered_skip(delta, self.speed, self.rate, self.channels, buf.len()) {
             buf.drain(..samples);
+            output.eq.reset();
             self.offset += delta;
             return;
         }
         drop(buf);
+        drop(output);
         self.restart(t);
     }
 
@@ -345,7 +353,11 @@ impl Engine {
     }
     /// True once the decoder finished and every buffered sample was played.
     pub fn ended(&self) -> bool {
-        self.active() && self.shared.reader_done.load(Relaxed) && self.shared.buf.lock().unwrap().len() < self.channels as usize
+        if !self.active() || !self.shared.reader_done.load(Relaxed) || self.shared.buf.lock().unwrap().len() >= self.channels as usize {
+            return false;
+        }
+        let output = self.output.lock().unwrap();
+        !Arc::ptr_eq(&output.now, &self.shared) || !output.eq.pending()
     }
     /// Goes on with a stream that ended before its song did (ffmpeg calls a dropped connection a normal end), or with a
     /// station, which has no end. False when it was the end, or when the last try got nowhere.
@@ -458,21 +470,33 @@ fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared,
     let vol = f32::from_bits(sh.volume.load(Relaxed));
     let most = 0.99 / vol.max(0.1);
     let mut buf = sh.buf.lock().unwrap();
-    let len = if stop && !paused { out.len().min(buf.len() / ch * ch) } else { out.len() };
+    let frames = if paused { 0 } else { (buf.len() / ch).min(out.len() / ch) };
+    let len = if stop && !paused { frames * ch } else { out.len() };
     let out = &mut out[..len];
-    let mut frames = 0;
+    let done = sh.reader_done.load(Relaxed);
+    if frames == 0 && (paused || !done || !eq.pending()) {
+        out.fill(T::from_sample(0.0));
+        sh.scope.lock().unwrap().clear();
+        for l in &sh.levels {
+            l.store(0, Relaxed);
+        }
+        sh.block.1.store(0, Relaxed);
+        return len;
+    }
     let mut sq = [0.0f32; 2];
     let mut scope = sh.scope.lock().unwrap();
-    for frame in out.chunks_mut(ch) {
-        let have = !paused && buf.len() >= ch;
+    let mut samples = buf.drain(..frames * ch);
+    for (i, frame) in out.chunks_mut(ch).enumerate() {
         let mut mono = 0.0;
         // more channels than a device has
         let mut now = [0.0f32; 32];
-        if have {
-            for (c, v) in buf.drain(..ch).enumerate() {
+        if i < frames {
+            for (c, v) in samples.by_ref().take(ch).enumerate() {
                 now[c.min(31)] = v;
             }
             eq.frame(&mut now[..ch.min(32)], most);
+        } else if done {
+            eq.drain(&mut now[..ch.min(32)], most);
         }
         for (c, s) in frame.iter_mut().enumerate() {
             let v = now[c.min(31)];
@@ -484,7 +508,6 @@ fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared,
         if scope.len() > SCOPE {
             scope.pop_front();
         }
-        frames += have as u64;
     }
     let n = (out.len() / ch).max(1) as f32;
     let mono = ch == 1;
@@ -494,7 +517,7 @@ fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared,
     }
     sh.block.0.store(EPOCH.elapsed().as_micros() as u64, Relaxed);
     sh.block.1.store(frames as u32, Relaxed);
-    sh.frames_played.fetch_add(frames, Relaxed);
+    sh.frames_played.fetch_add(frames as u64, Relaxed);
     len
 }
 
@@ -682,6 +705,31 @@ mod tests {
         let mut out = vec![-1f32; frames * 2];
         fill(&mut out, 2, output);
         out.chunks(2).map(|f| f[0] as i32).collect()
+    }
+
+    #[test]
+    fn the_limiter_plays_the_tail_once_without_advancing_the_song_clock() {
+        let a = song(1..4, true);
+        let mut o = Output { now: a.clone(), next: None, eq: crate::eq::Voice::new(48000) };
+        assert_eq!(block(&mut o, 3), [0; 3]);
+        a.paused.store(true, Relaxed);
+        assert_eq!(block(&mut o, 120), [0; 120]);
+        a.paused.store(false, Relaxed);
+        assert_eq!(block(&mut o, 93), [0; 93]);
+        assert_eq!(block(&mut o, 6), [1, 2, 3, 0, 0, 0]);
+        assert_eq!(a.frames_played.load(Relaxed), 3);
+        o.now = song(4..7, true);
+        assert_eq!(block(&mut o, 96), [0; 96]);
+        assert_eq!(block(&mut o, 3), [4, 5, 6]);
+    }
+
+    #[test]
+    fn a_seek_clears_the_delay_but_a_gapless_handoff_keeps_it() {
+        let mut o = Output { now: song(1..4, true), next: Some(song(4..10, true)), eq: crate::eq::Voice::new(1000) };
+        assert_eq!(block(&mut o, 6), [0, 0, 1, 2, 3, 4]);
+        o.eq.reset();
+        assert_eq!(block(&mut o, 5), [0, 0, 7, 8, 9]);
+        assert!(!o.eq.pending());
     }
 
     #[test]
