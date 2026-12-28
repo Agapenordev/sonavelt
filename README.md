@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="https://rustyard.store/apps/sonavelt/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+  <a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives"></a>
 </p>
 
 ## Download
