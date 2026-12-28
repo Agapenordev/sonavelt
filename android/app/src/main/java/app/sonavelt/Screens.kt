@@ -398,6 +398,7 @@ fun LibraryPage(app: AppState) {
                 IconTile("Recently played", Ic.CLOCK_COUNTER_CLOCKWISE, Modifier.weight(1f)) { app.go(View.Recent) }
                 IconTile("Heard on radio", Ic.BROADCAST, Modifier.weight(1f)) { app.go(View.Heard) }
             }
+            IconTile("Downloads", Ic.ARROW_CIRCLE_DOWN, Modifier.padding(top = 12.dp).fillMaxWidth()) { app.go(View.Downloads) }
             T("Playlists", 22, TEXT, SemiBold, modifier = Modifier.padding(top = 28.dp, bottom = 14.dp))
         }
         val cards = buildList<@Composable () -> Unit> {
@@ -500,7 +501,7 @@ fun ListPage(app: AppState, view: View) {
                 Box(Modifier.tap(onLong = { app.listMenu = view }) {}) {
                     CoverHeader(app, emptyList(), "Playlist", "Favorites", count(lib.favorites.size, "song")) { FavoritesCover(12, 56, Modifier.fillMaxSize()) }
                 }
-                if (lib.favorites.isNotEmpty()) PlayButtons(app, { lib.favorites.toList() })
+                if (lib.favorites.isNotEmpty()) PlayButtons(app, { lib.favorites.toList() }) { DownloadBtn(app, lib.favorites.toList()) }
                 FilterBox(app, lib.favorites.size)
             }
             if (lib.favorites.isEmpty()) item { EmptyState(app, Ghost.Heart, "No favorites", listOf(Go.Search)) }
@@ -537,7 +538,7 @@ fun PlaylistPage(app: AppState, name: String) {
     Page {
         item {
             Box(Modifier.tap(onLong = { app.listMenu = View.Playlist(name) }) {}) { CoverHeader(app, app.lib.playlistCovers(name), "Playlist", name, count(list.size, "song")) }
-            val add = @Composable { IconBtn(Ic.PLUS, null, 44.dp, 22) { app.picker = name } }
+            val add = @Composable { DownloadBtn(app, list); IconBtn(Ic.PLUS, null, 44.dp, 22) { app.picker = name } }
             if (list.isNotEmpty()) PlayButtons(app, { list }, add) else Box(Modifier.padding(bottom = 16.dp)) { Pill("Add songs", app.accent, INK, Ic.PLUS) { app.picker = name } }
             FilterBox(app, list.size)
         }
@@ -555,6 +556,7 @@ fun MixPage(app: AppState, i: Int) {
             CoverHeader(app, mix.tracks.take(4), "Made for you", mix.title, count(mix.tracks.size, "song"))
             PlayButtons(app, { mix.tracks }) {
                 HeartBtn(mix.title in app.lib.playlists, 22) { app.keep(mix.title, mix.tracks) }
+                DownloadBtn(app, mix.tracks)
             }
         }
         trackRows(app, mix.tracks, View.Mix(i), suggested = true)
@@ -620,6 +622,9 @@ internal fun SettingRow(title: String, desc: String, below: Boolean = false, con
 
 @Composable
 private fun PrivateRow(app: AppState) = SettingRow("Private session", "Nothing is remembered while it's on") { Toggle(app.private) { app.togglePrivate() } }
+
+@Composable
+private fun EqualizerRow(app: AppState) = SettingRow("Equalizer", app.lib.settings.eqSaid(app.output)) { Pill("Open", white(26), TEXT) { app.go(View.Equalizer) } }
 
 /** What you've hidden from the picks and the videos, and a way to have it all back. */
 @Composable
@@ -740,9 +745,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                 Category.Music -> {
                     Panel("Sound") {
                         SettingRow("Even out loudness", "") { Toggle(s.level) { set { it.copy(level = !it.level) } } }
-                        SettingRow("Equalizer", "", below = true) {
-                            Segmented(s.eq, listOf(Eq.Off to "Off", Eq.Bass to "Bass", Eq.Vocal to "Vocal", Eq.Bright to "Bright")) { v -> set { it.copy(eq = v) } }
-                        }
+                        EqualizerRow(app)
                     }
                     Panel("Listening") {
                         SettingRow("Keep playing", "Similar songs follow the queue") { Toggle(s.keepPlaying) { set { it.copy(keepPlaying = !it.keepPlaying) } } }
@@ -779,6 +782,7 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             SettingRow(name, if (n == 0) "" else count(n, what)) { Pill("Import", white(26), TEXT) { app.openBring(name) } }
                         }
                     }
+                    Panel("Sound") { EqualizerRow(app) }
                     Panel("Watching") {
                         SettingRow("Show dislikes", "An estimate by returnyoutubedislike.com") { Toggle(s.dislikes) { set { it.copy(dislikes = !it.dislikes) } } }
                         // on the Music page otherwise, which isn't there
@@ -812,6 +816,9 @@ fun SettingsCatPage(app: AppState, cat: Category) {
                             }
                         }
                         SettingRow("What's new", "") { Pill("Show", white(26), TEXT) { app.openNotices() } }
+                        if (s.music) SettingRow("Downloads", "${"%.0f".format(app.downloads.bytes / 1e6)} MB") {
+                            Pill("Show", white(26), TEXT) { app.go(View.Downloads) }
+                        }
                         SettingRow("Replay cache", "${"%.0f".format((app.cacheBytes ?: 0L) / 1e6)} MB") {
                             Pill("Clear", white(26), TEXT) { app.clearCache() }
                         }

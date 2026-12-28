@@ -4,6 +4,26 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.11.0
+
+- Lyrics light up word by word as they're sung, for songs whose words were timed. The others still go line by line
+- A new equalizer: draw the sound you like on a curve, with the music's own spectrum behind it. You hear every change while you drag, on songs, radio and videos
+- Tune by ear: your song plays two ways, you pick the better one a few times, and the curve is made for you
+- For full control, put points anywhere on the curve, choose their shape and width, or open an Equalizer APO file
+- Speakers and headphones each keep an equalizer of their own, and it changes with them
+- More bass doesn't turn the rest of the music down
+- More equalizer presets, and you can save your own
+- Tuned for your headphones: pick yours from about 6,000 models, measured by the AutoEq project
+- Songs and Albums on Discover have a filter and can be sorted, and Songs brings more as you scroll
+- Every song you keep shows how long it is, also the ones that came without a length
+- New icons throughout the app, and a playlist's buttons sit right under its name
+- The play button on a playlist or an artist's page shows pause while its songs play shuffled
+- On Android, the same equalizer with its ten bands, Tune by ear, and a correction for each pair of headphones you connect
+- On Android, download songs, albums and playlists and play them without a connection. They're in Library > Downloads
+- On Android, live streams on the YouTube side, with Back to live after a pause
+- On Android, your artists on Discover can be listed A to Z
+- A video's picture that broke off, after a jump for one, comes back by itself instead of staying still while the sound goes on
+
 ## 0.10.1
 
 - Sonavelt for Mac, as a beta: for Macs with an M1 or newer, from the releases page or sonavelt.org. There's no menu bar icon and no media keys yet

@@ -566,13 +566,33 @@ class PortTest {
         assertEquals(listOf("7:20", "1:02:03"), listOf(fmtTime(440.0), fmtTime(3723.0)))
     }
 
-    @Test fun searchResultsBecomeClipsOnceAndWithoutLiveOnes() {
+    @Test fun searchResultsBecomeClipsOnceAndWithoutThoseNotBegun() {
         fun video(id: String, length: String) = """{"videoRenderer":{"videoId":"$id","title":{"runs":[{"text":"A "},{"text":"title"}]},"lengthText":{"simpleText":"$length"},
             "ownerText":{"runs":[{"text":"Someone","navigationEndpoint":{"browseEndpoint":{"browseId":"UCx"}}}]},"shortViewCountText":{"simpleText":"1.2M views"},"publishedTimeText":{"simpleText":"3 years ago"}}}"""
         val more = """{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next"}}}}"""
         val r = found(JSONObject("""{"a":[${video("aaaaaaaaaaa", "1:00")},${video("bbbbbbbbbbb", "")},${video("aaaaaaaaaaa", "1:00")},$more]}"""))
         assertEquals(listOf(Clip("aaaaaaaaaaa", "A title", "Someone", "UCx", null, "1.2M views", "3 years ago", 60.0)), r.clips)
         assertEquals("next", r.more)
+    }
+
+    @Test fun aLiveStreamIsListedWithWhoIsWatching() {
+        val found = found(JSONObject("""{"a":[{"videoRenderer":{"videoId":"aaaaaaaaaaa","title":{"simpleText":"News"},"badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_LIVE_NOW"}}],
+            "shortViewCountText":{"runs":[{"text":"622"},{"text":" watching"}]}}}]}""")).clips.single()
+        assertEquals(listOf(true, 0.0, "622 watching"), listOf(found.live, found.length, found.views))
+        val c = fromLockup(JSONObject("""{"contentId":"aaaaaaaaaaa","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage":{"x":[{"thumbnailBadgeViewModel":{"text":"LIVE","badgeStyle":"THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"}}]},
+            "metadata":{"lockupMetadataViewModel":{"title":{"content":"News"},"metadata":{"rows":[{"metadataParts":[{"text":{"content":"Someone"}}]},{"metadataParts":[{"text":{"content":"2.9K watching"}}]}]}}}}"""))!!
+        assertEquals(listOf(true, "Someone", "2.9K watching"), listOf(c.live, c.channel, c.views))
+        // over by the next start: it isn't kept as live
+        assertFalse(Library.json.decodeFromString<Clip>(Library.json.encodeToString(c)).live)
+    }
+
+    @Test fun onlyABroadcastThatIsOnHasAList() {
+        fun answer(live: Boolean, url: String) = JSONObject("""{"videoDetails":{"isLive":$live},"streamingData":{"hlsManifestUrl":"$url"}}""")
+        assertEquals("https://manifest.googlevideo.com/a", liveList(answer(true, "https://manifest.googlevideo.com/a")))
+        assertNull(liveList(answer(false, "https://manifest.googlevideo.com/a")))
+        assertNull(liveList(answer(true, "http://elsewhere/")))
+        assertNull(liveList(JSONObject("{}")))
     }
 
     @Test fun aRelatedVideoIsReadFromItsLabels() {
@@ -656,7 +676,7 @@ class PortTest {
 
     @Test fun aFilterIsWrittenAsYouTubeReadsIt() {
         assertEquals(listOf("EgIQAQ==", "EgQIBBAB"), listOf(Filter().params(), Filter(date = 3).params()))
-        assertEquals("CAMSCRABGAJwAcgBAQ==", Filter(length = 3, popular = true, features = 0b101).params())
+        assertEquals("CAMSCRABGAJwAcgBAQ==", Filter(length = 3, popular = true, features = 0b1010).params())
         assertTrue(Filter(length = 4).fits(Clip("a", length = 3600.0)) && !Filter(length = 4).fits(Clip("a", length = 1500.0)))
     }
 

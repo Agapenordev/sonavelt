@@ -8,6 +8,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
@@ -67,6 +70,7 @@ sealed interface View {
     data object Recent : View
     data object Heard : View
     data object Queue : View
+    data object Downloads : View
     data object Settings : View
     data class Playlist(val name: String) : View
     /** A playlist made for you, by its place in `Home.mixes`. */
@@ -76,6 +80,7 @@ sealed interface View {
     data class Artist(val name: String) : View
     data class Album(val name: String) : View
     data class SettingsCat(val cat: Category) : View
+    data object Equalizer : View
     /** YouTube mode: its home page and search, what your channels put out, what you keep, a channel, and a video. */
     data object Videos : View
     data object VideoSearch : View
@@ -92,9 +97,9 @@ sealed interface View {
     data class Channel(val id: String) : View
     data class Watch(val clip: Clip) : View
 
-    /** On the YouTube side (true) or the music side; Settings belongs to both. */
+    /** On the YouTube side (true) or the music side; Settings and the equalizer belong to both. */
     val videos: Boolean? get() = when (this) {
-        Settings, is SettingsCat -> null
+        Settings, is SettingsCat, Equalizer -> null
         Videos, VideoSearch, Subscriptions, Channels, You, Watched, Later, Liked, VideoLists, is VideoList, is LinkedList, is Channel, is Watch -> true
         else -> false
     }
@@ -189,6 +194,9 @@ fun recover(t: Track, online: Boolean, retries: Int) = when {
     t.isRadio && retries == 1 -> Recover.Move
     else -> Recover.Tell
 }
+
+/** The next song of the queue that can play without a connection. */
+fun nextOffline(queue: List<Track>, at: Int, plays: (Track) -> Boolean): Int? = (at + 1 until queue.size).firstOrNull { plays(queue[it]) }
 
 fun count(n: Int, word: String) = if (n == 1) "1 $word" else "$n ${word}s"
 
@@ -340,6 +348,9 @@ class AppState(val ctx: Context) {
     var level by mutableFloatStateOf(0f)
     val aura = Aura()
     var cacheBytes by mutableStateOf<Long?>(null)
+    /** What you listen through, by its name; null for the phone's speaker. */
+    var output by mutableStateOf<String?>(null); private set
+    var headphoneModels by mutableStateOf<Result<List<HeadphoneModel>>?>(null); private set
     var update by mutableStateOf<Update>(Update.Idle)
 
     private val syncFile = File(ctx.filesDir, "sync.json")
@@ -356,6 +367,11 @@ class AppState(val ctx: Context) {
     var syncReplace by mutableStateOf<(() -> Unit)?>(null)
     val listens = Listens(this)
     val server = MusicServer(this)
+    val downloads = Downloads(this)
+    /** Asks before these downloads go. */
+    var dropping by mutableStateOf<List<Track>?>(null)
+    /** Without a connection: what isn't on the phone can't play. */
+    var offline by mutableStateOf(false); private set
     private val syncClock = SyncClock()
     /** What another device was playing, as the relays have it; how far this one's own is there, and on its way there. */
     private var elsewhere by mutableStateOf<Playing?>(null)
@@ -398,7 +414,14 @@ class AppState(val ctx: Context) {
         player.addListener(listener)
         // audio effects take 20-350 ms to set up: not before the first frame
         val session = player.audioSessionId
-        main.launch(Dispatchers.Default) { playback.applySound(raw.settings, session) }
+        main.launch(Dispatchers.Default) { playback.evenOut(raw.settings.level, session) }
+        Sound.apply(raw.settings, output)
+        // told at once what's connected, and then of every change
+        ctx.getSystemService(AudioManager::class.java).registerAudioDeviceCallback(object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = heardThrough()
+            override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = heardThrough()
+        }, null)
+        downloads.find(raw.downloads, sure = !raw.loadFailed)
         // pick up where you left off: last song loaded, paused, ready to start at once
         if (raw.settings.music) raw.recent.firstOrNull()?.let { t ->
             setQueue(listOf(t), 0, (raw.resume * 1000).toLong())
@@ -759,7 +782,11 @@ class AppState(val ctx: Context) {
         main.launch { try { work() } finally { busy.remove(tag) } }
     }
 
-    private fun online() = ctx.getSystemService(ConnectivityManager::class.java).activeNetwork != null
+    fun online() = ctx.getSystemService(ConnectivityManager::class.java).activeNetwork != null
+    /** On mobile data, or a Wi-Fi that counts what you use. */
+    fun metered() = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+
+    fun playsOffline(t: Track) = t.isLocal && !t.isServer || downloads.has(t) || t.isYouTube && playback.replayed(t.ref) != null
 
     suspend fun <T> io(f: () -> T): Result<T> = withContext(Dispatchers.IO) { runCatching(f) }
 
@@ -1061,7 +1088,7 @@ class AppState(val ctx: Context) {
                 if (speedEdit(t.title) && lyrics[t.key] === l) lyrics[t.key] = Lyrics(false, l.lines)
                 return@task
             }
-            if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit)
+            if (lyrics[t.key] === l) lyrics[t.key] = Lyrics(true, l.raw.map { (ts, s) -> ts * fit.ratio + fit.offset to s }, l.raw, l.length, l.artist, l.title, fit, l.words, fit.ratio)
         }
     }
 
@@ -1093,7 +1120,7 @@ class AppState(val ctx: Context) {
 
     /** Look up the audio addresses of YouTube songs likely to play next, so they start at once. */
     fun warmUp(tracks: List<Track>, heads: Int = 3) {
-        val ids = tracks.filter { it.isYouTube }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(2) // asked for many at once, YouTube refuses
+        val ids = tracks.filter { it.isYouTube && !downloads.has(it) }.map { it.ref }.filter { !YouTube.fresh(it) && it !in warming }.take(2) // asked for many at once, YouTube refuses
         if (ids.isEmpty() || warming.size >= 6 || YouTube.refusedLately) return
         warming += ids
         main.launch(warmers) {
@@ -1309,6 +1336,7 @@ class AppState(val ctx: Context) {
     fun apply(act: RowAct, list: List<Track>, from: View) {
         when (act) {
             is RowAct.Play -> when {
+                !online() && !list[act.i].isRadio && !playsOffline(list[act.i]) -> toast("Not downloaded. It plays again once you're online")
                 from == View.Queue -> { player.seekTo(act.i, 0); start() }
                 from in listOf(View.YouTube, View.Radio, View.NowPlaying) || list[act.i].isRadio -> playNow(list[act.i])
                 else -> playList(list, act.i)
@@ -1343,6 +1371,7 @@ class AppState(val ctx: Context) {
                 is View.Playlist -> { raw.playlists[from.name]?.let { pl -> pl.indexOfFirst { it.src == list[act.i].src }.takeIf { it >= 0 }?.let(pl::removeAt) }; changed() }
                 View.Favorites -> toggleFav(list[act.i])
                 View.Recent -> { raw.forget(list[act.i]); changed() }
+                View.Downloads -> downloads.remove(listOf(list[act.i]))
                 else -> {}
             }
         }
@@ -1371,10 +1400,35 @@ class AppState(val ctx: Context) {
     fun updateSettings(f: (Settings) -> Settings) {
         val before = raw.settings
         raw.settings = f(before)
-        if (raw.settings.eq != before.eq || raw.settings.level != before.level) playback.applySound(raw.settings)
+        if (raw.settings.level != before.level) playback.evenOut(raw.settings.level)
+        if (raw.settings.run { listOf(eqCurve, equalizes, headphones) } != before.run { listOf(eqCurve, equalizes, headphones) }) Sound.apply(raw.settings, output)
         if (raw.settings.speed != before.speed) applySpeed()
         changed()
     }
+
+    // ---------- equalizer ----------
+
+    private fun heardThrough() {
+        val now = listeningThrough(ctx.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS))
+        if (now == output && raw.settings.eqOutput != null) return
+        output = now
+        updateSettings { it.eqGoesTo(now) }
+        Sound.apply(raw.settings, now)
+    }
+
+    fun loadHeadphones() {
+        if (headphoneModels?.isSuccess == true || "headphones" in busy) return
+        headphoneModels = null
+        task("headphones") { headphoneModels = io { allHeadphones(ctx.cacheDir) } }
+    }
+
+    /** Even out this pair: remembered for whenever it's connected. */
+    fun correct(output: String, m: HeadphoneModel) = task("correction") {
+        io { correction(m) }.onSuccess { h -> updateSettings { it.copy(headphones = it.headphones + (output to h), eqOn = true) } }.onFailure { toast(why(it)) }
+    }
+
+    /** What's playing, video or song, for the equalizer's bars. */
+    fun scopeHeard(): Scope? = if (tube.playing) tube.scope else playback.scope.takeIf { playing }
 
     fun resetFeedback() {
         // keep blocked genres: that's a setting, not something the picks learned
@@ -1757,6 +1811,8 @@ class AppState(val ctx: Context) {
         lastPos = position()
         tube.tick(open)
         if (++saveClock % 15 == 0) saveNow()
+        offline = !online()
+        if (saveClock % 10 == 0) downloads.tick()
         syncTick()
         if (asked != plays && lastPos >= 1 && player.isPlaying && !player.hasNextMediaItem() && keepsPlaying()) findSimilar()
         // Home has no reload button: while the app is on screen it brings new picks itself
@@ -1863,7 +1919,12 @@ class AppState(val ctx: Context) {
             retriedAt = now
             val why = error.cause?.message ?: error.errorCodeName
             when (recover(t, online(), retries++)) {
-                Recover.Wait -> { waitsForNet = true; toast("No internet connection") }
+                Recover.Wait -> {
+                    // about to begin: a downloaded song further down can play now. One that stopped halfway goes on later
+                    val at = if (position() < 1) nextOffline(queue, qpos, ::playsOffline) else null
+                    if (at != null) { player.seekTo(at, 0); player.prepare() } else waitsForNet = true
+                    toast(if (at != null) "Offline: playing what's downloaded" else "No internet connection")
+                }
                 Recover.Again -> {
                     if (t.isYouTube) YouTube.forget(t.ref)
                     // a station goes on from now, not from where it stopped: that part is gone

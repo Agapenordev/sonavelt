@@ -180,7 +180,7 @@ const NOISE: &[&str] = &["official", "video", "audio", "lyrics", "lyric", "visua
 
 /// One key for every upload of a song: the artist and the title without "(Official Video)",
 /// "[Lyrics]" or "slowed + reverb".
-fn song(t: &Track) -> String {
+pub(crate) fn song(t: &Track) -> String {
     let mut depth = 0;
     let bare: String = t
         .title

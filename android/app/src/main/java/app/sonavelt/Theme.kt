@@ -36,7 +36,7 @@ val Phosphor = FontFamily(Font(R.font.phosphor))
 val PhosphorFill = FontFamily(Font(R.font.phosphor_fill))
 
 /** Phosphor icon glyphs (regular weight; HEART also exists in the fill font). */
-// res/font/phosphor*.ttf hold only these glyphs (subset from egui-phosphor 0.14 for startup speed):
+// res/font/phosphor*.ttf hold only these glyphs (subset from egui-phosphor 0.15 for startup speed):
 // a new icon must be added here AND re-subset: pyftsubset <full.ttf> --unicodes=<all Ic codepoints> --no-hinting --layout-features=''
 object Ic {
     const val ARROW_LINE_DOWN = "\uE05C"
@@ -139,4 +139,8 @@ object Ic {
     const val CHART_LINE_UP = "\uE156"
     const val ARROW_SQUARE_OUT = "\uE5DE"
     const val CHECK_CIRCLE = "\uE184"
+    const val HEADPHONES = "\uE2A6"
+    const val EAR = "\uE70C"
+    const val EQUALIZER = "\uEBBC"
+    const val ARROW_CIRCLE_DOWN = "\uE028"
 }

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12 and newer: the sync key stays on this phone, out of backups and device transfers -->
+<!-- Android 12 and newer: the sync key and downloaded songs stay on this phone, out of backups and device transfers -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="sync.json" />
@@ -8,6 +8,7 @@
         <exclude domain="file" path="listenbrainz.json.tmp" />
         <exclude domain="file" path="subsonic.json" />
         <exclude domain="file" path="subsonic.json.tmp" />
+        <exclude domain="file" path="songs" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="sync.json" />
@@ -16,5 +17,6 @@
         <exclude domain="file" path="listenbrainz.json.tmp" />
         <exclude domain="file" path="subsonic.json" />
         <exclude domain="file" path="subsonic.json.tmp" />
+        <exclude domain="file" path="songs" />
     </device-transfer>
 </data-extraction-rules>

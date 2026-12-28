@@ -53,9 +53,14 @@ private fun LazyListScope.artists(app: AppState, width: Dp) {
     // only names Deezer knows as artists: channels and uploaders aren't
     val yours = group(songs) { t -> singer(t, known).takeIf { it.isNotBlank() }?.let { artistKey(it) to it } }.mapNotNull { (name, tracks) ->
         app.artistPhoto(name)?.let { a -> Group(a.name, "", tracks, a.photoTrack()) }
-    }
+    }.let { all -> if (app.lib.settings.artistsByName) all.sortedBy { it.name.lowercase() } else all }
     val ideas = app.artistIdeas.map { (a, because) -> Group(a.name, "Like $because", emptyList(), a.photoTrack()) }
-    item { SectionTitle("Your artists", "The artists you play most") }
+    item {
+        SectionTitle("Your artists", "The artists you play most")
+        if (yours.size > 1) Box(Modifier.padding(bottom = 16.dp)) {
+            Segmented(app.lib.settings.artistsByName, listOf(false to "Most played", true to "A to Z")) { on -> app.updateSettings { it.copy(artistsByName = on) } }
+        }
+    }
     when {
         yours.isEmpty() && "photos" in app.busy -> item { Loading(round = true) }
         yours.isEmpty() -> item { EmptyState(app, Ghost.Faces, "No artists", listOf(Go.Search, Go.Import)) }
@@ -166,6 +171,7 @@ fun AlbumPage(app: AppState, name: String) {
             CoverHeader(app, covers, release?.kind ?: "Album", name, if (songs.isEmpty()) artist else "$artist · ${count(songs.size, "song")}")
             if (songs.isNotEmpty()) PlayButtons(app, { songs }) {
                 if (release != null) HeartBtn(name in app.lib.playlists, 22) { app.keep(name, songs) }
+                DownloadBtn(app, songs)
             }
         }
         if (songs.isEmpty() && release != null) item {

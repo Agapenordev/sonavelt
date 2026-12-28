@@ -46,6 +46,10 @@ data class Track(
 @Serializable enum class Palette { Artwork, Midnight, Ember, Forest, Rose, Mono }
 @Serializable enum class Eq { Off, Bass, Vocal, Bright }
 
+/** The equalizer of an output that isn't used now. */
+@Serializable
+data class EqSetup(val on: Boolean, val gains: List<Float>)
+
 @Serializable
 data class Settings(
     val background: Background = Background.Aura,
@@ -54,9 +58,22 @@ data class Settings(
     val motion: Boolean = true,
     val beat: Boolean = true,
     val uiScale: Float = 1f,
+    /** Your artists on Discover from A to Z, not those you play most first. */
+    val artistsByName: Boolean = false,
     /** Even out loudness between songs. */
     val level: Boolean = true,
+    /** The equalizer's preset, as 0.10 and before kept it: it holds until the bands or the switch are touched. */
     val eq: Eq = Eq.Off,
+    /** Its ten bands, and whether it's on. */
+    val eqCurve: List<Float>? = null,
+    val eqOn: Boolean? = null,
+    /** Presets of your own. */
+    val eqSaved: Map<String, List<Float>> = emptyMap(),
+    /** What evens out each pair of headphones, by the name it connects with. */
+    val headphones: Map<String, Headphones> = emptyMap(),
+    /** What the sound came out of last, "" for the phone's speaker, and the curves of the outputs used before. */
+    val eqOutput: String? = null,
+    val eqOutputs: Map<String, EqSetup> = emptyMap(),
     /** Jump over the parts of music videos that aren't music, as marked on SponsorBlock. */
     val skipOfftopic: Boolean = true,
     /** Playback speed for songs (pitch kept); stations always play at 1. */
@@ -75,6 +92,28 @@ data class Settings(
     val music get() = sides != Sides.YouTube
     val youtube get() = sides != Sides.Music
     val startsOnYoutube get() = youtube && (opensYoutube || !music)
+    val equalizes get() = eqOn ?: (eq != Eq.Off)
+    val gains get() = eqCurve?.takeIf { it.size == BANDS.size } ?: PRESETS.firstOrNull { it.first == eq.name }?.second ?: FLAT
+    /** On, and not flat: something is different with it. */
+    fun eqHeard(output: String?) = equalizes && (output in headphones || gains.any { it != 0f })
+
+    /** The sound comes out of something else now: its own curve, as it was left there. One that's new keeps this one. */
+    fun eqGoesTo(output: String?): Settings {
+        val to = output.orEmpty()
+        if (eqOutput == to) return this
+        if (eqOutput == null) return copy(eqOutput = to)
+        val kept = eqOutputs + (eqOutput to EqSetup(equalizes, gains))
+        val new = kept[to] ?: EqSetup(equalizes, gains)
+        return copy(eqOutput = to, eqOutputs = kept, eqOn = new.on, eqCurve = new.gains)
+    }
+
+    /** The equalizer in a few words: its preset, and your headphones. */
+    fun eqSaid(output: String?): String {
+        if (!eqHeard(output)) return ""
+        val name = (PRESETS + eqSaved.toList()).firstOrNull { it.second == gains }?.first ?: "Custom"
+        val pair = headphones[output]?.name ?: return name
+        return if (name == "Flat") pair else "$name · $pair"
+    }
 }
 
 /** What Sonavelt is used for: a side that isn't is out of sight and does nothing. */
@@ -152,6 +191,8 @@ class Library(
     /** Playlists pinned on a desktop. No pins here: kept so a sync doesn't unpin them there. */
     var pinned: MutableSet<String> = mutableSetOf(),
     var profile: Profile = Profile(),
+    /** Songs to keep on this phone, to play offline: here once they have a file (`Downloads`). */
+    val downloads: MutableList<Track> = mutableListOf(),
 ) {
     /** The file was there but couldn't be read: sync must not take this empty library for yours nor save over the file, until it is set aside. */
     @Volatile @Transient var loadFailed = false

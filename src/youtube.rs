@@ -333,11 +333,12 @@ impl Filter {
 }
 
 pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
+    let videos = || ask("search", json!({ "query": query, "params": filter.params() })).map(|a| fitting(found(&a), filter));
+    if filter != Filter::default() {
+        return videos().map(|f| Found { channels: vec![], ..f });
+    }
     let q = query.to_owned();
     let ask_channels = std::thread::spawn(move || {
-        if filter != Filter::default() {
-            return vec![];
-        }
         // a search for everything says whether a channel is meant; then there are more like it
         let of = |body| ask("search", body).map(|a| found(&a).channels).unwrap_or_default();
         let meant = of(json!({ "query": q }));
@@ -347,7 +348,7 @@ pub fn search(query: &str, filter: Filter) -> Result<Found, String> {
         let mut seen = std::collections::HashSet::new();
         meant.into_iter().chain(more.into_iter().filter(known)).filter(|c| seen.insert(c.id.clone())).take(12).collect()
     });
-    let videos = ask("search", json!({ "query": query, "params": filter.params() })).map(|a| fitting(found(&a), filter));
+    let videos = videos();
     let channels = ask_channels.join().unwrap_or_default();
     videos.map(|f| Found { channels, ..f })
 }
@@ -572,6 +573,31 @@ pub fn songs(words: &str, more: Option<&str>) -> Result<(Vec<Song>, Option<Strin
     let answer = ask_site("music", "WEB_REMIX", "1.20261201.01.00", "search", ask)?;
     let more = under(&answer, "nextContinuationData").iter().find_map(|c| c["continuation"].as_str()).map(str::to_owned);
     Ok((under(&answer, "musicResponsiveListItemRenderer").into_iter().filter_map(song).collect(), more))
+}
+
+/// How long songs are, by id, a hundred in one question. One that's gone spoils the answer for all it's asked with, so
+/// those are asked again in halves, for a while.
+pub fn lengths(ids: &[String]) -> Vec<(String, f64)> {
+    let mut found = vec![];
+    let mut left = vec![ids];
+    for _ in 0..24 {
+        let Some(part) = left.pop() else { break };
+        match ask_site("music", "WEB_REMIX", "1.20261201.01.00", "music/get_queue", json!({ "videoIds": part })) {
+            Ok(answer) => found.extend(queue_lengths(&answer)),
+            Err(_) if sources::refused_lately() => break,
+            Err(_) if part.len() > 1 => {
+                let (a, b) = part.split_at(part.len() / 2);
+                left.extend([b, a]);
+            }
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+fn queue_lengths(answer: &Value) -> Vec<(String, f64)> {
+    let songs = under(answer, "playlistPanelVideoRenderer");
+    songs.iter().filter_map(|s| Some((s["videoId"].as_str()?.to_owned(), seconds(s["lengthText"]["runs"][0]["text"].as_str()?)?))).collect()
 }
 
 fn song(row: &Value) -> Option<Song> {
@@ -1132,6 +1158,24 @@ mod tests {
         assert_eq!(song(&row("Lana Del Rey")), None);
     }
 
+    /// cargo test -- --ignored song_lengths
+    #[test]
+    #[ignore]
+    fn song_lengths_live() {
+        let ids = ["FGBhQbmPwH8", "aaaaaaaaaaa", "d_HlPboLRL8", "djV11Xbc914"].map(String::from);
+        let found = lengths(&ids);
+        println!("{found:?}");
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|(_, s)| (120.0..400.0).contains(s)));
+    }
+
+    #[test]
+    fn lengths_are_read_from_a_queue() {
+        let row = |id: &str, length: Value| json!({ "content": { "playlistPanelVideoRenderer": { "videoId": id, "lengthText": length } } });
+        let answer = json!({ "queueDatas": [row("a", json!({ "runs": [{ "text": "4:46" }] })), row("live", Value::Null), row("b", json!({ "runs": [{ "text": "1:00:02" }] }))] });
+        assert_eq!(queue_lengths(&answer), [("a".to_owned(), 286.0), ("b".to_owned(), 3602.0)]);
+    }
+
     /// cargo test -- --ignored music_songs
     #[test]
     #[ignore]
@@ -1464,7 +1508,7 @@ mod tests {
         assert_eq!(named(&new.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap().len(), 15);
         let found = search("practical engineering", Filter::default()).unwrap();
         assert!(found.channels[0].id == id && found.channels.len() > 3);
-        let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1, unwatched: false }).unwrap();
+        let long = search("how a mechanical watch works", Filter { date: 4, length: 3, popular: true, features: 1 << 2, unwatched: false }).unwrap();
         assert!(long.clips.len() >= 5 && long.clips.iter().all(|c| c.length > 1190.0), "{:?}", long.clips);
         assert!(topic("Science").unwrap().clips.len() >= 10);
         assert!(

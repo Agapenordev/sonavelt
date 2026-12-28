@@ -444,21 +444,21 @@ impl App {
                 if round_play(ui, TEXT, false).on_hover_text("Play all").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), false));
                 }
-                if icon_btn(ui, icon::SHUFFLE, None, 40.0).on_hover_text("Shuffle").clicked() {
+                if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, None, 36.0)).on_hover_text("Shuffle").clicked() {
                     *act = Some(Do::PlayAll(view.clone(), true));
                 }
             }
             match view {
                 View::LinkedList(id) => {
-                    if heart_btn(ui, false).on_hover_text("Save playlist").clicked() {
+                    if soft(ui, |ui| heart_btn(ui, false, 36.0)).on_hover_text("Save playlist").clicked() {
                         *act = Some(Do::KeepLinked(id.clone()));
                     }
                 }
                 View::VideoList(id) => {
-                    if icon_btn(ui, icon::PENCIL_SIMPLE, None, 36.0).on_hover_text("Rename").clicked() {
+                    if soft(ui, |ui| icon_btn(ui, icon::PENCIL_SIMPLE, None, 36.0)).on_hover_text("Rename").clicked() {
                         *act = Some(Do::NameList(Some(id.clone())));
                     }
-                    if icon_btn(ui, icon::TRASH, None, 36.0).on_hover_text("Delete playlist").clicked() {
+                    if soft(ui, |ui| icon_btn(ui, icon::TRASH, None, 36.0)).on_hover_text("Delete playlist").clicked() {
                         *act = Some(Do::DeleteList(id.clone()));
                     }
                 }
@@ -690,6 +690,11 @@ impl App {
 
     /// Settings > YouTube: what can be brought along, and what's shown of a video.
     pub(crate) fn video_settings(&mut self, ui: &mut Ui) {
+        let mut open_eq = false;
+        group(ui, "Sound", |ui| row(ui, "Equalizer", &self.lib.settings.eq_said(), |ui| open_eq = ui.button("Open").clicked()));
+        if open_eq {
+            self.open_equalizer();
+        }
         group(ui, "Import from YouTube", |ui| {
             let mut open = None;
             row(ui, "Everything", "", |ui| {

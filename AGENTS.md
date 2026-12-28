@@ -39,6 +39,10 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/discover.rs` | Discover pages: your artists (also from before your history begins, by the play counts) and ones like them, a search for any artist, new songs picked for you, and albums by the artists you play |
 | `src/tour.rs` | The first-run tour: a dimmed window with a light on one place at a time (`App::marks`) and a card beside it; started again from Settings > General. Those who don't get it see its light once on the button that switches sides |
 | `src/edge.rs` | The window's edge on Windows: the buttons in the corner, the strip to move it by, and resizing |
+| `src/eq.rs` | The equalizer: ten bands or free points, and a correction for your headphones (AutoEq), run on the samples in the audio callback so changes are heard at once, kept as loud as without it, with a limiter for the peaks; and its window |
+| `src/ear.rs` | Tune by ear: the questions, and the curve the answers make |
+| `src/output.rs` | What the sound comes out of (`pactl` on Linux), so each output keeps its own equalizer |
+| `src/words.rs` | Lyrics word by word: LRCLIB's word timings, checked against the lines timed by hand before they're used, and drawing a line partly sung |
 | `src/empty.rs` | Empty places: the small moving scenes, without words, and the next-step buttons a page shows when there is nothing on it or it couldn't be read |
 | `src/recommend.rs` | Home page picks: seed scoring, YouTube Mix fetch, ranking, cache (`~/.cache/sonavelt/home.json`); the similar songs that follow the queue |
 | `src/library.rs` | `Track`, `Library` (saved to `~/.config/sonavelt/library.json`), `Settings` |
@@ -68,6 +72,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/pieces.rs` | A video's address fetched in pieces for an ffmpeg older than 8.1, which would get it little faster than it plays |
 | `src/awake.rs` | Keeps the screen on while a video plays |
 | `src/rtl.rs` | Arabic and Hebrew in reading order, which egui doesn't do |
+| `src/icon.rs` | The icons' names, written with `assets/fonts/Icons.ttf` by `packaging/icons.py` |
 | `src/theme.rs` | Colors and font families. All UI colors come from here |
 | `src/logo.rs` | The logo, drawn from distance fields at any size |
 | `src/picker.rs` | The desktop's open-file dialog (XDG portal on Linux, the common dialog on Windows), for the profile picture |
@@ -150,7 +155,7 @@ The look is deliberate. Keep it.
 
 - Colors only from `theme.rs`. The accent is dynamic (`self.aura.accent`, from the cover art). Don't
   hard-code a second accent. Playback modes that are on (shuffle, repeat) use `ON`.
-- Icons are Phosphor (`egui_phosphor::regular`), 16 to 19 px, colored with a text color. No emoji
+- Icons are Lucide (`icon.rs`, written by `packaging/icons.py`: add one there), 16 to 19 px, colored with a text color; solid marks and logos are Phosphor's. No emoji
   anywhere in the interface.
 - Fonts: Bricolage Grotesque for the interface, with `semibold()` for page and section titles;
   Instrument Serif (`serif()`) only for the Now playing title, lyrics (on Android both are SemiBold instead, for reading at phone sizes), section headings (`home::section`), tour card titles; the wordmark beside the logo is `semibold()`; DM Mono

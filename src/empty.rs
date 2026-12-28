@@ -213,7 +213,7 @@ impl Stage<'_> {
                 let spring = ((x - 0.18) / 0.3).clamp(0.0, 1.0);
                 let pop = 0.32 * (spring * PI).sin() * (1.0 - spring);
                 let (ic, full, color) =
-                    if heart { (icon::HEART, egui_phosphor::fill::HEART, HEART_RED) } else { (icon::THUMBS_UP, egui_phosphor::fill::THUMBS_UP, TEXT) };
+                    if heart { (icon::HEART, icon::HEART_FULL, HEART_RED) } else { (icon::THUMBS_UP, egui_phosphor::fill::THUMBS_UP, TEXT) };
                 let tilt = if heart { 0.0 } else { 0.35 * span(x, 0.08, 0.17) * (1.0 - span(x, 0.17, 0.24)) - 0.5 * pop };
                 let scale = 1.0 - press + pop;
                 self.glyph(c, (ic, FontFamily::Proportional), 64.0, white(110).gamma_multiply(1.0 - on), tilt, scale);

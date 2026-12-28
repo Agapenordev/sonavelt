@@ -192,23 +192,28 @@ impl App {
 
     /// Looks up an artist's songs and albums, unless they are known.
     pub(crate) fn find_artist(&mut self, name: &str) {
+        self.find_artist_tracks(name);
+        let key = library::artist_key(name);
+        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(format!("{key}/")) {
+            self.artist_albums.remove(&key);
+            let name = name.to_owned();
+            self.spawn("artist albums", move || Msg::ArtistAlbums(key, sources::artist_albums(&name)));
+        }
+    }
+
+    pub(crate) fn find_artist_tracks(&mut self, name: &str) {
         let key = library::artist_key(name);
         if self.artist_tracks.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(key.clone()) {
             self.artist_tracks.remove(&key);
             let (name, key, tx, ctx) = (name.to_owned(), key.clone(), self.tx.clone(), self.ctx.clone());
             self.spawn("artist", move || {
                 let first = |songs| {
-                    let _ = tx.send(Msg::ArtistTracks(key.clone(), Ok(songs)));
+                    let _ = tx.send(Msg::ArtistTracks(key.clone(), Ok(songs), false));
                     ctx.request_repaint();
                 };
                 let all = sources::artist_songs(&name, first);
-                Msg::ArtistTracks(key, all)
+                Msg::ArtistTracks(key, all, true)
             });
-        }
-        if self.artist_albums.get(&key).is_none_or(Vec::is_empty) && self.finding.insert(format!("{key}/")) {
-            self.artist_albums.remove(&key);
-            let name = name.to_owned();
-            self.spawn("artist albums", move || Msg::ArtistAlbums(key, sources::artist_albums(&name)));
         }
     }
 
@@ -476,9 +481,7 @@ impl App {
         ui.set_opacity(k);
 
         // its name, and the button that plays just these songs
-        let here = !songs.is_empty()
-            && self.queue.first().map(|t| &t.source) == songs.first().map(|t| &t.source)
-            && self.current.as_ref().is_some_and(|c| songs.iter().any(|t| t.source == c.source));
+        let here = self.plays(songs);
         let btn = Rect::from_min_size(r.min + vec2(0.0, 20.0), Vec2::splat(48.0));
         let sense = if songs.is_empty() { Sense::hover() } else { Sense::click() };
         let play = ui.interact(btn, ui.id().with("play"), sense).on_hover_cursor(egui::CursorIcon::PointingHand);

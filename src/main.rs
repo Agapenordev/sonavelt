@@ -11,17 +11,21 @@ mod clips;
 mod comments;
 mod discord;
 mod discover;
+mod ear;
 mod edge;
 mod elsewhere;
 mod empty;
+mod eq;
 mod history;
 mod home;
+mod icon;
 mod library;
 mod listens;
 mod lists;
 mod live;
 mod logo;
 mod mpris;
+mod output;
 mod outside;
 mod picker;
 mod pieces;
@@ -44,13 +48,14 @@ mod updater;
 mod video;
 mod viz;
 mod when;
+mod words;
 mod youtube;
 
 use art::ArtCache;
 use base64::prelude::{BASE64_STANDARD as BASE64, Engine as _};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use egui_phosphor::regular as icon;
-use library::{Action, Background, Binding, EQ_FREQS, Eq, Library, Palette, Source, Track};
+use egui_phosphor::fill;
+use library::{Action, Background, Binding, Eq, Library, Palette, Source, Track};
 use sources::Lyrics;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -80,6 +85,8 @@ const GENRES: &[(&str, &str)] = &[
 const ROW_H: f32 = 56.0;
 /// A song's line under its album's cover.
 const COMPACT_H: f32 = 30.0;
+/// The line of buttons in a collection's header.
+const HEAD_BUTTONS: f32 = 40.0;
 /// Seconds from which a track counts as a mix or set, whose place is remembered.
 const LONG: f64 = 20.0 * 60.0;
 /// What each program Sonavelt plays through does, for the install screen.
@@ -193,6 +200,8 @@ impl Importing {
 }
 
 enum Msg {
+    /// The list of headphones, or the correction for a pair of them.
+    Eq(eq::News),
     /// The Radio page's picks, and why each station for you is there.
     Picks(Vec<Track>, HashMap<String, String>),
     /// ffmpeg, yt-dlp or deno that couldn't be found.
@@ -210,11 +219,13 @@ enum Msg {
     Downloaded(Track, Result<(), String>),
     Removed(Track, Result<(), String>),
     MissingDownloads(Vec<String>),
+    /// How long songs kept without their length are, by `Track::key`.
+    Lengths(HashMap<String, f64>),
     Cache(Result<u64, String>),
     Lyrics(Track, Result<Lyrics, String>),
     /// Where the lyrics fall in this upload, by its sound.
     LyricFit(String, Option<align::Fit>),
-    ArtistTracks(String, Result<Vec<Track>, String>),
+    ArtistTracks(String, Result<Vec<Track>, String>, bool),
     ArtistAlbums(String, Result<Vec<sources::AlbumPick>, String>),
     /// The songs of an album opened on an artist's page, by the artist's key and its name.
     ArtistAlbum(String, String, Result<Vec<Track>, String>),
@@ -460,6 +471,9 @@ struct App {
     local_albums: Vec<discover::Group>,
     /// Your library by artist, and the artist on screen
     yours: Rc<discover::Yours>,
+    /// The library whose songs without a length were looked up, and the ones already asked about.
+    lengths_of: u64,
+    lengths_asked: HashSet<String>,
     artist: Rc<artist::ArtistSongs>,
     opened: artist::Opened,
     yt: Vec<Track>,
@@ -559,10 +573,11 @@ struct App {
     found: Vec<Track>,
     /// The songs Discover's Songs page (or an album) lists, gathered when it opens.
     songs: Vec<Track>,
+    song_picks: discover::SongPicks,
     /// Albums for you on the Albums page, by the artists you play most.
     album_picks: Vec<sources::AlbumPick>,
     /// The same as the Albums page shows them, until they change
-    album_shelves: Option<Vec<(&'static str, &'static str, Vec<discover::Group>)>>,
+    album_shelves: Option<discover::AlbumShelves>,
     /// Who they were asked for, and when
     albums_of: Option<(Vec<String>, Instant)>,
     /// Why the songs of the release on screen couldn't be read
@@ -582,6 +597,8 @@ struct App {
     avatar: Option<egui::TextureHandle>,
     /// Non-music parts per YouTube video, looked up when it starts.
     offtopic: HashMap<String, Vec<(f64, f64)>>,
+    /// The equalizer's window.
+    desk: eq::Desk,
     picker: Option<String>,
     pick_query: String,
     genre_input: String,
@@ -641,6 +658,7 @@ impl App {
             e.filter = lib.settings.audio_filter(true);
             e.speed = lib.settings.speed as f64;
         }
+        eq::apply(&lib.settings, false);
         ctx.set_zoom_factor(lib.settings.ui_scale);
         let (tray_tx, tray_rx) = channel();
         let mpris = mpris::Mpris::spawn(tray_tx.clone(), ctx.clone());
@@ -715,6 +733,7 @@ impl App {
             ask_first: false,
             resume: None,
             offtopic: HashMap::new(),
+            desk: Default::default(),
             fading: None,
             keys_open: false,
             recording_shortcut: None,
@@ -742,6 +761,7 @@ impl App {
             category: Category::Appearance,
             found: vec![],
             songs: vec![],
+            song_picks: Default::default(),
             album_picks: vec![],
             album_shelves: None,
             albums_of: None,
@@ -798,6 +818,8 @@ impl App {
             local: vec![],
             local_albums: vec![],
             yours: Default::default(),
+            lengths_of: u64::MAX,
+            lengths_asked: HashSet::new(),
             artist: Default::default(),
             opened: Default::default(),
             yt: vec![],
@@ -917,6 +939,29 @@ impl App {
         });
     }
 
+    /// Looks up the length of the songs you keep that came without it, a hundred at a time.
+    fn find_lengths(&mut self) {
+        if self.lengths_of == library::changes() || self.busy.contains("lengths") || self.offline || sources::refused_lately() || !self.lib.settings.music() {
+            return;
+        }
+        let ids: Vec<String> = self.lib.without_length().into_iter().filter(|id| !self.lengths_asked.contains(*id)).take(100).map(str::to_owned).collect();
+        if ids.is_empty() {
+            self.lengths_of = library::changes();
+            return;
+        }
+        self.lengths_asked.extend(ids.iter().cloned());
+        self.spawn("lengths", move || Msg::Lengths(youtube::lengths(&ids).into_iter().map(|(id, secs)| (format!("y:{id}"), secs)).collect()));
+    }
+
+    fn learn_lengths(&mut self, found: &HashMap<String, f64>) {
+        for t in self.queue.iter_mut().chain(&mut self.current).filter(|t| t.duration.is_none()) {
+            t.duration = found.get(&t.key()).copied();
+        }
+        if self.lib.learn_lengths(found) {
+            self.lib.save();
+        }
+    }
+
     fn toast(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), self.ctx.input(|i| i.time)));
     }
@@ -993,6 +1038,12 @@ impl App {
             self.qpos = 0;
         }
         self.start();
+    }
+
+    /// Whether this list is what's playing, in whatever order.
+    fn plays(&self, list: &[Track]) -> bool {
+        self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source))
+            && same_songs(list, self.queue.iter().filter(|t| self.follow.added.is_empty() || !self.follow.added.contains(&t.key())))
     }
 
     fn toggle_shuffle(&mut self) {
@@ -1232,6 +1283,7 @@ impl App {
         self.save_position();
         library::flush();
         self.share_leaving();
+        output::stop();
     }
 
     /// On quit: remember how far into the last song you were, so the next launch picks up there.
@@ -1283,6 +1335,7 @@ impl App {
 
     /// Hear changed sound settings now: restart from the same spot.
     fn apply_sound(&mut self) {
+        eq::apply(&self.lib.settings, false);
         let live = self.current.as_ref().is_some_and(|t| t.is_radio());
         let Ok(e) = &mut self.engine else { return };
         let (filter, speed) = (self.lib.settings.audio_filter(!live), if live { 1.0 } else { self.lib.settings.speed as f64 });
@@ -1454,14 +1507,17 @@ impl App {
             }
             View::VideoSearch(q) => self.tube.query = q,
             View::Videos => self.feed_again(),
-            View::Songs => self.songs = self.new_songs(),
+            View::Songs => self.find_songs(),
             View::Album(name) => {
                 self.songs = self.album_songs(&name);
                 self.album_problem = None;
                 self.find_album_songs();
             }
             View::OwnAlbum(first) => self.songs = discover::own_album(&self.local_albums, &first).map(|a| a.tracks.clone()).unwrap_or_default(),
-            View::Albums => self.find_albums(),
+            View::Albums => {
+                self.album_shelves = None;
+                self.find_albums();
+            }
             View::Artists => {
                 self.photos_asked.clear();
                 self.find_heard();
@@ -1832,6 +1888,7 @@ impl App {
             self.spawn("net", || Msg::Online(sources::online()));
         }
         self.sync_tick();
+        self.eq_tick(ctx);
         let hover = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(WARM)));
         let hover = hover.filter(|id| !matches!(self.current.as_ref().map(|t| &t.source), Some(Source::YouTube(cur)) if cur == id && self.playing()));
         if hover != self.hovered_song {
@@ -1855,7 +1912,7 @@ impl App {
                     self.busy.remove("local");
                     self.local_albums = albums;
                     self.local = v;
-                    self.sort_own_albums();
+                    self.album_shelves = None;
                     library::changed();
                 }
                 Msg::YouTube(q, r) => {
@@ -1999,6 +2056,10 @@ impl App {
                         self.lib.save();
                     }
                 }
+                Msg::Lengths(found) => {
+                    self.busy.remove("lengths");
+                    self.learn_lengths(&found);
+                }
                 Msg::Cache(result) => {
                     self.busy.remove("cache");
                     match result {
@@ -2017,6 +2078,7 @@ impl App {
                         Err(e) => self.toast(format!("Couldn't remove download · {e}")),
                     }
                 }
+                Msg::Eq(news) => self.eq_news(news),
                 Msg::Offtopic(id, parts) => {
                     self.busy.remove("offtopic");
                     self.offtopic.insert(id, parts);
@@ -2037,6 +2099,7 @@ impl App {
                     match (fit, self.lyrics.get_mut(&k)) {
                         (Some(fit), Some(Ok(l))) => {
                             l.lines = l.raw.iter().map(|(at, s)| ((at * fit.ratio + fit.offset).max(0.0), s.clone())).collect();
+                            l.pace = fit.ratio;
                             l.synced = true;
                         }
                         // the words alone rather than a line lit seconds too early or late
@@ -2082,7 +2145,7 @@ impl App {
                     home.save();
                     self.home = home;
                     if self.view == View::Songs {
-                        self.songs = self.new_songs();
+                        self.find_songs();
                     }
                     self.warm_home();
                 }
@@ -2114,6 +2177,8 @@ impl App {
                     self.offline = !up;
                     if back && self.home.stale() && self.lib.settings.music() {
                         self.refresh_home();
+                    } else if back && self.view == View::Songs && self.lib.settings.music() {
+                        self.more_songs(None);
                     }
                 }
                 Msg::Avatar(saved) => {
@@ -2194,14 +2259,18 @@ impl App {
                         self.songs = self.album_songs(&name);
                     }
                 }
-                Msg::ArtistTracks(key, r) => {
-                    self.busy.remove("artist");
+                Msg::ArtistTracks(key, r, complete) => {
+                    if complete {
+                        self.busy.remove("artist");
+                        self.finding.remove(&key);
+                    }
                     self.opened.found(&key, None, r.as_ref().map(|t| t.is_empty()));
-                    self.finding.remove(&key);
                     self.artist_tracks.insert(key.clone(), r.unwrap_or_default());
                     library::changed();
                     if matches!(&self.view, View::Artist(name) if library::artist_key(name) == key) {
                         self.warm_artist(&key);
+                    } else if self.view == View::Songs && self.lib.settings.music() {
+                        self.more_songs(Some(&key));
                     }
                 }
                 Msg::ArtistAlbums(key, r) => {
@@ -2407,6 +2476,14 @@ impl App {
                 self.listen_tick(&t, self.session_heard.0);
             }
         }
+        // a song that came without its length has it from now on
+        if heard > 0.0
+            && let Some(secs) = self.duration().filter(|d| *d > 0.0)
+            && let Some(t) = self.current.as_ref().filter(|t| t.duration.is_none() && !t.is_radio())
+        {
+            self.learn_lengths(&HashMap::from([(t.key(), secs)]));
+        }
+        self.find_lengths();
         self.listens_send();
         if self.home_again && !self.busy.contains("home") && self.lib.settings.music() {
             self.home_again = false;
@@ -3138,6 +3215,7 @@ impl App {
         self.qpos = 0;
         self.lib.save();
         self.album_picks.clear();
+        self.song_picks = Default::default();
         self.album_shelves = None;
         self.albums_of = None;
         self.artist_ideas.clear();
@@ -3330,8 +3408,11 @@ impl App {
         }
         p.hline(full.x_range(), full.top(), Stroke::new(1.0, HAIR));
         let inner = full.shrink2(vec2(16.0, 12.0));
-        let left = Rect::from_min_size(inner.min, vec2(280.0, inner.height()));
-        let right = Rect::from_min_max(pos2(inner.right() - 280.0, inner.top()), inner.max);
+        // a narrow window has no room for the equalizer's button
+        let roomy = inner.width() >= 1000.0;
+        let side = if roomy { 316.0 } else { 280.0 };
+        let left = Rect::from_min_size(inner.min, vec2(side, inner.height()));
+        let right = Rect::from_min_max(pos2(inner.right() - side, inner.top()), inner.max);
         // equal sides keep the controls in the middle of the window; a seek bar wider than this is hard to aim
         let half = ((right.left() - left.right()) / 2.0 - 24.0).min(360.0);
         let mid = inner.center().x;
@@ -3388,7 +3469,7 @@ impl App {
                 });
                 let fav = self.lib.is_fav(&t);
                 let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
-                if heart_btn(ui, fav).on_hover_text(fav_tip).clicked() {
+                if heart_btn(ui, fav, 32.0).on_hover_text(fav_tip).clicked() {
                     self.toggle_favorite(&t);
                 }
                 if !t.is_radio() {
@@ -3429,6 +3510,9 @@ impl App {
                 let queue_tip = with_key("Queue", &self.lib.settings.shortcuts.label(Action::Queue));
                 if icon_btn(ui, icon::QUEUE, self.panel.then_some(accent), 32.0).on_hover_text(queue_tip).clicked() {
                     self.panel = !self.panel;
+                }
+                if roomy {
+                    self.eq_button(ui);
                 }
                 // radio can't change speed, and the lyrics button only shows when there are lyrics to open
                 let live = self.current.as_ref().is_none_or(|t| t.is_radio());
@@ -3481,13 +3565,26 @@ impl App {
                             None if l.synced => white(110),
                             None => TEXT2,
                         };
-                        let rich = RichText::new(line).font(FontId::new(if l.synced { 32.0 } else { 26.0 }, serif())).color(col);
-                        let r = ui.add(egui::Label::new(rich).wrap().sense(if l.synced { Sense::click() } else { Sense::hover() }));
-                        if l.synced && Some(i) == cur {
+                        let font = FontId::new(if l.synced { 32.0 } else { 26.0 }, serif());
+                        let galley = words::layout(ui.painter(), line, font, ui.available_width());
+                        let (rect, r) = ui.allocate_exact_size(galley.size(), if l.synced { Sense::click() } else { Sense::hover() });
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, line));
+                        let p = ui.painter();
+                        let timed = l.words.get(i).filter(|w| !w.is_empty() && l.synced);
+                        if let Some(words) = timed.filter(|_| Some(i) == cur) {
+                            // the line itself is there a moment early; its words are lit as they're heard
+                            let sung = words::sung(words, (pos - 0.27 - *ts) / l.pace);
+                            words::paint(p, rect.min, &galley, sung, white(120), TEXT);
+                            if self.engine.as_ref().is_ok_and(|e| !e.paused()) {
+                                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                            }
+                        } else {
+                            p.galley_with_override_text_color(rect.min, galley, col);
+                        }
+                        if l.synced && Some(i) == cur && timed.is_none() {
                             let end = l.lines.get(i + 1).map(|(next, _)| *next).unwrap_or(*ts + 4.0);
                             let frac = ((pos - *ts) / (end - *ts).max(0.25)).clamp(0.0, 1.0) as f32;
                             let y = r.rect.bottom() + 4.0;
-                            let p = ui.painter();
                             p.hline(r.rect.x_range(), y, Stroke::new(2.0, white(28)));
                             p.hline(r.rect.left()..=r.rect.left() + r.rect.width() * frac, y, Stroke::new(2.0, accent));
                             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -3556,11 +3653,38 @@ impl App {
             .find(|&s| p.layout_no_wrap(title.to_owned(), FontId::new(s, semibold()), TEXT).size().x <= room)
             .unwrap_or(40.0);
         let x = cover.right() + 28.0;
-        let y = cover.bottom() - big * 1.15;
+        // the buttons go under it, level with the cover's foot
+        let y = cover.bottom() - HEAD_BUTTONS - 16.0 - big * 1.15;
         text(p, pos2(x, y), title, big, TEXT, room, semibold());
         text(p, pos2(x, y - 20.0), kind, 13.0, TEXT2, room, FontFamily::Proportional);
         ui.add_space(24.0);
         ui.interact(r, ui.id().with(("cover_header", title)), Sense::click())
+    }
+
+    /// A collection's buttons, under its name, with the filter at the end of their line; or on lines of their own, without a
+    /// cover to stand beside and where the window is too narrow.
+    fn head_buttons(&mut self, ui: &mut Ui, head: &egui::Response, filter: bool, buttons: impl FnOnce(&mut Self, &mut Ui)) {
+        let r = head.rect;
+        let beside = r.height() >= 168.0;
+        let top = (r.bottom() - HEAD_BUTTONS).round();
+        let line = Rect::from_min_max(pos2(r.left() + r.height() + 28.0, top), pos2(r.right(), top + HEAD_BUTTONS));
+        let mut own = (!beside).then(|| ui.available_rect_before_wrap()).map(|a| Rect::from_min_size(a.min, vec2(a.width(), HEAD_BUTTONS)));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(own.unwrap_or(line)).layout(egui::Layout::left_to_right(Align::Center)));
+        bar.spacing_mut().item_spacing.x = 8.0;
+        // a row inside starts this tall and would grow downwards, off the line's middle
+        bar.spacing_mut().interact_size.y = HEAD_BUTTONS;
+        buttons(self, &mut bar);
+        if filter && bar.available_width() >= 240.0 {
+            filter_box(&mut bar, &mut self.filter);
+        } else if filter {
+            let top = ui.cursor().min + vec2(0.0, if beside { 0.0 } else { HEAD_BUTTONS + 12.0 });
+            let below = Rect::from_min_size(top, vec2(ui.available_width(), HEAD_BUTTONS));
+            filter_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(below)), &mut self.filter);
+            own = Some(own.map_or(below, |o| o.union(below)));
+        }
+        if let Some(own) = own {
+            ui.add_space(own.height() + 20.0);
+        }
     }
 
     fn list(&mut self, ui: &mut Ui, which: View) {
@@ -3592,13 +3716,17 @@ impl App {
             ui.add_space(24.0);
             return self.empty_state(ui, ghost, name, go);
         }
-        let f = self.filter.to_lowercase();
-        let idx: Vec<usize> =
-            (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect();
-        if idx.is_empty() {
+        let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
+        // Grids already show their filtered results. Only rows need indices into the original list.
+        let idx: Vec<usize> = if grid {
+            Vec::new()
+        } else {
+            let f = self.filter.to_lowercase();
+            (0..list.len()).filter(|&i| f.is_empty() || format!("{} {}", list[i].title, list[i].artist).to_lowercase().contains(&f)).collect()
+        };
+        if !grid && idx.is_empty() {
             return self.empty_state(ui, empty::Ghost::Look, "No songs found", &[]);
         }
-        let grid = matches!(which, View::YouTube | View::Radio | View::Songs);
         let removable = matches!(which, View::Queue | View::Playlist(_) | View::Favorites | View::Recent);
         if !grid && !self.selected.is_empty() {
             let selected_tracks: Vec<Track> = list.iter().filter(|t| self.selected.contains(&t.key())).cloned().collect();
@@ -3686,15 +3814,16 @@ impl App {
             compact: false,
         };
         let mut moved = None;
-        let act = if grid {
+        let (act, near_end) = if grid {
             let since = match which {
                 View::Radio => self.radio_since,
                 View::Songs => self.view_since,
                 _ => 0.0,
             };
-            card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since)
+            let reset = which == View::Songs && std::mem::take(&mut self.song_picks.reset_scroll);
+            card_grid(ui, list, &row, &mut self.art, which != View::YouTube, since, reset)
         } else {
-            track_list(ui, list, &idx, &row, &mut self.art, &mut moved)
+            (track_list(ui, list, &idx, &row, &mut self.art, &mut moved), false)
         };
         if moved.is_some() {
             if let (Some((from, to)), View::Playlist(name)) = (moved, &which)
@@ -3745,6 +3874,9 @@ impl App {
                 self.apply(act, &list);
             }
             None => {}
+        }
+        if which == View::Songs && near_end && self.filter.trim().is_empty() {
+            self.next_songs();
         }
     }
 
@@ -3831,21 +3963,18 @@ impl App {
         }
     }
 
-    /// Play (pause while this list is the one playing), shuffle and download for a view's songs,
+    /// Play (pause while this list is the one playing) and shuffle for a view's songs,
     /// copied only when one is clicked (a library can be thousands).
     fn play_buttons(&mut self, ui: &mut Ui, which: View) -> egui::Response {
         let accent = self.aura.accent;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             let songs = |app: &Self| track_source(&which, &app.yt, &app.radios, &app.lib, &app.queue, &app.home, &app.found, &app.songs).to_vec();
             let list = track_source(&which, &self.yt, &self.radios, &self.lib, &self.queue, &self.home, &self.found, &self.songs);
             if list.is_empty() {
                 return;
             }
-            let here = self.queue.first().map(|t| &t.source) == list.first().map(|t| &t.source)
-                && self.current.as_ref().is_some_and(|c| list.iter().any(|t| t.source == c.source));
-            // whether all of a playlist's YouTube songs are downloaded; None when there is nothing to download
-            let saved = matches!(which, View::Playlist(_) | View::Mix(_) | View::Favorites).then(|| self.lib.all_downloaded(list)).flatten();
+            let here = self.plays(list);
             if round_play(ui, accent, here && self.playing()).on_hover_text(if here { "Play or pause" } else { "Play" }).clicked() {
                 if here {
                     self.toggle_play();
@@ -3853,19 +3982,12 @@ impl App {
                     self.play_list(songs(self), 0);
                 }
             }
-            if icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 36.0).on_hover_text("Shuffle play").clicked() {
+            if soft(ui, |ui| icon_btn(ui, icon::SHUFFLE, self.shuffle.is_some().then_some(ON), 36.0)).on_hover_text("Shuffle play").clicked() {
                 // turns shuffle on and starts anywhere in the list
                 let list = songs(self);
                 let start = (seed() % list.len().max(1) as u64) as usize;
                 self.shuffle = Some(vec![]);
                 self.play_list(list, start);
-            }
-            if let Some(saved) = saved {
-                if saved {
-                    icon_btn(ui, icon::CHECK_CIRCLE, Some(accent), 36.0).on_hover_text("Downloaded: plays offline");
-                } else if icon_btn(ui, icon::DOWNLOAD_SIMPLE, None, 36.0).on_hover_text("Download for offline listening").clicked() {
-                    self.download(&songs(self));
-                }
             }
         })
         .response
@@ -3884,7 +4006,7 @@ impl App {
         } else {
             "Save to your library"
         };
-        if !heart_btn(ui, kept).on_hover_text(tip).clicked() {
+        if !soft(ui, |ui| heart_btn(ui, kept, 36.0)).on_hover_text(tip).clicked() {
             return;
         }
         if own {
@@ -3997,7 +4119,7 @@ impl App {
                         }
                     });
                     let fav_tip = with_key("Favorite", &self.lib.settings.shortcuts.label(Action::Favorite));
-                    if heart_btn(ui, self.lib.is_fav(t)).on_hover_text(fav_tip).clicked() {
+                    if heart_btn(ui, self.lib.is_fav(t), 32.0).on_hover_text(fav_tip).clicked() {
                         self.toggle_favorite(t);
                     }
                 });
@@ -4553,7 +4675,7 @@ impl App {
                         && q.contains("list=")
                         && !self.yt.is_empty()
                         && !self.busy.contains("import")
-                        && heart_btn(ui, false).on_hover_text("Save as playlist").clicked()
+                        && heart_btn(ui, false, 32.0).on_hover_text("Save as playlist").clicked()
                     {
                         let (tracks, url) = (self.yt.clone(), q.clone());
                         self.spawn("import", move || Msg::Imported(sources::youtube_playlist_title(&url), tracks));
@@ -4582,12 +4704,11 @@ impl App {
                 self.list(ui, View::Radio);
             }
             View::Favorites => {
-                self.cover_header(ui, (icon::HEART, FAVORITES_TILE), &[], "Playlist", "Favorites", &count(self.lib.favorites.len(), "song"));
-                ui.horizontal(|ui| {
-                    self.play_buttons(ui, View::Favorites);
-                    filter_box(ui, &mut self.filter);
+                let head = self.cover_header(ui, (icon::HEART, FAVORITES_TILE), &[], "Playlist", "Favorites", &count(self.lib.favorites.len(), "song"));
+                let any = !self.lib.favorites.is_empty();
+                self.head_buttons(ui, &head, any, |app, ui| {
+                    app.play_buttons(ui, View::Favorites);
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Favorites);
             }
             View::Artist(name) => self.artist_page(ui, &name),
@@ -4629,31 +4750,26 @@ impl App {
                 let kind = if self.lib.pinned.contains(&name) { "Pinned playlist" } else { "Playlist" };
                 let head = self.cover_header(ui, (icon::PLAYLIST, white(24)), &covers, kind, &name, &meta);
                 self.playlist_menu(&head, &name);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    self.play_buttons(ui, View::Playlist(name.clone()));
-                    if icon_btn(ui, icon::PLUS, None, 36.0).on_hover_text("Add songs").clicked() {
-                        self.picker = Some(name.clone());
-                        self.pick_query.clear();
-                    }
+                self.head_buttons(ui, &head, count > 0, |app, ui| {
                     if count > 0 {
-                        filter_box(ui, &mut self.filter);
+                        app.play_buttons(ui, View::Playlist(name.clone()));
+                    }
+                    if soft(ui, |ui| icon_btn(ui, icon::PLUS, None, 36.0)).on_hover_text("Add songs").clicked() {
+                        app.picker = Some(name.clone());
+                        app.pick_query.clear();
                     }
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Playlist(name.clone()));
                 self.suggestions(ui, &name);
             }
             View::Mix(i) => {
                 let Some(mix) = self.home.mixes.get(i).cloned() else { return self.set_view(View::Home) };
                 let covers: Vec<Track> = mix.tracks.iter().take(4).cloned().collect();
-                self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
-                ui.horizontal(|ui| {
-                    self.play_buttons(ui, View::Mix(i));
-                    self.keep_button(ui, &mix.title, &mix.tracks);
-                    filter_box(ui, &mut self.filter);
+                let head = self.cover_header(ui, (icon::SPARKLE, white(24)), &covers, "Made for you", &mix.title, &count(mix.tracks.len(), "song"));
+                self.head_buttons(ui, &head, true, |app, ui| {
+                    app.play_buttons(ui, View::Mix(i));
+                    app.keep_button(ui, &mix.title, &mix.tracks);
                 });
-                ui.add_space(20.0);
                 self.list(ui, View::Mix(i));
             }
         }
@@ -4686,6 +4802,7 @@ impl eframe::App for App {
         self.sync_confirm_modal(&ctx);
         self.sync_replace_modal(&ctx);
         self.tools_modal(&ctx);
+        self.equalizer(&ctx);
         if self.keys_open {
             let mut open_settings = false;
             let m = egui::Modal::new("shortcuts".into()).frame(lists::window_frame()).show(&ctx, |ui| {
@@ -4851,6 +4968,13 @@ fn song_input(lib: &Library, warm: &mut HashMap<String, (sources::Address, Insta
             audio::Input::YouTube(id.clone(), address.0.clone())
         }
     })
+}
+
+/// Whether the queue is mostly this list's songs and the other way around: it can be shuffled, or a few changed since.
+fn same_songs<'a>(list: &[Track], queue: impl Iterator<Item = &'a Track>) -> bool {
+    let list: HashSet<&Source> = list.iter().map(|t| &t.source).collect();
+    let queue: HashSet<&Source> = queue.map(|t| &t.source).collect();
+    list.intersection(&queue).count() * 2 > list.len().max(queue.len())
 }
 
 /// Offline: the songs of `list` that can play, and where the one asked for (or the next playable one) is among them.
@@ -5057,6 +5181,8 @@ fn track_list(ui: &mut Ui, list: &[Track], idx: &[usize], c: &RowCtx, cache: &mu
     // shrinks to a short list's height, so what follows the list (a playlist's suggestions) sits right under it
     egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // clear of the scroll bar, and as wide as what's above the list
+        ui.set_max_width(ui.available_width() - 12.0);
         let first = range.start;
         for (n, &i) in idx[range].iter().enumerate() {
             act = track_row(ui, list, i, first + n + 1, c, cache, moved).or(act.take());
@@ -5108,7 +5234,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     if is_cur {
         viz::eq(p, num - vec2(4.0, 0.0), t_now, c.level, c.playing, c.accent);
     } else if hover > 0.5 {
-        p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY, FontId::proportional(15.0), TEXT);
+        p.text(num, egui::Align2::RIGHT_CENTER, icon::PLAY_FULL, FontId::proportional(14.0), TEXT);
     } else {
         p.text(num, egui::Align2::RIGHT_CENTER, n.to_string(), FontId::monospace(12.0), MUTED);
     }
@@ -5122,8 +5248,8 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     let theirs = c.by.is_some_and(|by| library::artist_key(&artist) == by);
     if c.compact {
         // the time stands where the plus comes up
-        (download, heart, plus) = (from_right(88.0), from_right(56.0), from_right(20.0));
-        let room = r.width() - 44.0 - if online { 104.0 } else { 74.0 };
+        (download, heart, plus) = (from_right(98.0), from_right(20.0), from_right(58.0));
+        let room = r.width() - 44.0 - if online { 114.0 } else { 84.0 };
         let y = r.center().y - 9.0;
         text(p, pos2(r.left() + 44.0, y), &title, 14.0, title_col, room, if is_cur { semibold() } else { FontFamily::Proportional });
         if !theirs {
@@ -5133,23 +5259,32 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
             }
         }
         if let Some(d) = t.duration {
-            p.text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), TEXT2.gamma_multiply(1.0 - hover));
+            p.text(
+                pos2(r.right() - 44.0, r.center().y),
+                egui::Align2::RIGHT_CENTER,
+                fmt_time(d),
+                FontId::proportional(13.0),
+                TEXT2.gamma_multiply(1.0 - hover),
+            );
         }
     } else {
-        (download, heart, plus) = (from_right(160.0), from_right(56.0), from_right(24.0));
+        (download, heart, plus) = (from_right(152.0), from_right(24.0), from_right(120.0));
         let thumb = Rect::from_min_size(r.min + vec2(44.0, 8.0), Vec2::splat(40.0));
         art_img(p, cache, t, thumb, 8);
-        let text_w = r.width() - if online { 280.0 } else { 240.0 };
+        let text_w = r.width() - if online { 276.0 } else { 244.0 };
         text(p, thumb.right_top() + vec2(14.0, 1.0), &title, 15.0, title_col, text_w, semibold());
         let under = t.album.as_ref().filter(|_| theirs).unwrap_or(&artist);
         text(p, thumb.right_top() + vec2(14.0, 21.0), under, 13.0, TEXT2, text_w, FontFamily::Proportional);
-        if let Some(d) = t.duration {
-            p.text(pos2(r.right() - 88.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_time(d), FontId::proportional(13.0), MUTED);
+        let time = t.duration.map(fmt_time).or(t.is_radio().then(|| "Live".into()));
+        if let Some(time) = time {
+            p.text(pos2(r.right() - 52.0, r.center().y), egui::Align2::RIGHT_CENTER, time, FontId::proportional(13.0), MUTED);
         }
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
     let hl = |rect: Rect| if rect.contains(pointer) { TEXT } else { TEXT2 };
-    if saved || (online && hover > 0.0) {
+    // in what you keep, downloading is in the menu
+    let quick = online && !saved && !c.removable;
+    if saved || (quick && hover > 0.0) {
         let (icon, color) = if saved { (icon::CHECK_CIRCLE, c.accent) } else { (icon::DOWNLOAD_SIMPLE, hl(download).gamma_multiply(hover)) };
         p.text(download.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
     }
@@ -5165,7 +5300,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
             RowAct::Fav(i)
         } else if plus.contains(at) {
             RowAct::Enqueue(i)
-        } else if online && !saved && download.contains(at) {
+        } else if quick && download.contains(at) {
             RowAct::Download(i)
         } else {
             RowAct::Play(i)
@@ -5175,7 +5310,7 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
         resp.on_hover_text(if fav { "Remove from favorites" } else { "Add to favorites" })
     } else if plus.contains(pointer) {
         resp.on_hover_text("Add to queue")
-    } else if online && download.contains(pointer) {
+    } else if (saved || quick) && download.contains(pointer) {
         resp.on_hover_text(if saved { "Available offline" } else { "Download for offline listening" })
     } else {
         resp
@@ -5184,9 +5319,13 @@ fn track_row(ui: &mut Ui, list: &[Track], i: usize, n: usize, c: &RowCtx, cache:
     act
 }
 
-/// Artwork cards: 16:9 for YouTube videos, square for radio stations.
+fn near_grid_end(visible: &std::ops::Range<usize>, rows: usize) -> bool {
+    visible.start > 0 && visible.end + 2 >= rows
+}
+
+/// Artwork cards: 16:9 for YouTube videos, square for songs and radio stations.
 /// `since`: when this list arrived; its cards fade and rise in, row by row.
-fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64) -> Option<RowAct> {
+fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, square: bool, since: f64, reset: bool) -> (Option<RowAct>, bool) {
     let mut act = None;
     let gap = 20.0;
     let width = ui.available_width() - 12.0;
@@ -5194,13 +5333,19 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
     let ih = if square { cw } else { cw * 9.0 / 16.0 };
     let ch = ih + 64.0;
     let rows = list.len().div_ceil(cols);
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ch + gap, rows, |ui, range| {
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+    if reset {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    let mut near_end = false;
+    scroll.show_rows(ui, ch + gap, rows, |ui, range| {
+        near_end = near_grid_end(&range, rows);
         for row in range {
             let (band, _) = ui.allocate_exact_size(vec2(width, ch + gap), Sense::hover());
             for col in 0..cols {
                 let i = row * cols + col;
                 let Some(t) = list.get(i) else { break };
-                let k = rise(ui, since, row + col);
+                let k = rise(ui, since, row.min(3) + col);
                 let rect = Rect::from_min_size(band.min + vec2(col as f32 * (cw + gap), 12.0 * (1.0 - k)), vec2(cw, ch));
                 // opacity set and restored in place: a scope per card would add item spacing under every row
                 let o = ui.opacity();
@@ -5212,7 +5357,7 @@ fn card_grid(ui: &mut Ui, list: &[Track], c: &RowCtx, cache: &mut ArtCache, squa
             }
         }
     });
-    act
+    (act, near_end)
 }
 
 /// How strongly placeholders show: a slow breath, so a page still loading doesn't look broken.
@@ -5582,18 +5727,18 @@ fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
 /// Favorites get a filled red heart so they stand out on any background; others an outline.
 fn heart_icon(p: &egui::Painter, center: egui::Pos2, size: f32, fav: bool, idle: Color32) {
     if fav {
-        p.text(center, egui::Align2::CENTER_CENTER, egui_phosphor::fill::HEART, FontId::new(size, filled()), HEART_RED);
+        p.text(center, egui::Align2::CENTER_CENTER, icon::HEART_FULL, FontId::proportional(size), HEART_RED);
     } else {
         p.text(center, egui::Align2::CENTER_CENTER, icon::HEART, FontId::proportional(size), idle);
     }
 }
 
-fn heart_btn(ui: &mut Ui, fav: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+fn heart_btn(ui: &mut Ui, fav: bool, room: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(room), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
     let pop = ui.ctx().animate_bool_with_time(resp.id.with("fav"), fav, 0.2);
     let p = ui.painter();
-    p.circle_filled(r.center(), 16.0, white((18.0 * h) as u8));
+    p.circle_filled(r.center(), room / 2.0, white((18.0 * h) as u8));
     // a small pop when it turns red
     let size = 19.0 * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
     heart_icon(p, r.center(), size, fav, lerp(TEXT2, TEXT, h));
@@ -5609,15 +5754,23 @@ fn status_line(ui: &mut Ui, ic: &str, label: &str, more: &str) -> egui::Response
     resp.on_hover_text(more)
 }
 
+/// A round button with a soft fill, so the ones beside a page's play button look like a set with it.
+fn soft(ui: &mut Ui, button: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let back = ui.painter().add(egui::Shape::Noop);
+    let resp = button(ui);
+    ui.painter().set(back, egui::Shape::circle_filled(resp.rect.center(), resp.rect.width() / 2.0, white(20)));
+    resp
+}
+
 /// The large round play button of a collection page.
 fn round_play(ui: &mut Ui, accent: Color32, pause: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-    let rad = if resp.is_pointer_button_down_on() { 25.0 } else { 26.0 + 1.5 * h };
+    let rad = if resp.is_pointer_button_down_on() { 19.0 } else { 20.0 + 1.0 * h };
     let p = ui.painter();
     p.circle_filled(r.center(), rad, accent);
-    play_glyph(p, r.center(), 20.0, INK, pause);
+    play_glyph(p, r.center(), 18.0, INK, pause);
     resp
 }
 
@@ -5678,7 +5831,11 @@ fn icon_btn(ui: &mut Ui, ic: &str, active: Option<Color32>, size: f32) -> egui::
     let col = active.unwrap_or(lerp(TEXT2, TEXT, h));
     let press = if resp.is_pointer_button_down_on() { 0.94 } else { 1.0 };
     let transport = matches!(ic, icon::SKIP_BACK | icon::SKIP_FORWARD);
-    let font = if transport { FontId::new(19.0 * press, filled()) } else { FontId::proportional(19.0 * press) };
+    let (ic, font) = match ic {
+        icon::SKIP_BACK => (fill::SKIP_BACK, FontId::new(19.0 * press, filled())),
+        icon::SKIP_FORWARD => (fill::SKIP_FORWARD, FontId::new(19.0 * press, filled())),
+        _ => (ic, FontId::proportional(19.0 * press)),
+    };
     p.text(r.center(), egui::Align2::CENTER_CENTER, ic, font, if transport { TEXT } else { col });
     if active.is_some() && matches!(ic, icon::REPEAT | icon::REPEAT_ONCE | icon::SHUFFLE) {
         p.circle_filled(r.center() + vec2(0.0, 12.0), 1.6, col);
@@ -5697,9 +5854,7 @@ fn play_btn(ui: &mut Ui, playing: bool, loading: bool) -> egui::Response {
         let pts: Vec<egui::Pos2> = (0..20).map(|i| r.center() + Vec2::angled(t * 5.0 + i as f32 * 0.22) * 8.0).collect();
         p.add(egui::Shape::line(pts, Stroke::new(2.0, INK)));
     } else {
-        let ic = if playing { icon::PAUSE } else { icon::PLAY };
-        let nudge = if playing { 0.0 } else { 1.0 }; // optical centering of the triangle
-        p.text(r.center() + vec2(nudge, 0.0), egui::Align2::CENTER_CENTER, ic, FontId::new(20.0, filled()), INK);
+        play_glyph(p, r.center(), 21.0, INK, playing);
     }
     resp
 }
@@ -5801,7 +5956,18 @@ fn input<'a>(s: &'a mut String, hint: &str, w: f32, size: f32) -> egui::TextEdit
 }
 
 fn filter_box(ui: &mut Ui, s: &mut String) {
-    find_box(ui, s, "Filter");
+    ui.set_max_width(ui.available_width() - 12.0);
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        // as tall as the play button on its line
+        tall_input(ui, s, "Filter", vec2(220.0, HEAD_BUTTONS));
+    });
+}
+
+/// A search field of exactly this size, to stand in line with buttons.
+fn tall_input(ui: &mut Ui, s: &mut String, hint: &str, size: Vec2) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let field = input(s, &format!("{}  {hint}", icon::MAGNIFYING_GLASS), size.x, 14.0).vertical_align(Align::Center);
+    ui.put(r, field.min_size(size))
 }
 
 /// A search beside a page's title, which began at `top`: lower than it, clear of the buttons in the corner.
@@ -5912,7 +6078,11 @@ fn play_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, color: Color32, pause: b
         // a triangle's middle is a third of its width from the flat side
         let w = h * 0.87;
         let x = c.x - w / 3.0;
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, c.y - h / 2.0), pos2(x + w, c.y), pos2(x, c.y + h / 2.0)], color, Stroke::NONE));
+        // its corners a little round, like the icons'
+        let k = h * 0.13;
+        let corners = [(pos2(x + k, c.y - h / 2.0 + k), 6), (pos2(x + w - k, c.y), 10), (pos2(x + k, c.y + h / 2.0 - k), 14)];
+        let edge = corners.iter().flat_map(|&(at, first)| (first..first + 5).map(move |i| at + Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0) * k));
+        p.add(egui::Shape::convex_polygon(edge.collect(), color, Stroke::NONE));
     }
 }
 
@@ -6217,9 +6387,11 @@ fn style(ctx: &egui::Context) {
     fonts.families.insert(serif(), after(&["instrument", "european", "arabic"]));
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "dmmono".into());
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts.font_data.insert("icons".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/Icons.ttf")).into());
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(1, "icons".into());
     fonts.font_data.insert("phosphor-fill".into(), egui::FontData::from_static(egui_phosphor::Variant::Fill.font_bytes()).into());
-    fonts.families.insert(filled(), vec!["phosphor-fill".into()]);
-    fonts.families.get_mut(&semibold()).unwrap().insert(1, "phosphor".into());
+    fonts.families.insert(filled(), vec!["phosphor-fill".into(), "icons".into()]);
+    fonts.families.get_mut(&semibold()).unwrap().splice(1..1, ["icons".into(), "phosphor".into()]);
     ctx.set_fonts(fonts);
 
     ctx.options_mut(|o| {
@@ -7043,47 +7215,17 @@ impl App {
                             }
                             Category::Music => {
                                 let s = &mut self.lib.settings;
+                                let mut open_eq = false;
                                 group(ui, "Sound", |ui| {
                                     row(ui, "Even out loudness", "", |ui| toggle(ui, &mut s.level));
                                     row(ui, "Crossfade", "", |ui| {
                                         segmented(ui, &mut s.crossfade, &[(0.0, "Off"), (3.0, "3 s"), (6.0, "6 s"), (10.0, "10 s")]);
                                     });
-                                    row(ui, "Equalizer", "", |ui| {
-                                        segmented(
-                                            ui,
-                                            &mut s.eq,
-                                            &[(Eq::Off, "Off"), (Eq::Bass, "Bass"), (Eq::Vocal, "Vocal"), (Eq::Bright, "Bright"), (Eq::Custom, "Custom")],
-                                        );
-                                    });
-                                    if s.eq == Eq::Custom {
-                                        row(ui, "Custom bands", "", |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 6.0;
-                                                for (i, (_, label)) in EQ_FREQS.iter().enumerate() {
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_sized(
-                                                            [54.0, 18.0],
-                                                            egui::Label::new(RichText::new(*label).font(FontId::monospace(11.0)).color(TEXT2)),
-                                                        );
-                                                        let norm = (s.eq_bands[i] + 12.0) / 24.0;
-                                                        if let (_, Some(v)) = slider(ui, ui.available_width().min(180.0) - 52.0, norm, true, accent) {
-                                                            s.eq_bands[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                                        }
-                                                        ui.add_sized(
-                                                            [46.0, 18.0],
-                                                            egui::Label::new(
-                                                                RichText::new(format!("{:+.1}", s.eq_bands[i])).font(FontId::monospace(11.0)).color(MUTED),
-                                                            ),
-                                                        );
-                                                    });
-                                                }
-                                                if ui.button("Reset bands").clicked() {
-                                                    s.eq_bands = [0.0; 5];
-                                                }
-                                            });
-                                        });
-                                    }
+                                    row(ui, "Equalizer", &s.eq_said(), |ui| open_eq = ui.button("Open").clicked());
                                 });
+                                if open_eq {
+                                    self.open_equalizer();
+                                }
                                 group(ui, "Listening", |ui| {
                                     let s = &mut self.lib.settings;
                                     row(ui, "Keep playing", "Similar songs follow the queue", |ui| toggle(ui, &mut s.keep_playing));
@@ -7866,6 +8008,32 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_plays_in_any_order_but_not_as_part_of_another() {
+        let songs = |r: std::ops::Range<u32>| -> Vec<Track> {
+            let song =
+                |i: u32| Track { title: String::new(), artist: String::new(), source: Source::YouTube(i.to_string()), duration: None, art: None, album: None };
+            r.map(song).collect()
+        };
+        let (all, album) = (songs(0..20), songs(3..9));
+        let mut mixed = all.clone();
+        mixed.reverse();
+        assert!(same_songs(&all, mixed.iter()));
+        // a song was added to it, another left it
+        assert!(same_songs(&songs(1..21), mixed.iter()));
+        assert!(!same_songs(&album, all.iter()) && !same_songs(&all, album.iter()));
+        assert!(!same_songs(&[], all.iter()));
+    }
+
+    #[test]
+    fn grid_prefetch_needs_a_scroll_and_two_or_fewer_rows_left() {
+        assert!(!near_grid_end(&(0..3), 3));
+        assert!(!near_grid_end(&(5..9), 12));
+        assert!(near_grid_end(&(6..10), 12));
+        assert!(near_grid_end(&(8..12), 12));
+        assert!(!near_grid_end(&(8..12), 30));
+    }
 
     /// Windows has fonts of its own for most of these.
     #[cfg(not(windows))]

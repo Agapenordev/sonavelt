@@ -56,10 +56,10 @@ fun askNews(news: News, channels: List<Channel>): List<Pair<String, List<Clip>>>
     val read = sideBySide(news.instead(failed), 3) { it to Videos.latest(it, unixNow()).map { c -> c.copy(published = known[c.id]?.published ?: c.published) } }
     val found = fed + read
     // the feeds don't say how long a video is
-    val lengths = (known.values + read.flatMap { it.second }).filter { it.length > 0 }.associate { it.id to it.length }.toMutableMap()
+    val lengths = (known.values + read.flatMap { it.second }).filter { it.length > 0 || it.live }.associateTo(HashMap()) { it.id to (it.length to it.live) }
     val new = found.flatMap { it.second }.filter { it.id !in lengths }.sortedByDescending { it.published }.take(SHOWN)
-    for (some in new.chunked(50)) runCatching { Videos.named(some.map { it.id }) }.onSuccess { all -> all.associateTo(lengths) { it.id to it.length } }
-    return found.map { (id, clips) -> id to clips.map { it.copy(length = lengths[it.id] ?: 0.0) } }
+    for (some in new.chunked(50)) runCatching { Videos.named(some.map { it.id }) }.onSuccess { all -> all.associateTo(lengths) { it.id to (it.length to it.live) } }
+    return found.map { (id, clips) -> id to clips.map { c -> lengths[c.id].let { c.copy(length = it?.first ?: 0.0, live = it?.second == true) } } }
 }
 
 /** The name and picture of channels that came without: an imported list holds only names. */

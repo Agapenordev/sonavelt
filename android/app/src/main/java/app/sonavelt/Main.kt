@@ -150,6 +150,7 @@ fun Root(app: AppState) {
             app.clipMenu?.let { c -> BackHandler { app.clipMenu = null }; ClipSheet(app, c) }
             app.picker?.let { name -> BackHandler { app.picker = null }; PickerSheet(app, name) }
             app.listMenu?.let { v -> BackHandler { app.listMenu = null }; when (v) { is View.VideoList -> VideoListSheet(app, v); View.Watched -> HistorySheet(app); else -> PlaylistSheet(app, v) } }
+            app.dropping?.let { songs -> BackHandler { app.dropping = null }; DropSheet(app, songs) }
             app.savingClip?.let { c -> BackHandler { app.savingClip = null }; SaveSheet(app, c) }
             app.namingList?.let { id -> BackHandler { app.namingList = null }; NameListSheet(app, id) }
             if (app.filtering) FilterSheet(app)
@@ -177,8 +178,10 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Local -> LocalPage(app)
     View.Favorites, View.Recent, View.Queue -> ListPage(app, view)
     View.Heard -> HeardPage(app)
+    View.Downloads -> DownloadsPage(app)
     View.Settings -> SettingsPage(app)
     is View.SettingsCat -> SettingsCatPage(app, view.cat)
+    View.Equalizer -> EqualizerPage(app)
     is View.Playlist -> PlaylistPage(app, view.name)
     is View.Mix -> MixPage(app, view.i)
     View.Discover -> DiscoverPage(app)
@@ -331,7 +334,11 @@ private fun MenuSheet(app: AppState, m: TrackMenu) {
         if (!t.isRadio) MenuItem(Ic.SPARKLE, "Play similar songs") { act(RowAct.Similar(m.i)) }
         MenuItem(Ic.HEART, if (app.lib.isFav(t)) "Remove from favorites" else "Add to favorites") { act(RowAct.Fav(m.i)) }
         MenuItem(Ic.PLAYLIST, "Add to playlist") { playlists = true }
-        if (m.removable) MenuItem(Ic.X, "Remove") { act(RowAct.Remove(m.i)) }
+        if (canDownload(t)) {
+            val kept = app.lib.downloads.any { it.key == t.key }
+            MenuItem(Ic.ARROW_CIRCLE_DOWN, if (kept) "Remove download" else "Download for offline listening") { app.menu = null; if (kept) app.downloads.remove(listOf(t)) else app.downloads.add(listOf(t)) }
+        }
+        if (m.removable && m.view != View.Downloads) MenuItem(Ic.X, "Remove") { act(RowAct.Remove(m.i)) }
         if (m.suggested) {
             Box(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(1.dp).background(HAIR))
             MenuItem(Ic.EYE_SLASH, "Not interested") { act(RowAct.Hide(m.i)) }
@@ -388,6 +395,9 @@ private fun PlaylistSheet(app: AppState, view: View) {
                     MenuItem(Ic.PLAY, "Play") { close(); app.playList(list, 0) }
                     MenuItem(Ic.SHUFFLE, "Shuffle") { close(); app.shufflePlay(list) }
                 }
+                val songs = list.filter(::canDownload)
+                val here = songs.all(app.downloads::has)
+                if (songs.isNotEmpty()) MenuItem(Ic.ARROW_CIRCLE_DOWN, if (here) "Remove downloads" else "Download for offline listening") { close(); if (here) app.dropping = songs else app.downloads.add(songs) }
                 if (own) {
                     MenuItem(Ic.PLUS, "Add songs") { close(); app.picker = name }
                     MenuItem(Ic.PENCIL_SIMPLE, "Rename") { naming = true }
