@@ -9,6 +9,8 @@ import org.schabi.newpipe.extractor.services.youtube.ItagItem
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamType
 
 /** Synthetic versions of pinned NewPipeExtractor track metadata. No I/O to media providers. */
 class AudioTrackExtractorTest {
@@ -142,6 +144,15 @@ class AudioTrackExtractorTest {
             assertEquals(dubbed.content, tracks.single { it.id == "en.3" }.url)
         }
         assertEquals(null, extractorVideoSound(listOf(manifest, wrongScheme, nonUrl)))
+    }
+
+    /** The extractor gives every 251 the same bitrate, so the dub listed first used to win. */
+    @Test fun songsPlayTheOriginalWhenDubsOfTheSameBitrateComeFirst() {
+        val arabic = stream("ar", 160, "ar.10", "Arabic", AudioTrackType.DUBBED, auto = true)
+        val english = stream("en", 160, "en-US.10", "English (US)", AudioTrackType.DUBBED, auto = true)
+        val original = stream("es", 160, "es-US.4", "Spanish (US) original", AudioTrackType.ORIGINAL)
+        val info = StreamInfo(0, "", "", StreamType.VIDEO_STREAM, "id", "name", 0).apply { audioStreams = listOf(arabic, english, original) }
+        assertEquals(original.content, YouTube.audioOf(info))
     }
 
     @Test fun conflictingTrackEvidenceCannotBecomeDefaultOriginal() {
