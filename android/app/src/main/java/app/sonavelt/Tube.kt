@@ -11,13 +11,24 @@ import android.os.SystemClock
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -36,7 +47,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
@@ -49,6 +59,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -59,6 +70,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
@@ -70,6 +83,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -118,7 +132,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.round
 
 /** YouTube sends a file asked for in one go hardly faster than it plays, and a part of it at full speed: this asks
  *  for one part after another. */
@@ -474,6 +502,16 @@ class Tube(private val app: AppState) {
     var page by mutableStateOf<VideoPage?>(null); private set
     /** The video was started last: the player bar and the notification show it, not the music. */
     var lead by mutableStateOf(false)
+    /** How far the video went down into the mini player: 0 on its page, 1 all the way. */
+    val sunk = Animatable(1f).apply { updateBounds(0f, 1f) }
+    /** How fast a finger let go of it, in all the way a second. */
+    var flung = 0f
+    /** It comes up from below, as it wasn't in the mini player before. */
+    var rises by mutableStateOf(true)
+    /** Where the mini player floats: which corner, whether it was made big, and where the tabs start below it. */
+    var corner by mutableStateOf(Corner(right = true, bottom = true))
+    var big by mutableStateOf(false)
+    var floor by mutableFloatStateOf(0f)
     var full by mutableStateOf(false)
     var playing by mutableStateOf(false); private set
     var loading by mutableStateOf(false); private set
@@ -547,6 +585,7 @@ class Tube(private val app: AppState) {
     /** Start a video, unless it's the one that's open. */
     fun play(c: Clip) {
         if (clip?.id == c.id) return
+        rises = clip == null || !lead
         keepPlace()
         val generation = ++videoGeneration
         selectedAudioId = null; deferredAudio = false
@@ -804,20 +843,183 @@ internal fun requestedVideoAudio(tracks: List<VideoAudioTrack>, currentId: Strin
 
 // ---------- a video's page ----------
 
+/** The page that shows when the video on top goes, past the videos before it. */
+internal fun pageUnder(stack: List<View>): View = stack.lastOrNull { it !is View.Watch } ?: stack.first()
+
+/** Whether a video let go of after `pull` dp, at `speed` dp a second, goes: pulled far enough and not on its way back, or flicked. */
+internal fun pulledAway(pull: Float, speed: Float) = pull > 120 && speed > -200 || pull > 16 && speed > 800
+
+/** A corner of the screen, for the mini player. */
+data class Corner(val right: Boolean, val bottom: Boolean)
+
+/** The corner a mini player let go of is heading for, in a screen this `size`. */
+internal fun cornerFor(center: Offset, speed: Offset, size: Size) =
+    (center + speed * 0.15f).let { Corner(right = it.x > size.width / 2, bottom = it.y > size.height / 2) }
+
+/** A video's page, `size` big with a picture `high`, on its way from `top` into the mini player at `slot`. */
+internal class Way(private val size: Size, private val high: Float, private val top: Float, private val slot: Rect) {
+    val reach = (slot.top - top).coerceAtLeast(1f)
+
+    /** It keeps most of its size until it's near. */
+    fun scale(sunk: Float) = 1 + (slot.width / size.width - 1) * sunk * sunk
+    fun left(sunk: Float) = slot.left * sunk * sunk
+    fun top(sunk: Float) = top + (slot.top - top) * sunk
+
+    /** How much of the page is there, before it's scaled: in the end only the picture. */
+    fun height(sunk: Float) = high + (size.height - high) * (1 - sunk) * (1 - sunk)
+}
+
+/** The top of something, this high, with round corners. */
+private data class Cut(val height: Float, val radius: Float) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) = Outline.Rounded(RoundRect(0f, 0f, size.width, height, CornerRadius(radius)))
+}
+
+/** The open video, over the pages: on its own page, in the mini player, or on its way between them. It's one player all along,
+ *  so the picture goes on. */
 @Composable
-fun WatchPage(app: AppState) {
+fun VideoLayer(app: AppState) {
     val tube = app.tube
+    val sunk = tube.sunk
+    val watching = app.view is View.Watch
+    LaunchedEffect(watching) {
+        val speed = tube.flung.also { tube.flung = 0f }
+        try {
+            sunk.animateTo(if (watching) 0f else 1f, spring(stiffness = 500f, visibilityThreshold = 0.001f), speed)
+        } finally {
+            // it goes back down, also when it was carried to the top
+            if (watching) { tube.rises = false; tube.corner = tube.corner.copy(bottom = true) }
+        }
+    }
+    val open by remember { derivedStateOf { sunk.value < 1f } }
     val clip = tube.clip ?: return
+    if (!watching && !open && !(tube.lead && app.page != View.NowPlaying)) return
     val conf = LocalConfiguration.current
     val phone = conf.smallestScreenWidthDp < 600
     // a phone on its side has no room for more than the video
-    val full = tube.full || phone && conf.screenWidthDp > conf.screenHeightDp
+    val full = watching && (tube.full || phone && conf.screenWidthDp > conf.screenHeightDp)
     val activity = LocalContext.current as? Activity
-    val bars = remember { activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) } }
     fun leaveFull() {
         tube.full = false
         activity?.requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
+    if (watching) Watching(app, full, activity, ::leaveFull)
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val edge = if (full) 0 else WindowInsets.statusBars.getTop(density)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = constraints.maxWidth
+        val tall = constraints.maxHeight - edge
+        val high = if (full) tall else (wide / tube.aspect.coerceIn(1f, 16 / 9f)).toInt().coerceAtMost(tall)
+        val mini by animateDpAsState(if (tube.big) (maxWidth - 16.dp).coerceAtMost(480.dp) else (maxWidth * 0.47f).coerceAtMost(260.dp), spring(stiffness = 500f), label = "mini")
+        // how far a finger has it from its corner
+        val off = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+        fun home(c: Corner) = with(density) {
+            val w = mini.toPx()
+            val floor = tube.floor.takeIf { it > 0 } ?: constraints.maxHeight.toFloat()
+            Offset(if (c.right) wide - w - 8.dp.toPx() else 8.dp.toPx(), if (c.bottom) floor - w * high / wide - 8.dp.toPx() else edge + 64.dp.toPx())
+        }
+        val slot by remember(wide, tall, high, edge) { derivedStateOf { Rect(home(tube.corner) + off.value, with(density) { mini.toPx() }.let { Size(it, it * high / wide) }) } }
+        val way by remember(wide, tall, high, edge) { derivedStateOf {
+            val size = Size(wide.toFloat(), tall.toFloat())
+            // the whole page comes up from below, or it's the mini player that grows
+            if (tube.rises) Way(size, size.height, edge.toFloat(), Rect(Offset(0f, edge + size.height), size)) else Way(size, high.toFloat(), edge.toFloat(), slot)
+        } }
+        // the page behind is dark until the video is out of its way, and nothing on it is touched through the video
+        if (watching) Box(Modifier.fillMaxSize().pointerInput(Unit) {})
+        if (open) Canvas(Modifier.fillMaxSize()) { drawRect(INK, alpha = (1 - sunk.value).let { it * it }.coerceIn(0f, 1f)) }
+        val pulls = Modifier.draggable(
+            rememberDraggableState { dy -> scope.launch { sunk.snapTo(sunk.value + dy * way.scale(sunk.value) / way.reach) } }, Orientation.Vertical, enabled = watching && !full,
+            onDragStopped = {
+                val speed = it * way.scale(sunk.value)
+                if (pulledAway(sunk.value * way.reach / density.density, speed / density.density)) { tube.flung = speed / way.reach; app.down() }
+                else scope.launch { sunk.animateTo(0f, spring(stiffness = 500f), speed / way.reach) }
+            },
+        )
+        Column(
+            Modifier.graphicsLayer {
+                val s = sunk.value
+                transformOrigin = TransformOrigin(0f, 0f)
+                scaleX = way.scale(s); scaleY = scaleX
+                translationX = way.left(s); translationY = way.top(s)
+                this.clip = s > 0
+                shape = Cut(way.height(s), 12.dp.toPx() * (4 * s).coerceAtMost(1f) / scaleX)
+            }.size(with(density) { wide.toDp() }, with(density) { tall.toDp() }).background(INK),
+        ) {
+            Player(app, full, pulls.fillMaxWidth().height(with(density) { high.toDp() })) { if (full) leaveFull() else tube.full = true }
+            if (open && !full) Column(Modifier.weight(1f).graphicsLayer { alpha = (1 - 2 * sunk.value).coerceAtLeast(0f) }) {
+                key(clip.id) {
+                    var talking by remember { mutableStateOf(false) }
+                    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(20.dp)) { about(app, clip, talking) { talking = it; if (it && !tube.talk.asked) tube.comments(Part.Order(0)) } }
+                }
+                // a song that plays meanwhile
+                if (!tube.lead && (app.playing || app.loading())) { Dock(app); Spacer(Modifier.navigationBarsPadding()) }
+            }
+        }
+        if (!watching && tube.lead) Mini(
+            app, Modifier.offset { slot.topLeft.round() }.size(mini, mini * high / wide),
+            move = { by -> scope.launch { off.snapTo(off.value + by) } },
+            drop = { speed ->
+                scope.launch {
+                    val at = home(tube.corner) + off.value
+                    if (speed != null) tube.corner = cornerFor(slot.center, speed, Size(wide.toFloat(), constraints.maxHeight.toFloat()))
+                    off.snapTo(at - home(tube.corner))
+                    off.animateTo(Offset.Zero, spring(stiffness = 500f), speed ?: Offset.Zero)
+                }
+            },
+        )
+    }
+}
+
+/** What's over the picture in the mini player, and the fingers on it: a tap opens its page, a drag takes it to another corner,
+ *  and two fingers make it big or small. `drop` gets the speed it was let go at, or null from two fingers, which leave it in its corner. */
+@Composable
+private fun Mini(app: AppState, modifier: Modifier, move: (Offset) -> Unit, drop: (Offset?) -> Unit) {
+    val tube = app.tube
+    val at = rememberVideoPosition(tube)
+    val dropped by rememberUpdatedState(drop)
+    Box(
+        modifier.graphicsLayer { alpha = (8 * tube.sunk.value - 7).coerceIn(0f, 1f) }.clip(RoundedCornerShape(12.dp)).border(1.dp, HAIR, RoundedCornerShape(12.dp))
+            .semantics { contentDescription = tube.clip?.title.orEmpty() }.tap { tube.show() }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val speed = VelocityTracker()
+                    var gone = Offset.Zero
+                    var zoom = 1f
+                    var moving = false
+                    var two = false
+                    do {
+                        val e = awaitPointerEvent()
+                        // where it is moves along with the finger, so the way is added up
+                        val by = e.calculatePan()
+                        gone += by; zoom *= e.calculateZoom()
+                        speed.addPosition(e.changes.first().uptimeMillis, gone)
+                        if (e.changes.size > 1) two = true
+                        val started = !moving && (two || gone.getDistance() > viewConfiguration.touchSlop)
+                        if (started) moving = true
+                        if (moving) { move(if (started) gone else by); e.changes.forEach { it.consume() } }
+                    } while (e.changes.any { it.pressed })
+                    if (zoom > 1.15f) tube.big = true else if (zoom < 0.87f) tube.big = false
+                    if (moving) dropped(if (two) null else speed.calculateVelocity().let { Offset(it.x, it.y) })
+                }
+            },
+    ) {
+        val round = Modifier.padding(6.dp).clip(CircleShape).background(black(120))
+        Box(round.align(Alignment.TopStart)) { if (tube.loading && tube.error == null) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { Spinner(18.dp, TEXT) } else Box(Modifier.size(32.dp).tap { tube.toggle() }, contentAlignment = Alignment.Center) { FillIcon(if (tube.playing) Ic.PAUSE else Ic.PLAY, 18, TEXT) } }
+        Box(round.align(Alignment.TopEnd)) { IconBtn(Ic.X, TEXT, 32.dp, 18) { tube.close() } }
+        Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp)) {
+            val length = tube.duration()
+            if (length > 0 && !tube.live) drawRect(VIDEO_RED, Offset.Zero, Size(size.width * (at / length).toFloat().coerceIn(0f, 1f), size.height))
+        }
+    }
+}
+
+/** What an open video's page does to the phone: the way back, the bars, how it's turned, and the screen that stays on. */
+@Composable
+private fun Watching(app: AppState, full: Boolean, activity: Activity?, leaveFull: () -> Unit) {
+    val tube = app.tube
+    val bars = remember { activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) } }
+    BackHandler(app.stack.size > 1) { app.back() }
     BackHandler(full) { leaveFull() }
     LaunchedEffect(tube.full, tube.aspect > 1) { if (tube.full && tube.aspect > 1) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
     DisposableEffect(full) {
@@ -828,14 +1030,6 @@ fun WatchPage(app: AppState) {
     DisposableEffect(Unit) { onDispose { tube.full = false; activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED } }
     val view = LocalView.current
     DisposableEffect(tube.playing) { view.keepScreenOn = tube.playing; onDispose { view.keepScreenOn = false } }
-    Column(Modifier.fillMaxSize().then(if (full) Modifier.background(Color.Black) else Modifier.statusBarsPadding())) {
-        // the same player on the page and over the whole screen, so nothing stops when it grows
-        Player(app, full, if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(maxOf(tube.aspect, 1f).coerceAtMost(16 / 9f))) { if (full) leaveFull() else tube.full = true }
-        if (!full) key(clip.id) {
-            var talking by remember { mutableStateOf(false) }
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) { about(app, clip, talking) { talking = it; if (it && !tube.talk.asked) tube.comments(Part.Order(0)) } }
-        }
-    }
 }
 
 /** Under the video: its title, who made it, what to do with it, what they say about it, then videos like it or its comments. */
@@ -946,10 +1140,12 @@ private fun joined(text: String, links: List<Pair<IntRange, Link>>, style: TextL
     append(plainText(text.substring(at)))
 }
 
-/** The picture, and its controls: a tap shows them, a double tap on a side jumps ten seconds that way. */
+/** The picture, and its controls: a tap shows them, a double tap on a side jumps ten seconds that way. In the mini player it's
+ *  only the picture. */
 @Composable
 private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () -> Unit) {
     val tube = app.tube
+    val bare by remember { derivedStateOf { tube.sunk.value > 0.15f } }
     val videoId = tube.clip?.id
     val audioTracks = tube.audioTracks.distinctBy { it.id }
     val hasAudioChoice = videoId != null && audioTracks.size > 1
@@ -969,12 +1165,13 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
             key(p) { AndroidView({ TextureView(it).also(p::setVideoTextureView) }, Modifier.aspectRatio(tube.aspect), onRelease = { p.clearVideoTextureView(it) }) }
         }
         if (!tube.shown) tube.clip?.let { ArtImage(still(it), 0, Modifier.aspectRatio(16 / 9f), ArtCache.HI) }
+        if (bare) return@Box
         val a by animateFloatAsState(if (controls || !tube.playing || choosing != null) 1f else 0f, tween(150), label = "controls")
         val wait = tube.loading && tube.error == null
         val chapters = tube.page?.chapters.orEmpty()
         Words(tube, full, if (full) 56.dp * a else 44.dp * a + if (chapters.isEmpty()) 0.dp else 16.dp * a)
         if (a == 0f) { if (wait) Spinner(36.dp, TEXT); return@Box }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a }.background(black(if (tube.error != null) 190 else 120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = a * (1 - tube.sunk.value / 0.15f).coerceIn(0f, 1f) }.background(black(if (tube.error != null) 190 else 120)).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(horizontal = if (full) 16.dp else 4.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.down() }
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
@@ -1102,28 +1299,4 @@ private fun BoxScope.Words(tube: Tube, full: Boolean, up: Dp) {
 private fun rememberVideoPosition(tube: Tube): Double {
     val p by produceState(tube.position(), tube.clip) { while (true) { value = tube.position(); delay(250) } }
     return p
-}
-
-/** The video in the mini player: a tap goes back to its page. */
-@Composable
-fun VideoDock(app: AppState) {
-    val tube = app.tube
-    val c = tube.clip ?: return
-    Box(Modifier.fillMaxWidth().height(64.dp).tap { tube.show() }) {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(HAIR))
-        Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            ArtImage(still(c), 8, Modifier.height(48.dp).aspectRatio(16 / 9f))
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                T(c.title, 14, TEXT, SemiBold)
-                T(c.channel, 13, TEXT2)
-            }
-            PlayBtn(tube.playing, tube.loading, 40.dp) { tube.toggle() }
-            IconBtn(Ic.X) { tube.close() }
-        }
-        val at = rememberVideoPosition(tube)
-        Canvas(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)) {
-            val length = tube.duration()
-            if (length > 0 && !tube.live) drawRect(VIDEO_RED, Offset.Zero, Size(size.width * (at / length).toFloat().coerceIn(0f, 1f), size.height))
-        }
-    }
 }

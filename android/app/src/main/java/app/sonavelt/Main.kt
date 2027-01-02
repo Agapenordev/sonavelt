@@ -53,13 +53,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -119,9 +124,13 @@ fun Root(app: AppState) {
     CompositionLocalProvider(LocalDensity provides Density(d.density * app.lib.settings.uiScale, d.fontScale)) {
         Box(Modifier.fillMaxSize().background(INK)) {
             Backdrop(app)
-            val view = app.view
+            val view = app.page
+            // a video lies over the page it was found on, which is out of sight and reach until it's pulled down
+            val covered = app.view is View.Watch
+            val focus = LocalFocusManager.current
+            LaunchedEffect(covered) { if (covered) focus.clearFocus() }
             BackHandler(app.stack.size > 1) { app.back() }
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().drawWithContent { if (!covered || app.tube.sunk.value > 0) drawContent() }.then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
                 Box(Modifier.weight(1f)) {
                     // the page glides in from the side it lies on: a tab from its place in the row, a page
                     // opened from the right, going back from the left; a little slower the first time it opens
@@ -133,18 +142,18 @@ fun Root(app: AppState) {
                         Box(Modifier.fillMaxSize().graphicsLayer { alpha = a.value; translationX = dir * (1 - a.value) * 24.dp.toPx() }) { Screen(app, view) }
                     }
                     // what scrolls up there leaves the clock readable
-                    if (view != View.NowPlaying && view !is View.Watch) {
+                    if (view != View.NowPlaying) {
                         val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
                         Box(Modifier.fillMaxWidth().height(top + 12.dp).background(Brush.verticalGradient(0f to black(210), 0.6f to black(170), 1f to black(0))))
                     }
                 }
-                // a video on its own page has its controls there
-                if (view != View.NowPlaying && !(view is View.Watch && app.tube.lead)) Column(Modifier.background(black(150))) {
-                    // the mini player only exists once there is a song or a video; YouTube mode shows the song while it plays
-                    if (app.tube.lead) VideoDock(app) else if (app.current != null && (!app.onVideos || app.playing || app.loading())) Dock(app)
-                    if (view !is View.Watch) Tabs(app) else Spacer(Modifier.navigationBarsPadding())
+                if (view != View.NowPlaying) Column(Modifier.onGloballyPositioned { app.tube.floor = it.boundsInRoot().top }.background(black(150))) {
+                    // the mini player only exists once there is a song, and a video has its own; YouTube mode shows the song while it plays
+                    if (!app.tube.lead && app.current != null && (!app.onVideos || app.playing || app.loading())) Dock(app)
+                    Tabs(app)
                 }
             }
+            VideoLayer(app)
             Toast(app)
             app.menu?.let { m -> BackHandler { app.menu = null }; MenuSheet(app, m) }
             app.clipMenu?.let { c -> BackHandler { app.clipMenu = null }; ClipSheet(app, c) }
@@ -196,7 +205,7 @@ private fun Screen(app: AppState, view: View) = when (view) {
     View.Later, View.Liked, is View.VideoList, is View.LinkedList -> KeptPage(app, view)
     View.VideoLists -> VideoListsPage(app)
     is View.Channel -> ChannelPage(app, view.id)
-    is View.Watch -> WatchPage(app)
+    is View.Watch -> {} // over the pages, in `VideoLayer`
 }
 
 /** The aura (or blurred cover, or plain ink; always ink in YouTube mode) behind everything; it drifts continuously, and only a few frames a second when idle. */
@@ -235,7 +244,7 @@ private fun Backdrop(app: AppState) {
 
 /** The mini player above the tabs; a tap opens Now playing. */
 @Composable
-private fun Dock(app: AppState) {
+internal fun Dock(app: AppState) {
     val t = app.current ?: return
     val (title, artist) = shown(t)
     // a full-width strip with a hairline on top, like the desktop's player
