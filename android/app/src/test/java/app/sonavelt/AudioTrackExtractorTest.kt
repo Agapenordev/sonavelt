@@ -125,16 +125,167 @@ class AudioTrackExtractorTest {
         }
     }
 
-    @Test fun defaultVideoSoundStillUsesHighestBitrateAmongPlayableDirectHttpStreams() {
+    @Test fun defaultVideoSoundPrefersVerifiedOriginalAmongPlayableDirectHttpStreams() {
         val original = stream("original", 128, "es.4", "Spanish", AudioTrackType.ORIGINAL)
+        val originalLow = stream("original-low", 64, "es.4", "Spanish")
         val dubbed = stream("dubbed", 256, "en.3", "English", AudioTrackType.DUBBED)
-        val manifest = stream("manifest", 320, "fr.4", method = DeliveryMethod.HLS)
-        val wrongScheme = stream("wrong-scheme", 512, "ja.3", content = "file:///audio.invalid")
-        val nonUrl = stream("non-url", 512, "it.3", isUrl = false)
-        val streams = listOf(original, dubbed, manifest, wrongScheme, nonUrl)
-        assertEquals(dubbed.content, extractorVideoSound(streams))
-        assertEquals(dubbed.content, extractorVideoSound(streams.reversed()))
-        assertEquals(setOf("es.4", "en.3"), extractorAudioTracks(streams, dubbed.content).map { it.id }.toSet())
+        val manifest = stream("manifest", 320, "fr.4", type = AudioTrackType.ORIGINAL, method = DeliveryMethod.HLS)
+        val wrongScheme = stream("wrong-scheme", 512, "ja.3", type = AudioTrackType.ORIGINAL, content = "file:///audio.invalid")
+        val nonUrl = stream("non-url", 512, "it.3", type = AudioTrackType.ORIGINAL, isUrl = false)
+        val streams = listOf(originalLow, dubbed, original, manifest, wrongScheme, nonUrl)
+        for (order in listOf(streams, streams.reversed())) {
+            val selected = extractorVideoSound(order)
+            assertEquals(original.content, selected)
+            val tracks = extractorAudioTracks(order, selected!!)
+            assertEquals(setOf("es.4", "en.3"), tracks.map { it.id }.toSet())
+            assertEquals(original.content, tracks.single { it.isOriginal }.url)
+            assertEquals(dubbed.content, tracks.single { it.id == "en.3" }.url)
+        }
         assertEquals(null, extractorVideoSound(listOf(manifest, wrongScheme, nonUrl)))
+    }
+
+    @Test fun conflictingTrackEvidenceCannotBecomeDefaultOriginal() {
+        val claimed = stream("original", 96, "es.4", "Spanish (original)", AudioTrackType.ORIGINAL)
+        val typedDub = stream("typed-dub", 64, "es.4", "Spanish (original)", AudioTrackType.DUBBED)
+        val automatic = stream("auto", 128, "es.4", "Spanish (original)", auto = true)
+        val namedDub = stream("named-dub", 128, "es.4", "Spanish (dubbed)")
+        val fallback = stream("default", 256, "en.3", "English", AudioTrackType.DUBBED)
+        for (conflict in listOf(typedDub, automatic, namedDub)) {
+            for (order in listOf(listOf(claimed, conflict, fallback), listOf(fallback, conflict, claimed))) {
+                assertEquals(fallback.content, extractorVideoSound(order))
+                val tracks = extractorAudioTracks(order, fallback.content)
+                assertFalse(tracks.single { it.id == "es.4" }.isOriginal)
+                assertEquals(2, tracks.size)
+            }
+        }
+    }
+
+    @Test fun unlabeledEncodingOfVerifiedOriginalTrackCanCarryHighestBitrate() {
+        val evidence = stream("evidence", 64, "es.4", "Spanish (original)")
+        val high = stream("high", 128, "es.4", "Spanish")
+        val dub = stream("dub", 256, "en.3", "English", AudioTrackType.DUBBED)
+        for (order in listOf(listOf(high, evidence, dub), listOf(dub, evidence, high))) {
+            assertEquals(high.content, extractorVideoSound(order))
+            val tracks = extractorAudioTracks(order, high.content)
+            assertEquals(high.content, tracks.single { it.isOriginal }.url)
+        }
+    }
+
+    @Test fun multipleOriginalTrackIdsFollowProviderOrderThenBitrateWithinTrack() {
+        val firstLow = stream("first-low", 64, "es.4", "Spanish", AudioTrackType.ORIGINAL)
+        val firstHigh = stream("first-high", 96, "es.4", "Spanish")
+        val second = stream("second", 192, "ja.4", "Japanese", AudioTrackType.ORIGINAL)
+        val dub = stream("dub", 256, "en.3", "English", AudioTrackType.DUBBED)
+        assertEquals(firstHigh.content, extractorVideoSound(listOf(firstLow, firstHigh, second)))
+        assertEquals(firstHigh.content, extractorVideoSound(listOf(dub, firstLow, second, firstHigh)))
+        assertEquals(second.content, extractorVideoSound(listOf(dub, second, firstLow, firstHigh)))
+        val streams = listOf(dub, firstLow, second, firstHigh)
+        val tracks = extractorAudioTracks(streams, extractorVideoSound(streams)!!)
+        assertEquals(setOf("es.4", "ja.4", "en.3"), tracks.map { it.id }.toSet())
+        assertEquals(firstHigh.content, tracks.single { it.id == "es.4" }.url)
+        assertEquals(second.content, tracks.single { it.id == "ja.4" }.url)
+    }
+
+    @Test fun structuredNamedOriginalOutranksLabelOnlyNamedThenAnonymousStructured() {
+        val labelFirst = stream("label-only-first", 128, "es.4", "Spanish (original)")
+        val labelSecond = stream("label-only-second", 192, "fr.4", "French (original)")
+        val typedLower = stream("typed", 64, "ja.4", "Japanese", AudioTrackType.ORIGINAL)
+        val typedAnonymous = stream("anonymous", 256, type = AudioTrackType.ORIGINAL)
+        val dub = stream("dub", 512, "en.3", "English", AudioTrackType.DUBBED)
+        assertEquals(typedLower.content, extractorVideoSound(listOf(labelFirst, typedAnonymous, labelSecond, dub, typedLower)))
+        assertEquals(labelFirst.content, extractorVideoSound(listOf(typedAnonymous, labelFirst, dub, labelSecond)))
+        assertEquals(labelSecond.content, extractorVideoSound(listOf(labelSecond, labelFirst, typedAnonymous, dub)))
+        assertEquals(typedAnonymous.content, extractorVideoSound(listOf(dub, typedAnonymous)))
+    }
+
+    @Test fun unknownNonAutomaticTracksPrecedeKnownAlternatesThenKeepBitrateAndFirstTie() {
+        val unknownLow = stream("unknown-low", 64)
+        val unknownEs = stream("unknown-es", 96, "es.4", "Spanish")
+        val unknownFr = stream("unknown-fr", 96, "fr.4", "French")
+        val dub = stream("dub", 192, "en.3", "English", AudioTrackType.DUBBED)
+        val described = stream("description", 192, "en.7", "English", AudioTrackType.DESCRIPTIVE)
+        val auto = stream("auto", 256, auto = true)
+        assertEquals(unknownEs.content, extractorVideoSound(listOf(unknownLow, dub, auto, unknownEs, unknownFr, described)))
+        assertEquals(unknownFr.content, extractorVideoSound(listOf(described, unknownFr, auto, dub, unknownEs, unknownLow)))
+        assertEquals(unknownLow.content, extractorVideoSound(listOf(dub, unknownLow)))
+        assertEquals(dub.content, extractorVideoSound(listOf(dub, described)))
+        assertEquals(described.content, extractorVideoSound(listOf(described, dub)))
+        assertEquals(auto.content, extractorVideoSound(listOf(described, auto, dub)))
+        assertEquals(unknownLow.content, extractorVideoSound(listOf(unknownLow)))
+        assertEquals(dub.content, extractorVideoSound(listOf(dub)))
+        assertEquals(null, extractorVideoSound(emptyList()))
+    }
+
+    @Test fun alternateEvidenceOnOneRenditionPreventsUnknownFallbackOfWholeTrack() {
+        val unknown = stream("unknown", 64, "fr.4", "French")
+        val high = stream("high", 256, "es.4", "Spanish")
+        val typed = stream("typed-dub", 96, "es.4", "Spanish", AudioTrackType.DUBBED)
+        val named = stream("named-dub", 96, "es.4", "Spanish (dubbed)")
+        val auto = stream("auto", 96, "es.4", "Spanish", auto = true)
+        val typedOriginal = stream("original", 128, "es.4", "Spanish", AudioTrackType.ORIGINAL)
+        for (group in listOf(listOf(high, typed), listOf(high, named), listOf(high, auto), listOf(high, typed, typedOriginal))) {
+            val streams = group + unknown
+            for (order in listOf(streams, streams.reversed())) {
+                assertEquals(unknown.content, extractorVideoSound(order))
+                val tracks = extractorAudioTracks(order, unknown.content)
+                assertFalse(tracks.single { it.id == "es.4" }.isOriginal)
+                assertEquals(high.content, tracks.single { it.id == "es.4" }.url)
+            }
+        }
+    }
+
+    @Test fun verifiedAnonymousOriginalIsSelectableWithoutInventingOtherUnknownTrackIds() {
+        val original = stream("anonymous-original", 64, type = AudioTrackType.ORIGINAL)
+        val another = stream("anonymous-other", 128)
+        val dub = stream("dub", 256, "en.3", "English", AudioTrackType.DUBBED)
+        val streams = listOf(dub, another, original)
+        assertEquals(original.content, extractorVideoSound(streams))
+        val tracks = extractorAudioTracks(streams, original.content)
+        assertEquals(2, tracks.size)
+        assertEquals(original.content, tracks.single { it.id.isEmpty() }.url)
+        assertTrue(tracks.single { it.id.isEmpty() }.isOriginal)
+        assertEquals(dub.content, tracks.single { it.id == "en.3" }.url)
+        assertTrue(extractorAudioTracks(listOf(another, original), original.content).isEmpty())
+        assertEquals(original.content, extractorVideoSound(listOf(another, original)))
+    }
+
+    @Test fun anonymousLabelOrAutoConflictCannotOutrankKnownOrDefaultSound() {
+        val structured = stream("structured", 64, type = AudioTrackType.ORIGINAL)
+        val labelOnly = stream("label-only", 128, label = "Spanish (original)")
+        val conflicting = stream("auto-original", 96, type = AudioTrackType.ORIGINAL, auto = true)
+        val named = stream("named", 96, "es.4", "Spanish", AudioTrackType.ORIGINAL)
+        val default = stream("default", 256, "en.3", "English", AudioTrackType.DUBBED)
+        assertEquals(named.content, extractorVideoSound(listOf(structured, default, named)))
+        assertEquals(labelOnly.content, extractorVideoSound(listOf(labelOnly, conflicting, default)))
+        assertFalse(extractorAudioTracks(listOf(labelOnly, conflicting, default), labelOnly.content).single { it.id.isEmpty() }.isOriginal)
+        assertEquals(default.content, extractorVideoSound(listOf(conflicting, default)))
+        val oldAnonymous = stream("old-default", 512)
+        val tracks = extractorAudioTracks(listOf(named, oldAnonymous, default), named.content)
+        assertEquals(setOf("es.4", "en.3"), tracks.map { it.id }.toSet())
+        assertFalse(tracks.any { it.id.isEmpty() })
+    }
+
+    @Test fun fallbackLocaleNameIsNotProviderEvidenceOfOriginal() {
+        val localeOnly = stream("locale", 64, "x.4", language = Locale.forLanguageTag("original"))
+        val typed = stream("typed", 64, "de.4", type = AudioTrackType.ORIGINAL, language = Locale.forLanguageTag("en-original"))
+        val unknown = stream("unknown", 128, "es.4", "Spanish")
+        val dub = stream("dub", 256, "en.3", "English", AudioTrackType.DUBBED)
+        val streams = listOf(localeOnly, unknown, dub)
+        assertEquals(unknown.content, extractorVideoSound(streams))
+        val tracks = extractorAudioTracks(streams, unknown.content)
+        assertFalse(tracks.single { it.id == "x.4" }.isOriginal)
+        assertEquals(typed.content, extractorVideoSound(streams + typed))
+        assertTrue(extractorAudioTracks(streams + typed, typed.content).single { it.id == "de.4" }.isOriginal)
+    }
+
+    @Test fun conflictingLabelRolesAreNotVerifiedOriginalEvenWithoutTypedMetadata() {
+        val claimed = stream("claimed", 64, "es.4", "Spanish (original)")
+        val contrary = stream("contrary", 128, "es.4", "Spanish (dubbed)")
+        val fallback = stream("default", 256, "en.3", "English")
+        val streams = listOf(claimed, contrary, fallback)
+        for (order in listOf(streams, streams.reversed())) {
+            assertEquals(fallback.content, extractorVideoSound(order))
+            assertFalse(extractorAudioTracks(order, fallback.content).single { it.id == "es.4" }.isOriginal)
+        }
     }
 }

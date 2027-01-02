@@ -319,10 +319,33 @@ private fun videoAudioFormats(player: JSONObject): List<JSONObject> {
 
 private fun audioBitrate(format: JSONObject) = format.optInt("averageBitrate", format.optInt("bitrate"))
 
-/** Keep the same initial sound as before; selecting another soundtrack must be the viewer's choice. */
-internal fun videoSound(player: JSONObject): String? = videoAudioFormats(player)
-    .filter { it.optJSONObject("audioTrack")?.optBoolean("audioIsDefault") != false }
-    .maxByOrNull(::audioBitrate)?.getString("url")
+/** Prefer the original track, then its best encoding, not the highest bitrate in another language. */
+internal fun videoSound(player: JSONObject): String? {
+    val formats = videoAudioFormats(player)
+    val groups = audioTrackGroups(formats)
+    val originals = groups.map { (id, renditions) -> quickAudioTrack(id, renditions) }.filter { it.isOriginal }
+    val typed = originals.filter { track -> groups.getValue(track.id).any { trackType(it) == AudioTrackType.ORIGINAL } }
+    val confident = typed.ifEmpty { originals }
+    val original = confident.firstOrNull { track -> groups.getValue(track.id).any(::serviceDefault) } ?: confident.firstOrNull()
+    if (original != null) return original.url
+
+    // With no track ID we cannot tell which encodings share a soundtrack, even when the role is known.
+    val anonymous = formats.filter { trackId(it) == null && trackType(it) == AudioTrackType.ORIGINAL && anonymousAudioTrack(it).isOriginal }
+    val verified = anonymous.firstOrNull(::serviceDefault) ?: anonymous.firstOrNull()
+    if (verified != null) return verified.getString("url")
+
+    // If the original cannot be identified, don't let a known dub win over an unclassified track.
+    val alternates = groups.filterValues(::hasAlternateEvidence).keys
+    return formats.maxWithOrNull(compareBy<JSONObject> { f ->
+        val alternate = trackId(f)?.let { it in alternates } ?: hasAlternateEvidence(listOf(f))
+        val default = serviceDefault(f)
+        if (alternate) {
+            if (default) 0 else -1
+        } else {
+            if (default || f.optJSONObject("audioTrack") == null) 2 else 1
+        }
+    }.thenBy(::audioBitrate))?.getString("url")
+}
 
 private val originalSuffix = Regex("""(?:\s*\(\s*original\s*\)|\s+original|^original)$""", RegexOption.IGNORE_CASE)
 private val alternateLabel = Regex("""\b(dubbed|descriptive|description|secondary)\b""", RegexOption.IGNORE_CASE)
@@ -346,6 +369,19 @@ internal fun labeledAudioTrack(id: String, name: String?, url: String, type: Aud
     return VideoAudioTrack(id, if (suffix == null) label else "$label ($suffix)", url, original)
 }
 
+internal fun knownAlternateAudioTrack(names: List<String>, types: List<AudioTrackType>, autoDubbed: Boolean): Boolean =
+    autoDubbed || types.any { it != AudioTrackType.ORIGINAL } || names.any(alternateLabel::containsMatchIn)
+
+/** A role belongs to a track, so consider all of its available encodings before calling it original. */
+internal fun groupedAudioTrack(id: String, name: String?, url: String, names: List<String>, types: List<AudioTrackType>, autoDubbed: Boolean): VideoAudioTrack {
+    val roles = types.distinct()
+    val alternate = names.any(alternateLabel::containsMatchIn)
+    val allowLabel = roles.size <= 1 && !alternate
+    val role = roles.singleOrNull()?.takeUnless { it == AudioTrackType.ORIGINAL && alternate }
+    val originalName = if (id.isNotBlank() && role == null && allowLabel && !autoDubbed) names.firstOrNull(originalSuffix::containsMatchIn) else null
+    return labeledAudioTrack(id, originalName ?: name, url, role, autoDubbed, allowLabelOriginal = originalName != null)
+}
+
 private fun trackId(format: JSONObject) = (format.optJSONObject("audioTrack")?.opt("id") as? String)?.takeIf { it.isNotBlank() }
 
 private fun trackName(format: JSONObject) = (format.optJSONObject("audioTrack")?.opt("displayName") as? String)?.trim()?.takeIf { it.isNotBlank() }
@@ -356,22 +392,38 @@ private fun trackType(format: JSONObject): AudioTrackType? = try {
     null // A malformed role tag doesn't make the stream unplayable.
 }
 
+private fun serviceDefault(format: JSONObject) = format.optJSONObject("audioTrack")?.optBoolean("audioIsDefault") == true
+
+private fun autoDubbed(format: JSONObject) = format.optJSONObject("audioTrack")?.optBoolean("isAutoDubbed") == true
+
+private fun audioTrackGroups(formats: List<JSONObject>) = formats.filter { trackId(it) != null }.groupBy { trackId(it)!! }
+
+private fun hasAlternateEvidence(renditions: List<JSONObject>) =
+    knownAlternateAudioTrack(renditions.mapNotNull(::trackName), renditions.mapNotNull(::trackType), renditions.any(::autoDubbed))
+
+private fun quickAudioTrack(id: String, renditions: List<JSONObject>, selectedUrl: String? = null): VideoAudioTrack {
+    // Keep the exact URL already playing; other tracks offer their highest-bitrate encoding.
+    val chosen = renditions.firstOrNull { it.getString("url") == selectedUrl } ?: renditions.maxByOrNull(::audioBitrate)!!
+    val name = trackName(chosen) ?: renditions.firstNotNullOfOrNull(::trackName)
+    return groupedAudioTrack(id, name, chosen.getString("url"), renditions.mapNotNull(::trackName),
+        renditions.mapNotNull(::trackType), renditions.any(::autoDubbed))
+}
+
+private fun anonymousAudioTrack(format: JSONObject): VideoAudioTrack {
+    val name = trackName(format)
+    return groupedAudioTrack("", name, format.getString("url"), listOfNotNull(name),
+        listOfNotNull(trackType(format)), autoDubbed(format))
+}
+
 fun videoAudioTracks(player: JSONObject, selectedUrl: String): List<VideoAudioTrack> {
     val formats = videoAudioFormats(player)
-    val groups = formats.filter { trackId(it) != null }.groupBy { trackId(it)!! }
+    val groups = audioTrackGroups(formats)
     if (groups.isEmpty()) return emptyList()
-    val tracks = groups.map { (id, renditions) ->
-        // Keep the exact URL already playing; other tracks offer their highest-bitrate encoding.
-        val chosen = renditions.firstOrNull { it.getString("url") == selectedUrl } ?: renditions.maxByOrNull(::audioBitrate)!!
-        val name = trackName(chosen) ?: renditions.firstNotNullOfOrNull(::trackName)
-        val types = renditions.mapNotNull(::trackType).distinct()
-        val auto = renditions.any { it.optJSONObject("audioTrack")?.optBoolean("isAutoDubbed") == true }
-        labeledAudioTrack(id, name, chosen.getString("url"), types.singleOrNull(), auto, allowLabelOriginal = types.size <= 1)
-    }
+    val tracks = groups.map { (id, renditions) -> quickAudioTrack(id, renditions, selectedUrl) }
     // Other unidentifiable encodings aren't necessarily other soundtracks. Only expose the current one.
     val anonymous = formats.firstOrNull { it.getString("url") == selectedUrl && trackId(it) == null }
     return distinctAudioTrackLabels(if (anonymous != null && tracks.none { it.url == selectedUrl }) {
-        listOf(VideoAudioTrack("", "Unknown audio", selectedUrl)) + tracks
+        listOf(anonymousAudioTrack(anonymous)) + tracks
     } else tracks)
 }
 
