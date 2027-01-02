@@ -15,6 +15,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -42,6 +43,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -67,7 +71,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
@@ -479,7 +487,13 @@ class Tube(private val app: AppState) {
 
     var player: ExoPlayer? = null; private set
     private var lookup: Job? = null
+    private var lookupGeneration = 0L
+    private var videoGeneration = 0L
     private var found by mutableStateOf<YouTube.Addresses?>(null)
+    private var selectedAudioId by mutableStateOf<String?>(null)
+    private var deferredAudio = false
+    val audioTracks get() = if (live) emptyList() else found?.audioTracks.orEmpty()
+    val audioTrack get() = selectedVideoAudio(audioTracks, selectedAudioId, found?.sound)
     /** The picture that's loaded, of those there are. */
     var picture by mutableStateOf<Picture?>(null); private set
     val qualities get() = if (live) liveHeights else found?.pictures.orEmpty().map { it.height }.distinct()
@@ -534,6 +548,8 @@ class Tube(private val app: AppState) {
     fun play(c: Clip) {
         if (clip?.id == c.id) return
         keepPlace()
+        val generation = ++videoGeneration
+        selectedAudioId = null; deferredAudio = false
         if (line?.clips?.none { it.id == c.id } == true) line = null
         val p = player ?: build().also { player = it }
         // the old one is told off before the new one is in its place, or it would leave its place there
@@ -546,10 +562,10 @@ class Tube(private val app: AppState) {
         p.playWhenReady = true
         app.lead(video = true)
         load((app.lib.watched.firstOrNull { it.id == c.id }?.let(::resumeAt) ?: 0.0).times(1000).toLong())
-        if (app.lib.settings.dislikes) app.main.launch { app.io { Videos.dislikes(c.id) }.getOrNull()?.let { if (clip?.id == c.id) dislikes = it } }
+        if (app.lib.settings.dislikes) app.main.launch { app.io { Videos.dislikes(c.id) }.getOrNull()?.let { if (generation == videoGeneration && clip?.id == c.id) dislikes = it } }
         app.task("video-page") {
             val r = app.io { Videos.page(c.id) }.getOrNull()
-            if (clip?.id != c.id) return@task
+            if (generation != videoGeneration || clip?.id != c.id) return@task
             page = r
             // opened from a link: what it is comes with its page
             if (r != null && c.title.isEmpty()) { clip = c.copy(title = r.title, channel = r.channel, channelId = r.channelId, avatar = r.avatar); if (found != null) player?.replaceMediaItem(0, item()) }
@@ -601,23 +617,42 @@ class Tube(private val app: AppState) {
         }
     }
 
+    /** Another language on this video, at the same place and picture quality. */
+    fun audioTrack(id: String, videoId: String) {
+        val p = player ?: return
+        val next = requestedVideoAudio(audioTracks, audioTrack?.id, id, clip?.id, videoId) ?: return
+        selectedAudioId = next.id
+        error = null; again = 0
+        // At the end, preparing at the old position could advance the playlist. Wait for a seek or replay.
+        if (ended) { deferredAudio = true; return }
+        prepare(p.currentPosition, picture)
+    }
+
     /** The picture quality for this video and the next ones; 0 leaves it to Sonavelt. */
     fun quality(height: Int) {
         app.lib.videoQuality = height
         app.changed()
         if (live) player?.let(::limit)
-        else if (found?.pictures?.let { pictureFor(it, height) } != picture) player?.let { prepare(it.currentPosition) }
+        else if (!(ended && deferredAudio) && found?.pictures?.let { pictureFor(it, height) } != picture) player?.let { prepare(it.currentPosition) }
     }
 
     private fun load(at: Long, wait: Long = 0) {
         val id = clip?.id ?: return
+        val generation = ++lookupGeneration
         lookup?.cancel()
         error = null; found = null
         picture = null; caption = null; cues = emptyList()
         loading = true
         lookup = app.main.launch {
             delay(wait)
-            app.io { YouTube.video(id) }.onSuccess { found = it; prepare(at); loadCaption(pickCaption(it.captions, app.lib.videoSubtitles)) }.onFailure { loading = false; error = whyNot(it) }
+            val result = app.io { YouTube.video(id) }
+            if (generation != lookupGeneration || clip?.id != id) return@launch
+            result.onSuccess {
+                found = it
+                selectedAudioId = retainedVideoAudioId(it.audioTracks, selectedAudioId)
+                prepare(at)
+                if (generation == lookupGeneration) loadCaption(pickCaption(it.captions, app.lib.videoSubtitles))
+            }.onFailure { loading = false; error = whyNot(it) }
         }
     }
 
@@ -628,8 +663,9 @@ class Tube(private val app: AppState) {
     }
 
     /** The picture and the sound come as two files, played as one. */
-    private fun prepare(at: Long) {
+    private fun prepare(at: Long, samePicture: Picture? = null) {
         val f = found ?: return
+        deferredAudio = false
         player?.setPlaybackSpeed(if (live) 1f else speed)
         player?.let(::limit)
         if (f.live != null) {
@@ -640,14 +676,15 @@ class Tube(private val app: AppState) {
             }
             return
         }
-        val shows = pictureFor(f.pictures, app.lib.videoQuality) ?: return
+        val shows = samePicture?.takeIf { it in f.pictures } ?: pictureFor(f.pictures, app.lib.videoQuality) ?: return
+        val sound = audioTrack?.url ?: f.sound
         picture = shows
         fun source(url: String, item: MediaItem): ProgressiveMediaSource {
             val http = DefaultHttpDataSource.Factory().setUserAgent(null).setDefaultRequestProperties(mapOf("User-Agent" to BROWSER_UA) + YouTube.headersFor(url))
             return ProgressiveMediaSource.Factory { Parts(http.createDataSource()) }.createMediaSource(item)
         }
         player?.run {
-            setMediaSource(MergingMediaSource(source(shows.url, item()), source(f.sound, MediaItem.fromUri(f.sound))), at)
+            setMediaSource(MergingMediaSource(source(shows.url, item()), source(sound, MediaItem.fromUri(sound))), at)
             prepare()
         }
     }
@@ -672,14 +709,22 @@ class Tube(private val app: AppState) {
         val p = player ?: return
         if (p.playWhenReady && error == null && !ended) return p.pause()
         if (error != null) load(p.currentPosition)
-        if (ended) p.seekTo(0)
+        if (ended) {
+            if (deferredAudio) prepare(0) else p.seekTo(0)
+        }
         p.play()
     }
 
     fun pause() { player?.pause() }
     fun position() = (player?.currentPosition ?: 0) / 1000.0
     fun duration() = player?.duration?.takeIf { it > 0 }?.div(1000.0) ?: clip?.length ?: 0.0
-    fun seek(secs: Double) { if (!live) player?.seekTo((secs.coerceIn(0.0, maxOf(duration(), 0.0)) * 1000).toLong()) }
+    fun seek(secs: Double) {
+        if (live) return
+        val p = player ?: return
+        val end = maxOf(duration(), 0.0)
+        val at = (secs.coerceIn(0.0, end) * 1000).toLong()
+        if (ended && deferredAudio && at < (end * 1000).toLong()) prepare(at) else p.seekTo(at)
+    }
     fun speed(v: Float) { speed = v; player?.setPlaybackSpeed(v) }
 
     /** Off screen only the sound is loaded. */
@@ -691,6 +736,8 @@ class Tube(private val app: AppState) {
     fun close() {
         if (keepPlace()) app.syncSoon()
         lookup?.cancel()
+        lookupGeneration++; videoGeneration++
+        selectedAudioId = null; deferredAudio = false
         full = false
         clip = null; page = null; error = null; found = null
         line = null
@@ -703,6 +750,11 @@ class Tube(private val app: AppState) {
     }
 
     private inner class Listener : Player.Listener {
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            // The notification and headset can seek the raw player rather than Tube.seek.
+            if (deferredAudio && reason == Player.DISCONTINUITY_REASON_SEEK && newPosition.mediaItem?.mediaId == "yt:${clip?.id}" &&
+                newPosition.positionMs < (duration() * 1000).toLong()) prepare(newPosition.positionMs)
+        }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (playWhenReady) app.lead(video = true) else if (keepPlace()) app.syncSoon() }
         override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; if (isPlaying) again = 0 }
         override fun onPlaybackStateChanged(state: Int) {
@@ -730,12 +782,25 @@ class Tube(private val app: AppState) {
                     load(at, wait = 1_000L * again++)
                 }
                 // a format this phone can't show: the next best
-                e.errorCode !in 2000..2999 && rest.isNotEmpty() -> { found = YouTube.Addresses(rest, found!!.sound, found!!.captions); prepare(at) }
+                e.errorCode !in 2000..2999 && rest.isNotEmpty() -> {
+                    val f = found!!
+                    found = YouTube.Addresses(rest, f.sound, f.captions, audioTracks = f.audioTracks)
+                    prepare(at)
+                }
                 else -> { loading = false; error = "Couldn't load the video" }
             }
         }
     }
 }
+
+internal fun selectedVideoAudio(tracks: List<VideoAudioTrack>, id: String?, defaultUrl: String?): VideoAudioTrack? =
+    tracks.firstOrNull { it.id == id } ?: tracks.firstOrNull { it.url == defaultUrl }
+
+internal fun retainedVideoAudioId(tracks: List<VideoAudioTrack>, id: String?): String? =
+    id?.takeIf { it.isNotBlank() && tracks.any { track -> track.id == it } }
+
+internal fun requestedVideoAudio(tracks: List<VideoAudioTrack>, currentId: String?, id: String, videoId: String?, requestedVideoId: String): VideoAudioTrack? =
+    if (videoId == requestedVideoId && currentId != id) tracks.firstOrNull { it.id == id } else null
 
 // ---------- a video's page ----------
 
@@ -885,10 +950,16 @@ private fun joined(text: String, links: List<Pair<IntRange, Link>>, style: TextL
 @Composable
 private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () -> Unit) {
     val tube = app.tube
+    val videoId = tube.clip?.id
+    val audioTracks = tube.audioTracks.distinctBy { it.id }
+    val hasAudioChoice = videoId != null && audioTracks.size > 1
     var controls by remember { mutableStateOf(true) }
-    var choosing by remember { mutableStateOf<Choice?>(null) }
+    var choosing by remember(videoId) { mutableStateOf<Choice?>(null) }
     var touched by remember { mutableStateOf(0L) }
-    LaunchedEffect(controls, tube.playing, touched) { if (controls && tube.playing) { delay(3_000); controls = false } }
+    LaunchedEffect(controls, tube.playing, touched, choosing) { if (controls && tube.playing && choosing == null) { delay(3_000); controls = false } }
+    LaunchedEffect(hasAudioChoice, choosing) {
+        if (!hasAudioChoice && (choosing == Choice.Settings || choosing == Choice.AudioTrack)) choosing = null
+    }
     fun jump(by: Int) { tube.seek(tube.position() + by); touched++ }
     Box(
         modifier.background(Color.Black).pointerInput(Unit) { detectTapGestures(onDoubleTap = { jump(if (it.x < size.width / 2) -10 else 10); controls = true }, onTap = { controls = !controls }) },
@@ -898,7 +969,7 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
             key(p) { AndroidView({ TextureView(it).also(p::setVideoTextureView) }, Modifier.aspectRatio(tube.aspect), onRelease = { p.clearVideoTextureView(it) }) }
         }
         if (!tube.shown) tube.clip?.let { ArtImage(still(it), 0, Modifier.aspectRatio(16 / 9f), ArtCache.HI) }
-        val a by animateFloatAsState(if (controls || !tube.playing) 1f else 0f, tween(150), label = "controls")
+        val a by animateFloatAsState(if (controls || !tube.playing || choosing != null) 1f else 0f, tween(150), label = "controls")
         val wait = tube.loading && tube.error == null
         val chapters = tube.page?.chapters.orEmpty()
         Words(tube, full, if (full) 56.dp * a else 44.dp * a + if (chapters.isEmpty()) 0.dp else 16.dp * a)
@@ -908,7 +979,9 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
                 IconBtn(Ic.CARET_DOWN, TEXT, 44.dp, 22) { if (full) resize() else app.down() }
                 Box(Modifier.weight(1f)) { if (full) T(tube.clip?.title.orEmpty(), 15, TEXT, SemiBold) }
                 if (tube.captions.isNotEmpty()) IconBtn(Ic.CLOSED_CAPTIONING, if (tube.caption != null) ON else TEXT, 44.dp, 20) { choosing = Choice.Subtitles }
-                if (tube.qualities.isNotEmpty()) IconBtn(Ic.GEAR_SIX, TEXT, 44.dp, 20) { choosing = Choice.Quality }
+                if (tube.qualities.isNotEmpty() || hasAudioChoice) PlayerSettingsButton(if (hasAudioChoice) "Player settings" else "Quality") {
+                    choosing = if (hasAudioChoice) Choice.Settings else Choice.Quality
+                }
                 if (!tube.live) IconBtn(Ic.GAUGE, if (tube.speed != 1f) ON else TEXT, 44.dp, 20) { choosing = Choice.Speed }
             }
             if (tube.error != null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -947,8 +1020,16 @@ private fun Player(app: AppState, full: Boolean, modifier: Modifier, resize: () 
             }
         }
     }
-    val done = { choosing = null; touched += 1 }
+    val done = { choosing = null; controls = true; touched += 1 }
     when (choosing) {
+        Choice.Settings -> if (hasAudioChoice) {
+            val options = listOfNotNull(Choice.Quality.takeIf { tube.qualities.isNotEmpty() }, Choice.AudioTrack)
+            Choices("Settings", options, null, { if (it == Choice.Quality) "Quality" else "Audio track" }, { choosing = it }, done, navigate = true)
+        }
+        Choice.AudioTrack -> if (hasAudioChoice && videoId != null) {
+            Choices("Audio track", audioTracks, audioTracks.firstOrNull { it.id == tube.audioTrack?.id }, { it.label },
+                { tube.audioTrack(it.id, videoId) }, done)
+        }
         Choice.Speed -> Choices("Speed", listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f), tube.speed, { "$it×".replace(".0×", "×") }, tube::speed, done)
         Choice.Quality -> {
             // this video may have less than what you chose on another
@@ -971,18 +1052,33 @@ private fun LiveLabel(tube: Tube) {
     }
 }
 
-private enum class Choice { Speed, Quality, Subtitles }
+private enum class Choice { Settings, AudioTrack, Speed, Quality, Subtitles }
 
-/** A choice over the video; picking one closes it. */
 @Composable
-private fun <T> Choices(title: String, all: List<T>, now: T?, name: (T) -> String, pick: (T) -> Unit, done: () -> Unit) = androidx.compose.ui.window.Dialog(done) {
+private fun PlayerSettingsButton(label: String, onClick: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val h = pressed(source)
+    Box(Modifier.size(44.dp).clip(CircleShape).background(white((18 * h).toInt())).tap(source, onClick = onClick)
+        .semantics { contentDescription = label; role = Role.Button }, contentAlignment = Alignment.Center) {
+        Icon(Ic.GEAR_SIX, (20 * (1 - 0.06f * h)).toInt(), TEXT, Modifier.clearAndSetSemantics {})
+    }
+}
+
+/** A choice over the video; picking a setting closes it, while navigation opens its choices. */
+@Composable
+private fun <T> Choices(title: String, all: List<T>, now: T?, name: (T) -> String, pick: (T) -> Unit, done: () -> Unit, navigate: Boolean = false) = androidx.compose.ui.window.Dialog(done) {
     Column(Modifier.widthIn(max = 320.dp).clip(RoundedCornerShape(16.dp)).background(MENU).border(1.dp, HAIR, RoundedCornerShape(16.dp)).padding(12.dp)) {
-        T(title, 16, TEXT, SemiBold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp))
-        LazyColumn(Modifier.heightIn(max = 320.dp)) {
+        T(title, 16, TEXT, SemiBold, lines = 3, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp).semantics { heading() })
+        LazyColumn(Modifier.heightIn(max = 320.dp).then(if (navigate) Modifier else Modifier.selectableGroup())) {
             items(all) { v ->
-                Row(Modifier.fillMaxWidth().height(44.dp).tap { pick(v); done() }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    T(name(v), 15, if (v == now) TEXT else TEXT2, if (v == now) SemiBold else Sans, modifier = Modifier.weight(1f))
-                    if (v == now) Icon(Ic.CHECK, 18, TEXT)
+                val chosen = !navigate && v == now
+                val click: () -> Unit = { pick(v); if (!navigate) done() }
+                val source = remember { MutableInteractionSource() }
+                val action = if (navigate) Modifier.clickable(source, null, role = Role.Button, onClick = click)
+                    else Modifier.selectable(chosen, source, null, role = Role.RadioButton, onClick = click)
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(action).padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    T(name(v), 15, if (chosen || navigate) TEXT else TEXT2, if (chosen) SemiBold else Sans, lines = Int.MAX_VALUE, modifier = Modifier.weight(1f))
+                    if (chosen) Icon(Ic.CHECK, 18, TEXT, Modifier.padding(start = 8.dp).clearAndSetSemantics {})
                 }
             }
         }
