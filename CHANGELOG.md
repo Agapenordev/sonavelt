@@ -4,6 +4,15 @@ What's new in each version, in the words the app shows under Notifications after
 Release workflow publishes a version's section as its release notes. One line per change, starting
 with `- `.
 
+## 0.12.0
+
+- On Linux with Wayland, videos on the desktop keep playing when you switch to another app
+- A short connection drop no longer freezes a video on the desktop
+- A video's sound and picture start together on the desktop
+- On Android, swipe a video down to keep watching it in a small floating window
+- On Android, choose a video's audio track when it has several
+- On Android, songs play in their original language when YouTube has dubbed versions
+
 ## 0.11.0
 
 - Lyrics light up word by word as they're sung, for songs whose words were timed. The others still go line by line
