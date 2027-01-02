@@ -29,6 +29,8 @@ struct Shared {
     /// Where the sound is, and how far the decoder got, in seconds (f64 bits).
     clock: AtomicU64,
     decoded: AtomicU64,
+    /// Its first frame is there.
+    came: AtomicBool,
     cancelled: AtomicBool,
     ended: AtomicBool,
     broken: AtomicBool,
@@ -114,6 +116,12 @@ impl Decoder {
         self.shared.ended.load(Relaxed) && at > decoded + 1.0 && length > decoded + 5.0
     }
 
+    /// There's nothing of it to go with the sound at `at`, and it's still at work on that.
+    fn lost(&self, at: f64) -> bool {
+        let decoded = f64::from_bits(self.shared.decoded.load(Relaxed));
+        !self.shared.ended.load(Relaxed) && (!self.shared.came.load(Relaxed) || decoded + 1.0 < at && self.next().is_none())
+    }
+
     /// The sound left it behind: the connection or the computer is too slow for a picture this large.
     fn slow(&self, at: f64) -> bool {
         let last = f64::from_bits(self.shared.clock.load(Relaxed));
@@ -188,6 +196,7 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
         kept = Instant::now();
         let frame = rgb(&bytes, f.width, f.height);
         sh.frames.lock().unwrap().push_back((at, frame));
+        sh.came.store(true, Relaxed);
     }
     let Some(mut child) = sh.ffmpeg.lock().unwrap().take() else { return false };
     let cancelled = sh.cancelled.load(Relaxed);
@@ -295,6 +304,16 @@ impl Video {
         }
     }
 
+    /// The sound should wait: there's no picture for `at` yet.
+    pub fn lost(&self, at: f64) -> bool {
+        self.tries <= TRIES && self.now.lost(at)
+    }
+
+    /// The sound can go on from `at`: the picture does, or won't.
+    pub fn ready(&self, at: f64) -> bool {
+        self.now.next().is_some_and(|t| t > at) || !self.loading() && self.now.shared.ended.load(Relaxed)
+    }
+
     /// Seconds from `at` until there's something new to show.
     pub fn wait(&self, at: f64) -> f64 {
         match self.now.next() {
@@ -397,6 +416,23 @@ mod tests {
         assert!(d.jumped(12.0), "back, though after where it began");
         d.shared.ended.store(true, Relaxed);
         assert!(!d.jumped(40.0), "a picture shorter than the sound stays on its last frame");
+    }
+
+    #[test]
+    fn the_sound_waits_for_a_picture_that_is_still_coming() {
+        let now = decoder(10.0, &[]);
+        let mut v = Video { id: String::new(), looks: Sources::default(), now, next: None, tries: 1, started: Instant::now(), most: None, tex: None };
+        assert!(v.lost(10.0) && !v.ready(10.0), "no first frame yet");
+        v.now.shared.came.store(true, Relaxed);
+        assert!(!v.lost(10.5), "a little late is caught up");
+        assert!(v.lost(12.0) && !v.ready(12.0), "far behind");
+        v.now.shared.frames.lock().unwrap().push_back((12.1, ColorImage::filled([1, 1], Color32::RED)));
+        assert!(!v.lost(12.0) && v.ready(12.0));
+        v.now = decoder(10.0, &[]);
+        v.tries = TRIES + 1;
+        assert!(!v.lost(10.0), "given up");
+        v.now.shared.ended.store(true, Relaxed);
+        assert!(v.ready(10.0));
     }
 
     #[test]

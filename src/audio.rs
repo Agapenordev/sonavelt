@@ -21,6 +21,8 @@ struct Shared {
     buf: Mutex<VecDeque<f32>>,
     levels: [AtomicU32; 2],
     paused: AtomicBool,
+    /// Waiting for its picture, which isn't a pause to anyone else.
+    held: AtomicBool,
     volume: AtomicU32,
     frames_played: AtomicU64,
     /// When the last block was handed to the device, in microseconds since `EPOCH`, and its frames.
@@ -221,6 +223,7 @@ impl Engine {
         cancel(&mut self.prepared);
         let next = ready.map_or_else(|| self.decode(input.clone(), seek), |p| p.shared);
         next.paused.store(paused, Relaxed);
+        next.held.store(self.shared.held.load(Relaxed), Relaxed);
         next.volume.store(self.shared.volume.load(Relaxed), Relaxed);
         self.shared.cancelled.store(true, Relaxed);
         self.shared = next;
@@ -317,6 +320,10 @@ impl Engine {
     pub fn set_paused(&self, p: bool) {
         self.shared.paused.store(p, Relaxed);
         self.output.lock().unwrap().now.paused.store(p, Relaxed);
+    }
+    /// Silent until it's let go, with everything else as if it played.
+    pub fn hold(&self, h: bool) {
+        self.shared.held.store(h, Relaxed);
     }
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Relaxed)
@@ -466,7 +473,7 @@ fn fill<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, output: &mut
 
 /// Plays what `sh` has into `out`, then silence, or with `stop` only up to its last sample. How much of `out` was filled.
 fn play<T: SizedSample + FromSample<f32>>(out: &mut [T], ch: usize, sh: &Shared, eq: &mut crate::eq::Voice, stop: bool) -> usize {
-    let paused = sh.paused.load(Relaxed) || sh.cancelled.load(Relaxed);
+    let paused = sh.paused.load(Relaxed) || sh.held.load(Relaxed) || sh.cancelled.load(Relaxed);
     let vol = f32::from_bits(sh.volume.load(Relaxed));
     let most = 0.99 / vol.max(0.1);
     let mut buf = sh.buf.lock().unwrap();
@@ -721,6 +728,17 @@ mod tests {
         o.now = song(4..7, true);
         assert_eq!(block(&mut o, 96), [0; 96]);
         assert_eq!(block(&mut o, 3), [4, 5, 6]);
+    }
+
+    #[test]
+    fn a_sound_that_waits_for_its_picture_keeps_its_place() {
+        let a = song(1..4, true);
+        let mut o = Output { now: a.clone(), next: None, eq: crate::eq::Voice::new(1000) };
+        a.held.store(true, Relaxed);
+        assert_eq!(block(&mut o, 50), [0; 50]);
+        assert!(!a.paused.load(Relaxed) && a.frames_played.load(Relaxed) == 0);
+        a.held.store(false, Relaxed);
+        assert!(block(&mut o, 50).contains(&2));
     }
 
     #[test]
