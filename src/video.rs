@@ -1,7 +1,7 @@
 //! The picture of a YouTube video: a second ffmpeg decodes it to frames, shown when the sound gets to them.
 //! The sound is the clock. A picture that's late skips frames, and one that fails leaves the still.
 
-use crate::pieces::{PIECE, Pieces};
+use crate::pieces::Pieces;
 use crate::sources::{self, Looks, VideoFormat};
 use crate::subtitles::Caption;
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -128,14 +128,6 @@ impl Decoder {
     }
 }
 
-/// YouTube sends an open-ended download little faster than it plays, and one asked for in pieces at full speed: the
-/// difference between a jump taking half a second or five. ffmpeg can ask in pieces since version 8.1; `Pieces` does it for
-/// the older ones most distributions have.
-static PIECES: LazyLock<bool> = LazyLock::new(|| {
-    let help = sources::tool("ffmpeg").args(["-hide_banner", "-h", "protocol=http"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-request_size"))
-});
-
 /// Decode one address from `from` seconds until it ends or is cancelled. False when it gave no picture or broke off.
 fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     let live = sources::is_live(&f.url);
@@ -155,8 +147,6 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     if live {
         // it begins with the piece `from` is in, and what comes before that is dropped
         cmd.args(["-copyts", "-f", "mpegts", "-probesize", "1000000", "-analyzeduration", "200000"]);
-    } else if *PIECES {
-        cmd.args(["-request_size", &PIECE.to_string()]);
     } else if !f.pieces {
         local = Pieces::of(&f.url);
         // a proxy set for the web can't reach this computer
