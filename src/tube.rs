@@ -82,6 +82,31 @@ impl Default for Tube {
     }
 }
 
+/// The sound waiting for the picture, so they start together, also after a jump or when the connection was gone.
+#[derive(Default)]
+struct Hold {
+    since: Option<Instant>,
+    /// When it last went on. None when it may wait again right away.
+    done: Option<Instant>,
+}
+
+impl Hold {
+    /// A picture that takes longer doesn't keep the sound.
+    const MOST: Duration = Duration::from_secs(10);
+    /// One that's late all the time, on a slow computer, would stop the sound over and over.
+    const REST: Duration = Duration::from_secs(20);
+
+    /// Whether the sound waits now, with the picture `lost` or `ready`.
+    fn holds(&mut self, lost: bool, ready: bool, now: Instant) -> bool {
+        match self.since {
+            Some(since) if ready || now - since > Self::MOST => (self.since, self.done) = (None, Some(now)),
+            None if lost && self.done.is_none_or(|d| now - d > Self::REST) => self.since = Some(now),
+            _ => {}
+        }
+        self.since.is_some()
+    }
+}
+
 /// The open video.
 struct Watch {
     clip: Clip,
@@ -92,6 +117,7 @@ struct Watch {
     picture: Option<video::Video>,
     /// When the picture was last on screen: it only loads while it is.
     seen: Instant,
+    hold: Hold,
     ended: bool,
     error: Option<String>,
     /// The whole description is showing
@@ -112,7 +138,14 @@ impl Watch {
         !self.ended && self.engine.as_ref().is_some_and(|e| e.active() && !e.paused())
     }
     fn loading(&self) -> bool {
-        self.playing() && self.engine.as_ref().is_some_and(|e| e.elapsed_audio() < 0.05)
+        self.playing() && (self.hold.since.is_some() || self.engine.as_ref().is_some_and(|e| e.elapsed_audio() < 0.05))
+    }
+    /// The sound goes on without waiting for the picture.
+    fn let_go(&mut self) {
+        self.hold.since = None;
+        if let Some(e) = &self.engine {
+            e.hold(false);
+        }
     }
     /// It's happening now: no length, and no place to go on from.
     fn live(&self) -> bool {
@@ -551,6 +584,8 @@ impl App {
             Ok(mut e) => {
                 self.speed_of(&mut e, clip.live);
                 e.set_volume(self.lib.volume);
+                // a live stream's picture needs the sound to tell where the broadcast is
+                e.hold(!clip.live);
                 e.start(audio::Input::YouTube(clip.id.clone(), address), from);
                 (Some(e), None)
             }
@@ -560,6 +595,7 @@ impl App {
         self.tube.started += 1;
         let id = clip.id.clone();
         self.tube.watch = Some(Watch {
+            hold: Hold { since: (!clip.live).then(Instant::now), done: None },
             clip,
             page: None,
             dislikes: String::new(),
@@ -637,6 +673,7 @@ impl App {
         let Some(w) = self.tube.watch.as_mut().filter(|w| !w.live()) else { return };
         let to = to.clamp(0.0, (w.duration() - 0.5).max(0.0));
         w.ended = false;
+        w.hold.done = None;
         if let Some(e) = &mut w.engine {
             e.seek(to);
         }
@@ -729,6 +766,9 @@ impl App {
         }
         if w.began.is_none() && w.live() && w.engine.as_ref().is_some_and(|e| e.elapsed_audio() > 0.0) {
             w.began = Some((Instant::now(), w.position()));
+        }
+        if w.hold.since.is_some() && w.seen.elapsed() > Duration::from_secs(1) {
+            w.let_go();
         }
         // its page is off the screen: the sound goes on alone
         if w.picture.is_some() && w.seen.elapsed() > Duration::from_secs(5) {
@@ -1360,11 +1400,12 @@ impl App {
         w.seen = Instant::now();
         // scrolled past: the frame it's on stays, and it catches up when it's back
         if !ui.is_rect_visible(area) {
+            w.let_go();
             return true;
         }
         let at = w.engine.as_ref().map_or(0.0, |e| e.clock());
-        // the sound gets the network first
-        if w.picture.is_none() && !w.engine.as_ref().is_some_and(|e| e.elapsed_audio() > 0.2 || e.paused()) {
+        // a live one begins where its sound is
+        if w.picture.is_none() && w.live() && !w.engine.as_ref().is_some_and(|e| e.elapsed_audio() > 0.2 || e.paused()) {
             return false;
         }
         let height = match area.height() * ui.ctx().pixels_per_point() {
@@ -1382,6 +1423,12 @@ impl App {
         }
         if !unseen {
             v.show(ui.ctx(), at, length, height);
+            let waits = !length.is_infinite() && w.engine.as_ref().is_some_and(|e| !e.paused() && !e.live()) && !w.ended;
+            w.hold.since.take_if(|_| !waits);
+            let held = waits && w.hold.holds(v.lost(at), v.ready(at), Instant::now());
+            if let Some(e) = &w.engine {
+                e.hold(held);
+            }
         }
         if w.engine.as_ref().is_some_and(|e| e.active() && !e.paused()) && !w.ended {
             // a little early, to be there when the frame is
@@ -1557,6 +1604,21 @@ pub(crate) fn linked(ui: &mut Ui, s: &str, links: &[(Range<usize>, Link)], rows:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sound_waits_for_the_picture_but_not_forever() {
+        let now = Instant::now();
+        let after = |s| now + Duration::from_secs(s);
+        let mut h = Hold::default();
+        assert!(!h.holds(false, true, now), "all is well");
+        assert!(h.holds(true, false, now) && h.holds(false, false, after(3)), "until there's something to show");
+        assert!(!h.holds(false, true, after(4)));
+        assert!(!h.holds(true, false, after(10)), "not over and over");
+        assert!(h.holds(true, false, after(30)));
+        assert!(!h.holds(true, false, after(41)), "the picture doesn't come");
+        h.done = None;
+        assert!(h.holds(true, false, after(42)), "a jump may wait again");
+    }
 
     #[test]
     fn every_page_is_on_one_side_and_settings_on_both() {

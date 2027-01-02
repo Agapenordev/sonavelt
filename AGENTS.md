@@ -69,7 +69,7 @@ run them when you touch `audio.rs`, `sources.rs` or `updater.rs`.
 | `src/subtitles.rs` | A video's subtitles: reading them, and which belong to a moment |
 | `src/video.rs` | The picture of a video: a second ffmpeg decodes it, and the sound is the clock |
 | `src/outside.rs` | Addresses others chose (a station's stream, logo and website): web addresses only, and never into the user's own network |
-| `src/pieces.rs` | A video's address fetched in pieces for an ffmpeg older than 8.1, which would get it little faster than it plays |
+| `src/pieces.rs` | A video's address fetched in pieces, which YouTube sends much faster than a whole one, and some seconds ahead of ffmpeg, so the picture outlasts a short dropout as the sound does |
 | `src/awake.rs` | Keeps the screen on while a video plays |
 | `src/rtl.rs` | Arabic and Hebrew in reading order, which egui doesn't do |
 | `src/icon.rs` | The icons' names, written with `assets/fonts/Icons.ttf` by `packaging/icons.py` |

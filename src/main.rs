@@ -109,6 +109,7 @@ fn main() -> eframe::Result {
                 .with_decorations(!edge::OWN)
                 .with_inner_size([1320.0, 860.0])
                 .with_min_inner_size([980.0, 640.0]),
+            glow_options: eframe::egui_glow::GlowConfiguration { vsync: !on_wayland(), ..Default::default() },
             ..Default::default()
         };
         let slot = &mut app;
@@ -120,7 +121,7 @@ fn main() -> eframe::Result {
                     Some(a) => a.attach(cc),
                     None => *slot = Some(App::new(cc)),
                 }
-                Ok(Box::new(Window(Option::as_mut(slot).unwrap())))
+                Ok(Box::new(Window(Option::as_mut(slot).unwrap(), Instant::now())))
             }),
         );
         library::flush();
@@ -161,10 +162,29 @@ fn give_memory_back() {
 }
 
 /// The eframe app for one window's lifetime; the `App` outlives it so playback survives closing.
-struct Window<'a>(&'a mut App);
+/// With when its last frame was due.
+struct Window<'a>(&'a mut App, Instant);
+
+/// Wayland asks for frames only while the window can be seen. Waiting for that, as vsync does, stops everything in a hidden
+/// window but the sound: the picture, the next song, the media keys.
+fn on_wayland() -> bool {
+    cfg!(target_os = "linux") && ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
+/// When a frame is due on a screen of `hz`, after one that was due at `last`: now, when that's already past.
+fn frame_due(last: Instant, now: Instant, hz: f64) -> Instant {
+    now.max(last + Duration::from_secs_f64(1.0 / hz))
+}
 
 impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // nothing else holds the next frame back without vsync
+        if on_wayland() {
+            let rate = frame.winit_window().and_then(|w| w.current_monitor()?.refresh_rate_millihertz()).filter(|r| *r > 0);
+            let now = Instant::now();
+            self.1 = frame_due(self.1, now, rate.map_or(60.0, |r| r as f64 / 1000.0));
+            std::thread::sleep(self.1 - now);
+        }
         eframe::App::logic(self.0, ctx, frame);
         #[cfg(windows)]
         self.0.color_title_bar(frame);
@@ -8008,6 +8028,14 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_keep_to_the_screens_pace_without_piling_up() {
+        let last = Instant::now();
+        let after = |ms| last + Duration::from_millis(ms);
+        assert_eq!(frame_due(last, after(1), 50.0), after(20), "early: not before the screen takes one");
+        assert_eq!(frame_due(last, after(500), 50.0), after(500), "late: right away, without making up for those missed");
+    }
 
     #[test]
     fn a_list_plays_in_any_order_but_not_as_part_of_another() {

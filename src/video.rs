@@ -1,7 +1,7 @@
 //! The picture of a YouTube video: a second ffmpeg decodes it to frames, shown when the sound gets to them.
 //! The sound is the clock. A picture that's late skips frames, and one that fails leaves the still.
 
-use crate::pieces::{PIECE, Pieces};
+use crate::pieces::Pieces;
 use crate::sources::{self, Looks, VideoFormat};
 use crate::subtitles::Caption;
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ struct Shared {
     /// Where the sound is, and how far the decoder got, in seconds (f64 bits).
     clock: AtomicU64,
     decoded: AtomicU64,
+    /// Its first frame is there.
+    came: AtomicBool,
     cancelled: AtomicBool,
     ended: AtomicBool,
     broken: AtomicBool,
@@ -114,6 +116,12 @@ impl Decoder {
         self.shared.ended.load(Relaxed) && at > decoded + 1.0 && length > decoded + 5.0
     }
 
+    /// There's nothing of it to go with the sound at `at`, and it's still at work on that.
+    fn lost(&self, at: f64) -> bool {
+        let decoded = f64::from_bits(self.shared.decoded.load(Relaxed));
+        !self.shared.ended.load(Relaxed) && (!self.shared.came.load(Relaxed) || decoded + 1.0 < at && self.next().is_none())
+    }
+
     /// The sound left it behind: the connection or the computer is too slow for a picture this large.
     fn slow(&self, at: f64) -> bool {
         let last = f64::from_bits(self.shared.clock.load(Relaxed));
@@ -127,14 +135,6 @@ impl Decoder {
         at < self.from - 0.5 || at < last - 0.5 || (at > decoded + JUMP && !self.shared.ended.load(Relaxed))
     }
 }
-
-/// YouTube sends an open-ended download little faster than it plays, and one asked for in pieces at full speed: the
-/// difference between a jump taking half a second or five. ffmpeg can ask in pieces since version 8.1; `Pieces` does it for
-/// the older ones most distributions have.
-static PIECES: LazyLock<bool> = LazyLock::new(|| {
-    let help = sources::tool("ffmpeg").args(["-hide_banner", "-h", "protocol=http"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-request_size"))
-});
 
 /// Decode one address from `from` seconds until it ends or is cancelled. False when it gave no picture or broke off.
 fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
@@ -155,8 +155,6 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
     if live {
         // it begins with the piece `from` is in, and what comes before that is dropped
         cmd.args(["-copyts", "-f", "mpegts", "-probesize", "1000000", "-analyzeduration", "200000"]);
-    } else if *PIECES {
-        cmd.args(["-request_size", &PIECE.to_string()]);
     } else if !f.pieces {
         local = Pieces::of(&f.url);
         // a proxy set for the web can't reach this computer
@@ -198,6 +196,7 @@ fn decode(sh: &Shared, f: &VideoFormat, from: f64) -> bool {
         kept = Instant::now();
         let frame = rgb(&bytes, f.width, f.height);
         sh.frames.lock().unwrap().push_back((at, frame));
+        sh.came.store(true, Relaxed);
     }
     let Some(mut child) = sh.ffmpeg.lock().unwrap().take() else { return false };
     let cancelled = sh.cancelled.load(Relaxed);
@@ -305,6 +304,16 @@ impl Video {
         }
     }
 
+    /// The sound should wait: there's no picture for `at` yet.
+    pub fn lost(&self, at: f64) -> bool {
+        self.tries <= TRIES && self.now.lost(at)
+    }
+
+    /// The sound can go on from `at`: the picture does, or won't.
+    pub fn ready(&self, at: f64) -> bool {
+        self.now.next().is_some_and(|t| t > at) || !self.loading() && self.now.shared.ended.load(Relaxed)
+    }
+
     /// Seconds from `at` until there's something new to show.
     pub fn wait(&self, at: f64) -> f64 {
         match self.now.next() {
@@ -407,6 +416,23 @@ mod tests {
         assert!(d.jumped(12.0), "back, though after where it began");
         d.shared.ended.store(true, Relaxed);
         assert!(!d.jumped(40.0), "a picture shorter than the sound stays on its last frame");
+    }
+
+    #[test]
+    fn the_sound_waits_for_a_picture_that_is_still_coming() {
+        let now = decoder(10.0, &[]);
+        let mut v = Video { id: String::new(), looks: Sources::default(), now, next: None, tries: 1, started: Instant::now(), most: None, tex: None };
+        assert!(v.lost(10.0) && !v.ready(10.0), "no first frame yet");
+        v.now.shared.came.store(true, Relaxed);
+        assert!(!v.lost(10.5), "a little late is caught up");
+        assert!(v.lost(12.0) && !v.ready(12.0), "far behind");
+        v.now.shared.frames.lock().unwrap().push_back((12.1, ColorImage::filled([1, 1], Color32::RED)));
+        assert!(!v.lost(12.0) && v.ready(12.0));
+        v.now = decoder(10.0, &[]);
+        v.tries = TRIES + 1;
+        assert!(!v.lost(10.0), "given up");
+        v.now.shared.ended.store(true, Relaxed);
+        assert!(v.ready(10.0));
     }
 
     #[test]
