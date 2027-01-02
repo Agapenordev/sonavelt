@@ -240,6 +240,8 @@ class AppState(val ctx: Context) {
 
     val stack = mutableStateListOf(if (raw.settings.startsOnYoutube) View.Videos else View.Home)
     val view get() = stack.last()
+    /** The page behind the open video, or the one that's open. */
+    val page get() = pageUnder(stack)
     /** The YouTube side is on screen. The other side's pages wait in `aside`. */
     val onVideos get() = stack.first().videos == true
     /** When the sides were last switched, for the button to change its icon. */
@@ -256,6 +258,8 @@ class AppState(val ctx: Context) {
     private val opened = HashSet<String>()
     /** Counts page changes: a new page comes in with its entrance. */
     var navs by mutableIntStateOf(0)
+    /** The page a video opened over. It stays as it is behind the video, and is there when that goes. */
+    private var behind: View? = null
 
     var discoverTab by mutableStateOf(DiscoverTab.Artists)
     /** Artist photos by `artistKey`; null for a name Deezer doesn't know as an artist. */
@@ -554,6 +558,7 @@ class AppState(val ctx: Context) {
     fun lead(video: Boolean) {
         if (video) player.pause() else tube.pause()
         tube.lead = video
+        showPicture()
         PlaybackService.follow(leading)
     }
 
@@ -587,8 +592,12 @@ class AppState(val ctx: Context) {
     /** A page opened: start what it needs looking up. */
     private fun entered() {
         viewSince = System.nanoTime()
-        navs++
-        firstOpen = opened.add(view::class.simpleName.orEmpty())
+        val video = view is View.Watch
+        if (!video && page != behind) {
+            navs++
+            firstOpen = opened.add(view::class.simpleName.orEmpty())
+        }
+        behind = page.takeIf { video }
         filter = ""
         showPicture()
         when (val v = view) {
@@ -1510,7 +1519,8 @@ class AppState(val ctx: Context) {
         lookedElsewhere = 0
     }
 
-    private fun showPicture() = tube.picture(open && view is View.Watch)
+    /** The picture is on the video's page and in the mini player, which Now playing has no room for. */
+    private fun showPicture() = tube.picture(open && (view is View.Watch || tube.lead && page != View.NowPlaying))
 
     /** Off screen: the 5-minute poll stops; a sync for a change just made still goes out. */
     fun closed() {
